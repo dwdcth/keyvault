@@ -13,7 +13,7 @@ use cpui::{IconName, Tone, Ui};
 use keyvault_core::model::{ItemKind, ItemKindTag, TotpConfig};
 
 use crate::app::KeyVaultApp;
-use crate::theme::{card_style, fmt_bytes};
+use crate::theme::card_style;
 
 use super::kind_icon;
 
@@ -51,11 +51,12 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         kind_fields(app, ui, &d);
         // 自定义字段。
         custom_fields(app, ui, &d);
-        // 标签 / 文件夹 / 备注 / 附件。
+        // 标签 / 文件夹 / 备注。
         tags_row(ui, &d);
         plain_row(ui, "文件夹", &d.folder);
         notes_row(ui, &d);
-        attachments_row(ui, &d);
+        // 附件区块（Wave 3：上传 / 下载 / 删除 / 预览，独立文件实现）。
+        super::attachments::render(app, ui);
     });
 }
 
@@ -355,29 +356,6 @@ fn notes_row(ui: &mut Ui<'_>, d: &DetailView) {
     });
 }
 
-/// 附件元信息行（名称 + 人性化字节数）。
-fn attachments_row(ui: &mut Ui<'_>, d: &DetailView) {
-    if d.attachments.is_empty() {
-        return;
-    }
-    let t = ui.theme();
-    let muted_fg = t.muted_foreground;
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("附件").text_sm().muted().w(LABEL_W);
-        ui.column().gap(2).w_fill().children(|ui| {
-            for (name, size) in &d.attachments {
-                ui.key(name, |ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Paperclip).size(13).text_color(muted_fg);
-                        ui.text(name).text_sm().mono().truncate().w_fill();
-                        ui.text(size).text_sm().muted();
-                    });
-                });
-            }
-        });
-    });
-}
-
 /// 「label + 值 + 复制」只读行。
 fn labeled_copy_row(
     app: &mut KeyVaultApp,
@@ -499,8 +477,6 @@ struct DetailView {
     totp: Option<TotpConfig>,
     /// 自定义字段（label, 值, 是否隐藏）。
     fields: Vec<(String, String, bool)>,
-    /// 附件（名称, 人性化字节数）。
-    attachments: Vec<(String, String)>,
     /// 类型化字段。
     kind: KindView,
 }
@@ -610,11 +586,6 @@ fn build(app: &KeyVaultApp, id: &str) -> Option<DetailView> {
             .fields
             .iter()
             .map(|f| (f.label.clone(), f.value.as_str().to_owned(), f.hidden))
-            .collect(),
-        attachments: item
-            .attachments
-            .iter()
-            .map(|a| (a.name.clone(), fmt_bytes(a.size_bytes)))
             .collect(),
         kind,
     })

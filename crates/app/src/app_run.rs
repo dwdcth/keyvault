@@ -76,6 +76,10 @@ impl App for KeyVaultApp {
             if self.cfg.browser.enabled {
                 crate::browser::start_bridge(self);
             }
+            // Wave 3：启动一次性尝试系统密钥环快捷解锁（未启用 / 未存凭据为 no-op）。
+            if self.locked && !self.first_run {
+                crate::keyring_unlock::try_auto_unlock(self);
+            }
         }
         if let Some(inst) = &self.instance {
             inst.wake_with(app.waker());

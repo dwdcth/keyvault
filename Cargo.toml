@@ -95,6 +95,22 @@ clap = { version = "4.6.10", features = ["derive"] }
 # 异步运行时（ssh-agent UDS 监听）。特性面收敛为所需最小集。
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros"] }
 
+# Wave 3：附件 / 快捷解锁 / Passkeys / 硬件边界（2026-12-25 冻结，全部 USTC 镜像核实存）。
+# OS 密钥环：default = ["v1"]（apple-native + windows-native + zbus-secret-service）。
+# Linux 走 zbus（纯 Rust D-Bus，无 libdbus C 绑定）；无 Secret Service 守护时运行期
+# 报错由 app 层优雅降级（keyring_unlock.rs 契约）。
+keyring = "4.2.0"
+# WebAuthn ES256（P-256 ECDSA）——与 pgp 0.23 锁内同一 0.14 系，零新 lock 条目。
+p256 = { version = "0.14", features = ["ecdsa"] }
+# WebAuthn EdDSA（Ed25519 原始签名）——与 ssh-agent 侧共用 2.2.0。
+ed25519-dalek = "2"
+# WebAuthn COSE 公钥 / attestationObject 的 CBOR 编解码（纯 Rust、serde 集成）。
+ciborium = "0.2"
+# NOTE(2026-12-25 Wave 3 决策)：keepass 0.18.9 的 `challenge_response` feature 会经
+# `challenge_response` crate 的 nusb 特性把整套纯 Rust USB 栈编进**每个**链 core 的
+# 二进制（app/cli/browser-host），而 Wave 3 只交付统一 trait + mock（不接线到
+# kdbx::import）。故保持该 feature 关闭，硬件适配留待后续波次按需开启。
+
 # 测试
 tempfile = "3.27.0"
 

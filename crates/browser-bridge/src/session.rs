@@ -297,6 +297,43 @@ fn dispatch(
             }
         }
 
+        // Passkey 注册（Wave 3）：锁定 → 错误码 1；凭据逻辑在实现方
+        // （`SessionHandler::passkeys_register`，默认未实现 → 错误响应）。
+        "passkeys-register" => {
+            if handler.locked() {
+                return Some(locked_error(action, nonce_incr_b64));
+            }
+            let req = inner.passkeys.clone().unwrap_or_default();
+            match handler.passkeys_register(&req) {
+                Ok(payload) => {
+                    resp.passkeys_response = Some(payload);
+                    resp.success = Some("true".to_owned());
+                }
+                Err(err) => {
+                    resp.error = Some(err);
+                    resp.success = Some("false".to_owned());
+                }
+            }
+        }
+
+        // Passkey 认证断言（Wave 3）：同上，逻辑在实现方。
+        "passkeys-get" => {
+            if handler.locked() {
+                return Some(locked_error(action, nonce_incr_b64));
+            }
+            let req = inner.passkeys.clone().unwrap_or_default();
+            match handler.passkeys_get(&req) {
+                Ok(payload) => {
+                    resp.passkeys_response = Some(payload);
+                    resp.success = Some("true".to_owned());
+                }
+                Err(err) => {
+                    resp.error = Some(err);
+                    resp.success = Some("false".to_owned());
+                }
+            }
+        }
+
         // 触发桌面端立即锁定：不查锁定（本就是要锁）。
         "lock-database" => {
             handler.lock();

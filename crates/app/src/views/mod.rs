@@ -19,5 +19,6 @@ pub mod sends;
 pub mod sends_cloud;
 pub mod settings;
 pub mod settings_dev;
+pub mod settings_security;
 pub mod vault;
 pub mod watchtower;

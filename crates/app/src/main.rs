@@ -11,6 +11,7 @@ mod demo;
 mod edit;
 mod generator_state;
 pub mod platform;
+mod keyring_unlock;
 mod shell;
 mod ssh_agent_ui;
 mod theme;

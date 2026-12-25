@@ -112,6 +112,7 @@ pub mod crypto;
 pub mod manifest;
 pub mod matcher;
 pub mod pairing;
+pub mod passkeys;
 pub mod protocol;
 pub mod server;
 pub mod session;
@@ -119,6 +120,7 @@ pub mod session;
 pub use crypto::SessionKeys;
 pub use manifest::{BrowserKind, ALL_KINDS};
 pub use pairing::PairedClient;
+pub use passkeys::{PasskeysPayload, PasskeysResponse};
 pub use protocol::{
     AssociatedKey, Envelope, FrameError, InnerMessage, LoginEntry, SetLoginRequest, StringField,
     ERR_DATABASE_NOT_OPEN, ERR_DECRYPT_FAILED, ERR_INVALID_ACTION, MAX_FRAME,
@@ -172,6 +174,20 @@ pub trait SessionHandler: Send {
     fn generate_password(&self) -> String;
     /// 创建（`uuid == None`）或更新登录条目并保存保险库。
     fn set_login(&self, req: &SetLoginRequest) -> Result<(), String>;
+    /// Passkey 注册（Wave 3）：凭据存取与审批由实现方决定；默认未实现（错误响应）。
+    fn passkeys_register(
+        &self,
+        _req: &crate::passkeys::PasskeysPayload,
+    ) -> Result<crate::passkeys::PasskeysResponse, String> {
+        Err("passkeys 未接入此构建".to_owned())
+    }
+    /// Passkey 认证断言（Wave 3）：默认未实现（错误响应）。
+    fn passkeys_get(
+        &self,
+        _req: &crate::passkeys::PasskeysPayload,
+    ) -> Result<crate::passkeys::PasskeysResponse, String> {
+        Err("passkeys 未接入此构建".to_owned())
+    }
     /// 触发桌面端立即锁定。
     fn lock(&self);
 }

@@ -15,6 +15,7 @@ use keyvault_core::watchtower::Check;
 use crate::app::KeyVaultApp;
 use crate::theme::{empty_state, fmt_rel_time, stat_card};
 
+mod attachments;
 mod detail;
 
 /// 类型过滤候选（含「全部」）。

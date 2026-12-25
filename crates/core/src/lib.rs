@@ -324,6 +324,78 @@
 //!
 //! 所有持久化测试必须使用 `tempfile` 隔离目录；密码学/存储测试覆盖加解密往返、
 //! 错误密码拒绝、原子保存与重新打开；TOTP 用 RFC 6238 Appendix B 官方测试向量。
+//! ### `attachments`（加密附件独立存储，Wave 3）
+//! ```ignore
+//! pub const ATTACHMENTS_DIR_NAME: &str;   // ".kvlt.attachments"
+//! pub const PREVIEW_MAX_BYTES: u64;       // 256 * 1024（文本预览上限）
+//! pub fn attachments_dir(vault_path: &Path) -> PathBuf;
+//! // vault 文件同级 `<vault>.kvlt.attachments/`（与库文件同基名，自动建目录）。
+//! pub fn upload(vault_path: &Path, key: &[u8; 32], item_id: &str, name: &str,
+//!     mime: &str, data: &[u8]) -> Result<AttachmentMeta, CoreError>;
+//! // 随机 UUID 文件名 → `crypto::seal`（XChaCha20-Poly1305）加密写盘 → 元数据
+//! // （id=UUID、size_bytes=原文长度）；密钥由调用方经 `crypto::derive_key`
+//! // （主密码 + vault 文件 salt/kdf）派生，与库文件同源。
+//! pub fn read(vault_path: &Path, key: &[u8; 32], meta: &AttachmentMeta)
+//!     -> Result<Vec<u8>, CoreError>;       // 解密读取（AEAD 校验失败 → Crypto）
+//! pub fn delete(vault_path: &Path, meta: &AttachmentMeta) -> Result<(), CoreError>;
+//! // 删除密文文件（幂等：不存在 → Ok）；文件名只允许本目录内 UUID 基名（拒绝穿越）。
+//! pub fn read_preview(vault_path: &Path, key: &[u8; 32], meta: &AttachmentMeta)
+//!     -> Result<Option<String>, CoreError>;
+//! // ≤ PREVIEW_MAX_BYTES 且 UTF-8 合法 → Some(text)；超限或二进制 → None（不报错）。
+//! pub fn sha256_hex(data: &[u8]) -> String; // 校验哈希（测试与 UI 展示用）。
+//! ```
+//! 注意：主密码变更后附件密钥随之失效（与库文件同派生源），v1 已知边界。
+//!
+//! ### `yubikey`（Challenge-Response 统一 trait，Wave 3）
+//! ```ignore
+//! pub trait ChallengeResponse: Send + Sync {
+//!     /// HMAC-SHA1 challenge-response（YubiKey slot 标准）：challenge 任意长
+//!     /// → 20 字节响应（错误含设备不可用）。
+//!     fn respond(&self, challenge: &[u8]) -> Result<[u8; 20], CoreError>;
+//!     /// 设备是否在场（默认 false；UI 状态显示用）。
+//!     fn present(&self) -> bool { false }
+//! }
+//! pub struct MockChallengeResponse;   // 确定性 mock：固定密钥的 HMAC-SHA1（hmac 0.13 + sha1 0.11）
+//! impl ChallengeResponse for MockChallengeResponse;
+//! pub fn yubikey_credential_bytes(cr: &dyn ChallengeResponse, challenge: &[u8])
+//!     -> Result<Vec<u8>, CoreError>;  // respond 原样转 Vec（keepass 组合边界）。
+//! ```
+//! 决策：keepass 0.18.9 的 `challenge_response` feature 会经 nusb 把 USB 栈编进
+//! 全部 core 二进制，Wave 3 只交付 trait + mock 不接线 import——保持 feature 关闭
+//! （见根 Cargo.toml NOTE）；真硬件适配后续波次实现本 trait 即可。
+//!
+//! ### `passkeys`（WebAuthn 软件凭据，Wave 3）
+//! ```ignore
+//! pub enum PasskeyAlg { Es256, EdDsa }      // COSE alg -7 / -8
+//! pub struct PasskeyCredential {            // serde 序列化（后续可入 vault 持久化）
+//!     pub id: String,                       // credential id（UUID）
+//!     pub rp_id: String,                    // RP ID（注册域名）
+//!     pub user_name: String, pub user_display_name: String,
+//!     pub user_id: Vec<u8>,                 // user handle
+//!     pub alg: PasskeyAlg,
+//!     pub private_key: SecretString,        // PKCS8/seed 的字符串承载（Zeroize）
+//!     pub cose_public_key: Vec<u8>,         // COSE CBOR 公钥（ciborium 编码）
+//!     pub sign_count: u32, pub created_at: DateTime<Utc>,
+//! }
+//! pub fn generate(alg: PasskeyAlg, rp_id: &str, user_name: &str,
+//!     user_display_name: &str, user_id: Vec<u8>) -> Result<PasskeyCredential, CoreError>;
+//! pub fn rp_id_matches(rp_id: &str, origin: &str) -> bool;
+//! // WebAuthn 有效 RP ID 规则：origin 的 host 等于 rp_id，或以 "."+rp_id 结尾
+//! // （可注册后缀）；解析失败 → false。
+//! pub fn authenticator_data(rp_id: &str, sign_count: u32,
+//!     attested: Option<(&[u8], &[u8])>) -> Vec<u8>;
+//! // rpIdHash(32=sha256) || flags(1: UP=0x01；注册含 AT=0x40；认证 UV=0x04)
+//! // || signCount(4 BE)；attested=Some((credential_id, cose_pubkey)) 时追加
+//! // aaguid(16 全零) || len(2 BE) || credential_id || cose_public_key。
+//! pub fn sign_assertion(cred: &PasskeyCredential, authenticator_data: &[u8],
+//!     client_data_json: &str) -> Result<Vec<u8>, CoreError>;
+//! // 签名 authenticator_data || sha256(client_data_json)：ES256 → P-256 ECDSA
+//! // DER；EdDSA → Ed25519 64 字节裸签名。私钥从 SecretString 解析（损坏 → Crypto）。
+//! pub fn cose_key_bytes(alg: PasskeyAlg, public: &[u8]) -> Result<Vec<u8>, CoreError>;
+//! // COSE Key CBOR：Es256 {1:2,3:-7,-1:1,-2:x,-3:y}；EdDsa {1:1,3:-8,-1:6,-2:pk}。
+//! ```
+
+pub mod attachments;
 pub mod bitwarden;
 pub mod config;
 pub mod crypto;
@@ -333,11 +405,13 @@ pub mod generator;
 pub mod hibp;
 pub mod kdbx;
 pub mod model;
+pub mod passkeys;
 pub mod search;
 pub mod sends;
 pub mod store;
 pub mod totp;
 pub mod watchtower;
+pub mod yubikey;
 
 pub use error::CoreError;
 pub use model::{

@@ -30,6 +30,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_backup(app, ui);
     // 开发者工具卡片（SSH Agent / GPG，Wave 2；独立文件防撑爆本文件）。
     super::settings_dev::render(app, ui);
+    // 安全增强卡片（系统密钥环快捷解锁 / 硬件密钥，Wave 3；独立文件）。
+    super::settings_security::render(app, ui);
 }
 
 /// 三个文件选择器的结果轮询：git-ssh / 浏览器路径 / JSON 导出。

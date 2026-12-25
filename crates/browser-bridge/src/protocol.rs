@@ -122,6 +122,12 @@ pub struct InnerMessage {
     /// 分组名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// passkeys-register / passkeys-get 请求载荷（Wave 3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkeys: Option<crate::passkeys::PasskeysPayload>,
+    /// passkeys-register / passkeys-get 响应载荷（Wave 3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkeys_response: Option<crate::passkeys::PasskeysResponse>,
 }
 
 /// `get-logins` 响应中的单条凭据。
