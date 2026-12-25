@@ -5,6 +5,7 @@
 //! [`AgentHandle::stop`] 经 watch 通道让 `tokio::select!` 退出监听、join
 //! 线程并清理 socket 文件。
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -174,37 +175,45 @@ pub fn serve(
                 }
             };
             runtime.block_on(async move {
-                // 覆盖残留 socket → bind → 收紧权限 0600。
-                let _ = std::fs::remove_file(&thread_path);
-                let listener = match tokio::net::UnixListener::bind(&thread_path) {
-                    Ok(l) => l,
-                    Err(e) => {
+                #[cfg(not(unix))]
+                {
+                    let _ = (&thread_path, &snapshot, require_confirm, &approval, &shutdown_rx);
+                    on_status("当前平台暂不支持 Unix Domain Socket SSH Agent".to_owned());
+                }
+                #[cfg(unix)]
+                {
+                    // 覆盖残留 socket → bind → 收紧权限 0600。
+                    let _ = std::fs::remove_file(&thread_path);
+                    let listener = match tokio::net::UnixListener::bind(&thread_path) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            on_status(format!("启动失败：{e}"));
+                            return;
+                        }
+                    };
+                    let perm = std::fs::Permissions::from_mode(0o600);
+                    if let Err(e) = std::fs::set_permissions(&thread_path, perm) {
                         on_status(format!("启动失败：{e}"));
                         return;
                     }
-                };
-                let perm = std::fs::Permissions::from_mode(0o600);
-                if let Err(e) = std::fs::set_permissions(&thread_path, perm) {
-                    on_status(format!("启动失败：{e}"));
-                    return;
-                }
-                on_status("监听中".to_owned());
+                    on_status("监听中".to_owned());
 
-                let session = VaultSession {
-                    snapshot,
-                    require_confirm,
-                    approval,
-                };
-                let mut shutdown = shutdown_rx;
-                tokio::select! {
-                    _ = shutdown.changed() => {}
-                    result = ssh_agent_lib::agent::listen(listener, session) => {
-                        if let Err(e) = result {
-                            on_status(format!("监听中断：{e}"));
+                    let session = VaultSession {
+                        snapshot,
+                        require_confirm,
+                        approval,
+                    };
+                    let mut shutdown = shutdown_rx;
+                    tokio::select! {
+                        _ = shutdown.changed() => {}
+                        result = ssh_agent_lib::agent::listen(listener, session) => {
+                            if let Err(e) = result {
+                                on_status(format!("监听中断：{e}"));
+                            }
                         }
                     }
+                    let _ = std::fs::remove_file(&thread_path);
                 }
-                let _ = std::fs::remove_file(&thread_path);
             });
         })
         .expect("SSH Agent 工作线程创建失败");

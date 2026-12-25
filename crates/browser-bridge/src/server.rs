@@ -7,21 +7,34 @@
 //! 审批回调允许阻塞等 UI，串行化也避免并发请求压垮主线程）。
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use crate::protocol;
+#[cfg(unix)]
 use crate::session::BrowserSession;
 use crate::{BridgeError, SessionHandler, SOCKET_NAME};
 
 /// socket 文件权限：仅属主可读写。
+#[cfg(unix)]
 const SOCKET_FILE_MODE: u32 = 0o600;
 /// accept 轮询间隔（非阻塞 + 轮询 → 优雅退出的最大延迟）。
+#[cfg(unix)]
 const ACCEPT_POLL_MS: u64 = 100;
 
 /// 服务端句柄（Debug 友好：`JoinHandle` / `AtomicBool` 均实现 `Debug`）。
@@ -85,32 +98,43 @@ pub fn start_server<H: SessionHandler + 'static>(
     handler: H,
     max_connections: usize,
 ) -> Result<ServerHandle, BridgeError> {
-    let socket_path = socket_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_socket_path);
-    // 移除遗留 socket 文件（bind 会因文件已存在而失败；NotFound 忽略）。
-    let _ = fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path)?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(SOCKET_FILE_MODE))?;
-    listener.set_nonblocking(true)?;
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, handler, max_connections);
+        return Err(BridgeError::Protocol(
+            "当前平台暂不支持 Unix Domain Socket 浏览器桥接".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let socket_path = socket_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_socket_path);
+        // 移除遗留 socket 文件（bind 会因文件已存在而失败；NotFound 忽略）。
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(SOCKET_FILE_MODE))?;
+        listener.set_nonblocking(true)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let active = Arc::new(AtomicUsize::new(0));
-    let handler = Arc::new(Mutex::new(handler));
-    let accept_stop = Arc::clone(&stop);
-    let handle = thread::Builder::new()
-        .name("browser-bridge-accept".to_owned())
-        .spawn(move || {
-            accept_loop(listener, &accept_stop, &handler, &active, max_connections);
-        })?;
-    Ok(ServerHandle {
-        socket_path,
-        stop,
-        thread: Some(handle),
-    })
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(Mutex::new(handler));
+        let accept_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("browser-bridge-accept".to_owned())
+            .spawn(move || {
+                accept_loop(listener, &accept_stop, &handler, &active, max_connections);
+            })?;
+        Ok(ServerHandle {
+            socket_path,
+            stop,
+            thread: Some(handle),
+        })
+    }
 }
 
 /// accept 轮询主循环（监听线程内运行）。
+#[cfg(unix)]
 fn accept_loop<H: SessionHandler + 'static>(
     listener: UnixListener,
     stop: &AtomicBool,
@@ -171,6 +195,7 @@ fn accept_loop<H: SessionHandler + 'static>(
 ///
 /// 任何帧层错误（IO / EOF / 超限 / 非 UTF-8）或回调锁中毒都直接返回：
 /// 断开本连接，服务端与其他连接不受影响。
+#[cfg(unix)]
 fn serve_connection<H: SessionHandler + 'static>(
     mut stream: UnixStream,
     handler: &Arc<Mutex<H>>,
@@ -195,7 +220,7 @@ fn serve_connection<H: SessionHandler + 'static>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::protocol::{read_frame, write_frame};

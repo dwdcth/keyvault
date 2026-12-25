@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +54,7 @@ pub fn save_pairings(path: &Path, list: &[PairedClient]) -> Result<(), BridgeErr
     let json = serde_json::to_string_pretty(list)
         .map_err(|e| BridgeError::Protocol(format!("配对列表序列化失败: {e}")))?;
     fs::write(path, json.as_bytes())?;
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(PAIRING_FILE_MODE))?;
     Ok(())
 }

@@ -58,10 +58,12 @@
 pub mod proto;
 
 mod browser_host;
+#[cfg(unix)]
 mod ipc;
 mod prompt;
 mod ssh_host;
 mod state;
+#[cfg(unix)]
 mod supervisor;
 mod tasks;
 
@@ -117,7 +119,15 @@ pub fn trim_heap() {
 
 /// 阻塞运行 daemon（契约见模块文档；实现见 `supervisor` 模块）。
 pub fn run(cfg: DaemonConfig) -> Result<(), String> {
-    supervisor::run(cfg)
+    #[cfg(unix)]
+    {
+        supervisor::run(cfg)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
+        Err("当前平台暂不支持 Unix Domain Socket 控制 IPC 的 keyvaultd".to_owned())
+    }
 }
 
 /// 解析 socket 路径参数（空串 / `None` → 默认路径；透传 `~` 不要求展开）。

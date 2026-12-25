@@ -8,9 +8,12 @@
 //! 附加职责：`--prompt <id>` 薄客户端审批窗（[`run_prompt_dialog`]，
 //! 独立迷你 cpui App；UI 不可用时退化为 [`prompt_flow`] 纯协议往返）。
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -145,52 +148,70 @@ fn encode_request(id: u64, body: &Value) -> Result<String, String> {
 
 /// keyvaultd 控制连接（一问一答锁步；每请求读写超时 2 秒）。
 pub struct DaemonClient {
+    #[cfg(unix)]
     stream: UnixStream,
+    #[cfg(unix)]
     next_id: u64,
 }
 
 impl DaemonClient {
     /// 连接控制 socket（读写超时 2s）。
     pub fn connect(path: &Path) -> Result<Self, String> {
-        let stream = UnixStream::connect(path)
-            .map_err(|e| format!("连接 keyvaultd 失败（{}）：{e}", path.display()))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| format!("设置读超时失败：{e}"))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| format!("设置写超时失败：{e}"))?;
-        Ok(Self { stream, next_id: 1 })
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err("当前平台暂不支持 Unix Domain Socket 控制 IPC".to_owned())
+        }
+        #[cfg(unix)]
+        {
+            let stream = UnixStream::connect(path)
+                .map_err(|e| format!("连接 keyvaultd 失败（{}）：{e}", path.display()))?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(|e| format!("设置读超时失败：{e}"))?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .map_err(|e| format!("设置写超时失败：{e}"))?;
+            Ok(Self { stream, next_id: 1 })
+        }
     }
 
     /// 单请求-单响应：注入自增 id、单行写（`\n` 结尾）、单行读、校验回显
     /// 序号；`ok:false` → `Err(error 文案)`，`ok:true` → `Ok(result)`。
     pub fn request(&mut self, body: Value) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut wire = encode_request(id, &body)?;
-        wire.push('\n');
-        self.stream
-            .write_all(wire.as_bytes())
-            .map_err(|e| format!("发送请求失败：{e}"))?;
-        self.stream.flush().map_err(|e| format!("发送请求失败：{e}"))?;
-        let mut buf = String::new();
-        let mut reader = BufReader::new(&mut self.stream);
-        let n = reader
-            .read_line(&mut buf)
-            .map_err(|e| format!("读取响应失败：{e}"))?;
-        if n == 0 {
-            return Err("keyvaultd 关闭了连接".to_owned());
+        #[cfg(not(unix))]
+        {
+            let _ = body;
+            Err("当前平台暂不支持 Unix Domain Socket 控制 IPC".to_owned())
         }
-        let resp: WireResponse = serde_json::from_str(buf.trim_end())
-            .map_err(|e| format!("解析响应失败：{e}"))?;
-        if resp.id != id {
-            return Err(format!("响应序号不匹配（期望 {id}，收到 {}）", resp.id));
-        }
-        match (resp.ok, resp.error) {
-            (false, Some(err)) => Err(err),
-            (false, None) => Err("未知错误".to_owned()),
-            (true, _) => Ok(resp.result.unwrap_or(Value::Null)),
+        #[cfg(unix)]
+        {
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut wire = encode_request(id, &body)?;
+            wire.push('\n');
+            self.stream
+                .write_all(wire.as_bytes())
+                .map_err(|e| format!("发送请求失败：{e}"))?;
+            self.stream.flush().map_err(|e| format!("发送请求失败：{e}"))?;
+            let mut buf = String::new();
+            let mut reader = BufReader::new(&mut self.stream);
+            let n = reader
+                .read_line(&mut buf)
+                .map_err(|e| format!("读取响应失败：{e}"))?;
+            if n == 0 {
+                return Err("keyvaultd 关闭了连接".to_owned());
+            }
+            let resp: WireResponse = serde_json::from_str(buf.trim_end())
+                .map_err(|e| format!("解析响应失败：{e}"))?;
+            if resp.id != id {
+                return Err(format!("响应序号不匹配（期望 {id}，收到 {}）", resp.id));
+            }
+            match (resp.ok, resp.error) {
+                (false, Some(err)) => Err(err),
+                (false, None) => Err("未知错误".to_owned()),
+                (true, _) => Ok(resp.result.unwrap_or(Value::Null)),
+            }
         }
     }
 
@@ -274,11 +295,19 @@ impl DaemonClient {
 
 /// 连接 + `status` 探测（总超时 ~500ms；失败 → `None`，绝不 panic）。
 pub fn probe(path: &Path) -> Option<StatusInfo> {
-    let mut client = DaemonClient::connect(path).ok()?;
-    // 探测预算收紧：UDS connect 失败是即时的，读等超时即总超时。
-    let _ = client.stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = client.stream.set_write_timeout(Some(Duration::from_millis(500)));
-    client.status().ok()
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+    #[cfg(unix)]
+    {
+        let mut client = DaemonClient::connect(path).ok()?;
+        // 探测预算收紧：UDS connect 失败是即时的，读等超时即总超时。
+        let _ = client.stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = client.stream.set_write_timeout(Some(Duration::from_millis(500)));
+        client.status().ok()
+    }
 }
 
 /// 默认 socket 路径探测。

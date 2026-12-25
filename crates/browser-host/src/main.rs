@@ -28,10 +28,13 @@
 //!   退出码 2；CLI 操作失败：stderr + 退出码 1。
 
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::thread;
 
 use keyvault_browser_bridge::manifest::{
@@ -210,7 +213,10 @@ fn cmd_status() -> Result<(), String> {
     let exe = current_exe_str()?;
     let socket_path = default_socket_path();
     // 探测连接（建立后立即关闭，不发送任何数据）。
+    #[cfg(unix)]
     let listening = UnixStream::connect(&socket_path).is_ok();
+    #[cfg(not(unix))]
+    let listening = false;
     for kind in ALL_KINDS {
         let path = manifest_path(kind, &home);
         let state = if path.exists() { "已安装 / installed" } else { "未安装 / not installed" };
@@ -235,6 +241,13 @@ fn cmd_status() -> Result<(), String> {
 /// - 主线程跑完下行后 `join` 子线程再定退出码——宿主进程的生命周期
 ///   归浏览器（stdin）管：即便服务端先关闭，也会等到浏览器断开 stdin
 ///   后自然退出（与官方 keepassxc-proxy 的存活语义一致）。
+#[cfg(not(unix))]
+fn run_proxy() -> ExitCode {
+    log_err("keyvault-browser-host: 当前平台暂不支持 Unix Domain Socket 转发");
+    ExitCode::from(1)
+}
+
+#[cfg(unix)]
 fn run_proxy() -> ExitCode {
     let socket_path = default_socket_path();
     let mut stream = match UnixStream::connect(&socket_path) {
