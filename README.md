@@ -32,7 +32,7 @@
 `cargo clippy -D warnings` 零警告；禁引入 webkit2gtk / gtk / wry / tao /
 dioxus / rfd / notify-rust；禁手写密码学 / 协议栈 / OpenPGP / SSH Agent 帧。
 
-## 2. 全能力矩阵（Wave 0 → 5.6）
+## 2. 全能力矩阵（Wave 0 → 7.5）
 
 ### 保险库与 KDF（Wave 0）
 
@@ -215,6 +215,51 @@ dioxus / rfd / notify-rust；禁手写密码学 / 协议栈 / OpenPGP / SSH Agen
 - Blocked URIs / URL Overrides / 自动备份策略（保留份数 / 间隔 / 目录 /
   一键恢复）全部在设置页独立视图（`settings_rules.rs`）可视化增删改。
 
+### Windows Named Pipes 与注册表 Native Messaging（Wave 6）
+
+- **安全命名管道**：`PIPE_REJECT_REMOTE_CLIENTS`（拒 SMB 远端）、
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`（首实例防劫持）、当前用户 SID 独占
+  SDDL DACL `D:(A;;GA;;;<USER_SID>)`；
+- **全双工防死锁**：`browser-bridge::win_pipe` 全程 `FILE_FLAG_OVERLAPPED`
+  + 独立读写事件 + `CancelIoEx`（`close_for_eof()` 映射干净 EOF）；
+- **浏览器注册表**：`winreg` 读写 `HKCU\Software\<Vendor>\...\NativeMessagingHosts`
+  （自动剥离 `\\?\` verbatim 前缀），命名管道遵循 KeePassXC 约定
+  `\\.\pipe\org.keepassxc.KeePassXC.BrowserServer_<USERNAME>`；
+- **SSH Agent / `keyvaultd`**：自包 `SecureNamedPipeListener` 监听
+  `\\.\pipe\keyvault-ssh-agent_<USERNAME>`；`keyvaultd` 走 tokio 轮转实例
+  `\\.\pipe\keyvaultd_<USERNAME>` + `ctrl_c()` 停机。
+
+### 端到端接线收尾（Wave 7）
+
+- **Passkeys 端到端**：`Vault::passkeys` 向后兼容持久化；桌面端与
+  `keyvaultd` 均已接通 `passkeys-register` / `passkeys-get`（含黑名单拦截与
+  保存失败回滚）；详情页支持展示匹配域名的 Passkeys 并删除。
+- **多源导入（UI + CLI）**：设置页 `settings_import.rs` 与
+  `keyvault-cli import` 支持 Bitwarden JSON / 1Password / Chrome / Firefox CSV
+  （文件夹按名去重复用）。
+- **占位符 / URL 改写 / `.kdbx4` 导出 UI**：浏览器填充与详情复制接入
+  `placeholders::expand`；详情页安全打开 URL（`url::Url::parse` 校验
+  `http`/`https` + `resolve_override`；Windows 使用 `rundll32.exe` 杜绝
+  `cmd.exe` 注入）；账户页提供 `.kdbx4` 导出弹窗；`keyvault-cli gpg` 提供
+  完整 OpenPGP 子命令。
+- **`keyvaultd` 心跳与跨平台默认路径**：后台 30s `attach()` +
+  `prompt_list()` 轮询；`store.rs` / `config.rs` / `settings.rs` /
+  `host_cmd.rs` 统一适配 Windows `%APPDATA%` / `%LOCALAPPDATA%` 与
+  `keyvault-browser-host.exe`。
+
+### GUI GPG / `.env`、SSH 推送模式与无感接管（Wave 7.5）
+
+- **GUI GPG 与 `.env` 面板**：`settings_gpg.rs` 提供纯 Rust rPGP 密钥生成 /
+  指纹 / 签名验签 / 加解密（私钥口令仅驻留会话内存）；`Env` 条目详情页提供
+  `.env` 文件导入 / 导出（Unix 写出 `0600`）。
+- **SSH Agent 推送模式**：配置 `[ssh_agent] mode = "listen" | "push"`，推送
+  模式复用 `ssh-agent-lib` `Client` 对接系统 `\\.\pipe\openssh-ssh-agent`
+  （免设 `SSH_AUTH_SOCK`），严格逐钥增量添加/移除，绝不调用
+  `remove_all_identities`。
+- **服务模式无感接管**：`cfg.daemon.enabled` 且检测到 `keyvaultd` 已解锁时，
+  `keyvault-app` 直接跳过输主密码进入轻量代理视图 `daemon_vault.rs`
+  （零本地解密副本，支持搜索 / 复制 / TOTP / 生成 / 备份 / 锁定 / 切回本地）。
+
 ### 界面与性能打磨（Wave 5.6）
 
 - 密码库筛选补标签 / 账户下拉框 + 高级搜索语法提示气泡；
@@ -287,6 +332,8 @@ gen password|passphrase|pin|ssh …             生成器（各子命令 --help 
 watchtower scan [--json]                      8 类发现 + 总分
 kdbx import <FILE> [--kdbx-password <STR>]    导入 .kdbx 条目入本地保险库
 kdbx export <FILE> --account <ID>             指定账户条目导出为 .kdbx4
+import <bitwarden|1password|chrome|firefox> <FILE>  多源导入（文件夹按名去重）
+gpg keygen|fingerprint|sign|verify|encrypt|decrypt  纯 Rust OpenPGP 工具
 browser-host install|uninstall|status         Native Messaging 清单管理
 env list                                      环境变量条目列表
 env export <ID-OR-NAME> [--out <FILE>]        导出 .env 文本
@@ -397,6 +444,22 @@ echo "ldd 审计通过：4 个二进制零 webkit2gtk / gtk / openssl / gpgme / 
 审计理由：TLS 走 rustls（ring）、OpenPGP 走纯 Rust rpgp、D-Bus 走纯 Rust
 zbus、UI 无 GTK——升级依赖时最易「悄悄」引入 C 绑定，ldd 是最后防线。
 
+### 6 平台 64 位交叉编译（`cargo-zigbuild` + Zig）
+
+单一 Linux 宿主即可交叉构建全部 6 个 64 位平台 × 4 个二进制（零额外 Linux sysroot；
+macOS 需 `MacOSX14.5.sdk` 与目标作用域 `CARGO_TARGET_*_RUSTFLAGS`）：
+
+- Linux：`x86_64-unknown-linux-gnu.2.35`、`aarch64-unknown-linux-gnu.2.35`、`loongarch64-unknown-linux-gnu.2.38`
+- Windows：`x86_64-pc-windows-gnu`（无 MinGW/MSYS 运行时 DLL）
+- macOS：`aarch64-apple-darwin`（内置 ad-hoc `LC_CODE_SIGNATURE`）、`x86_64-apple-darwin`
+
+当前基线（Wave 7.5）：424 passed / 0 failed、47,772 行 `.rs`（单文件最大 797 行）、
+宿主 Clippy 与 Windows 交叉编译均零警告零错误。
+
+> 注：Windows 命名管道 / 注册表 Manifest / `rundll32` 打开链接已完成交叉编译与
+> PE 静态审计，运行时行为待 Windows 实机或 CI `windows-latest` 验证；YubiKey
+> 真实硬件 USB HID、Bitwarden 组织密钥写回与 LAN Web UI 写入 API 暂列为边界项。
+
 ## 8. 长期维护
 
 - **上游基准与差距跟踪 / 依赖升级清单 / 新功能小模块接入流程**：
@@ -407,7 +470,7 @@ zbus、UI 无 GTK——升级依赖时最易「悄悄」引入 C 绑定，ldd �
   + `audit` job（每周一 `cargo audit`，允许失败不阻塞）。
 - **波次节奏**：主代理冻结契约（根 `Cargo.toml` + 公共 trait / `lib.rs` 契约
   注释）→ 2–3 个子代理并行开发互不重叠文件 → 主代理收口接线 → 全量门禁
-  全绿才算完成（各波分工矩阵见 `FULL_PARITY_SPEC.md`）。
+  全绿才算完成（各波分工矩阵见 [docs/specs/FULL_PARITY_SPEC.md](docs/specs/FULL_PARITY_SPEC.md)）。
 
 ## 许可
 

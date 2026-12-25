@@ -126,6 +126,6 @@
    - `nice -n 10 cargo zigbuild --release --workspace --target x86_64-pc-windows-gnu -j 8`
    - 核查输出中 **`keyvault-browser-bridge` / `keyvault-browser-host` / `keyvault-ssh-agent` / `keyvault-daemon` / `keyvault-app` 均无警告**。
 4. **PE 便携性审计**：
-   - `python3 /home/banshan/.agents/skills/rust-cross-compile/scripts/audit_binary.py windows target/x86_64-pc-windows-gnu/release/{keyvault-app.exe,keyvault-browser-host.exe,keyvault-cli.exe,keyvaultd.exe}` → **4/4 OK，无 MinGW/MSYS DLL**。
+   - `python3 audit_binary.py windows target/x86_64-pc-windows-gnu/release/{keyvault-app.exe,keyvault-browser-host.exe,keyvault-cli.exe,keyvaultd.exe}` → **4/4 OK，无 MinGW/MSYS DLL**。
 5. **说明验证边界**：Linux 宿主无法直接运行 Windows Named Pipe 端到端行为测试；请在最终汇报中明确列出「已在 Windows 交叉编译 + PE 审计通过，运行时 Named Pipe 端到端待 Windows 实机或 CI `windows-latest` 验证」。
 6. **禁止 `git commit` / `git push`**，也不要改动 `crates/core` 或无关 UI 视图文件。

@@ -1,12 +1,38 @@
+# Build outputs & shared cargo target symlink
+# Note: root `target` may be a symlink; `target/` only matches real dirs,
+# so list both forms.
 target/
-# 根 target/ 是指向 cargo 共享缓存目录的符号链接：`target/`（尾斜杠）只匹配
-# 实体目录、不匹配软链本体，故需无斜杠形式补一条。
 target
+dist/
+
+# Secrets, local vaults & private keys (never commit!)
+.env
+.env.*
+!.env.example
+*.kvlt
+*.kvlt.bak
+*.kvbak
+*.kdbx
+*.kdbx.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.gpg
+*.asc
+
+# Packaged archives & temporary logs
+*.tar.gz
+*.tar.gz.sha256
+*.zip
+*.dmg
+*.log
 *.tmp
 *.bak
+
+# Editors, OS & local agent session dirs
 .idea/
 .vscode/
 .DS_Store
-
-# Claude Code 本地会话/代理目录（与交付无关）
+Thumbs.db
 .claude/

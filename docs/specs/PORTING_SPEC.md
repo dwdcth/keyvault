@@ -25,7 +25,7 @@
 ## 2. Workspace 目录与模块划分
 
 ```text
-/mnt/s790/project/key/
+<repo-root>/
 ├── Cargo.toml                     # Workspace 根配置 (resolver = "2", edition = "2024")
 ├── README.md                      # 架构说明、构建运行、已实现能力与路线图
 ├── PORTING_SPEC.md                # 本规格书
