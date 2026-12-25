@@ -117,11 +117,14 @@ impl App for KeyVaultApp {
             drop(ui.toast(toast.title).description(toast.body).tone(tone));
         }
 
-        // TOTP 倒计时或剪贴板自动清空倒计时进行中时每秒重绘（否则侧栏计数静止）。
+        // TOTP 倒计时或剪贴板自动清空倒计时进行中时每秒重绘（否则侧栏计数静止）；
+        // 开启了定时 Bitwarden 自动同步时每 60 秒唤醒一次（不会重置自动锁定计时）。
         let totp_tick = !self.locked
             && self.item(self.vault_selected.as_deref()).is_some_and(|i| i.has_totp());
         if totp_tick || self.clipboard_deadline.is_some() {
             ui.request_repaint_after(std::time::Duration::from_secs(1));
+        } else if crate::bw_auto_sync::has_periodic_enabled(self) {
+            ui.request_repaint_after(std::time::Duration::from_secs(60));
         }
     }
 
@@ -576,6 +579,9 @@ impl App for KeyVaultApp {
                 }
             }
         }
+
+        // ===== Bitwarden 自动同步调度（解锁后与定时后台拉取，复用 cloud_busy）=====
+        crate::bw_auto_sync::poll(self);
 
         // ===== 剪贴板自动清空 =====
         if let Some(deadline) = self.clipboard_deadline

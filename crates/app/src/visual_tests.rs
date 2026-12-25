@@ -203,4 +203,66 @@ fn export_offscreen_screenshots() {
         save_png(target.snapshot(), &file);
         assert!(file.is_file());
     }
+
+    // ===== 锁定页（多历史密码库下拉框）=====
+    {
+        let mut app = make_demo_app(Tab::Vault, false);
+        app.locked = true;
+        app.first_run = false;
+        let cur = app.vault_path.to_string_lossy().into_owned();
+        app.cfg.recent_vaults = vec![
+            cur,
+            "/Users/mac/.local/share/keyvault/work.kvlt".to_owned(),
+            "/Users/mac/.local/share/keyvault/personal.kvlt".to_owned(),
+        ];
+        let file = out.join("lock_history_light.png");
+        render_case_png(&mut app, &file, false);
+    }
+
+    // ===== Bitwarden 同步弹窗（记住密码 + 自动同步开启）=====
+    {
+        let mut app = make_demo_app(Tab::Accounts, false);
+        let bw_id = app
+            .vault
+            .as_ref()
+            .and_then(|v| {
+                v.accounts.iter().find(|a| {
+                    matches!(
+                        a.kind,
+                        keyvault_core::model::AccountKind::Bitwarden { .. }
+                    )
+                })
+            })
+            .map(|a| a.id.clone());
+        if let Some(id) = bw_id {
+            if let Some(vault) = app.vault.as_mut() {
+                vault.sync_state.account_prefs.insert(
+                    id.clone(),
+                    keyvault_core::model::SyncAccountPrefs {
+                        remember_password: true,
+                        auto_sync: true,
+                        auto_sync_interval_mins: 15,
+                        saved_password: Some(keyvault_core::model::SecretString::new(
+                            "demo-bw-password",
+                        )),
+                    },
+                );
+            }
+            app.bw_sync_target = Some(id);
+            let file = out.join("modal_bw_sync_light.png");
+            let mut target =
+                Offscreen::new(1280.0, 800.0, 1.0).expect("离屏目标创建失败（需含 CJK 字体）");
+            let mut ctx = Context::new(crate::theme::build_theme(
+                false,
+                app.set_accent,
+                app.set_compact,
+            ));
+            let _ = ctx.frame(&mut target, &mut app);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = ctx.frame(&mut target, &mut app);
+            let _ = ctx.frame(&mut target, &mut app);
+            save_png(target.snapshot(), &file);
+            assert!(file.is_file());
+        }
+    }
 }

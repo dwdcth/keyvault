@@ -18,12 +18,50 @@ use keyvault_core::bitwarden::{
     ConflictPair, resolve_conflict_keep_both, resolve_conflict_keep_local,
     resolve_conflict_take_remote,
 };
-use keyvault_core::model::{AccountKind, VaultItem};
+use keyvault_core::model::{AccountKind, SecretString, SyncAccountPrefs, VaultItem};
 
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::theme::fmt_rel_time;
 use crate::views::accounts::start_sync_worker;
 use crate::views::modals::field;
+
+/// Bitwarden 自动同步间隔选项（`"0"` = 仅解锁时同步一次）。
+const AUTO_SYNC_INTERVALS: &[(&str, &str)] = &[
+    ("0", "仅解锁时同步"),
+    ("5", "每 5 分钟"),
+    ("15", "每 15 分钟"),
+    ("30", "每 30 分钟"),
+    ("60", "每 60 分钟"),
+];
+
+/// Bitwarden 同步弹窗草稿（随打开的目标账户一次性初始化）。
+#[derive(Clone, Debug)]
+struct BwSyncDraft {
+    account_id: Option<String>,
+    password: String,
+    remember: bool,
+    auto_sync: bool,
+    interval_mins: String,
+}
+
+impl Default for BwSyncDraft {
+    fn default() -> Self {
+        Self {
+            account_id: None,
+            password: String::new(),
+            remember: false,
+            auto_sync: false,
+            interval_mins: "15".to_owned(),
+        }
+    }
+}
+
+fn interval_options() -> Vec<(String, String)> {
+    AUTO_SYNC_INTERVALS
+        .iter()
+        .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+        .collect()
+}
 
 /// 同步冲突 UI 状态：待解决冲突队列 + 弹窗开关（挂在 `KeyVaultApp::sync_conflicts`）。
 #[derive(Debug, Default)]
@@ -257,8 +295,8 @@ fn field_differs(local: &VaultItem, remote: &VaultItem) -> [bool; 5] {
 // ===== 2. Bitwarden 同步口令弹窗 =====
 
 /// Bitwarden 同步登录口令弹窗（key = "bw_sync_pw"）：账户页「同步 / 推送」
-/// 按钮置 `bw_sync_target` 后打开；服务器 / 邮箱只读行 + 主密码 +
-/// 「开始同步」（触发 `accounts::start_sync_worker` 后台登录 + 拉取）。
+/// 按钮置 `bw_sync_target` 后打开；支持「记住密码」（随 `.kvlt` 加密落盘）
+/// 与「自动同步」（解锁后及定时间隔后台拉取）。
 fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // Option 持有型触发器：目标账户存在但弹窗未开 → 打开。
     if app.bw_sync_target.is_some() && !ui.is_dialog_open("bw_sync_pw") {
@@ -280,6 +318,32 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         app.bw_sync_target = None;
         return;
     };
+    let stored_prefs = app
+        .vault
+        .as_ref()
+        .and_then(|vault| vault.sync_state.account_prefs.get(&account_id))
+        .cloned()
+        .unwrap_or_default();
+    let has_saved_pw = stored_prefs
+        .saved_password
+        .as_ref()
+        .is_some_and(|s| !s.is_empty());
+
+    // 切换目标账户或重新打开弹窗时一次性从已保存偏好初始化草稿。
+    let mut draft = ui.local("bw_sync_draft", BwSyncDraft::default);
+    if draft.account_id.as_deref() != Some(account_id.as_str()) {
+        draft = BwSyncDraft {
+            account_id: Some(account_id.clone()),
+            password: stored_prefs
+                .saved_password
+                .as_ref()
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_default(),
+            remember: stored_prefs.remember_password || has_saved_pw,
+            auto_sync: stored_prefs.auto_sync && (stored_prefs.remember_password || has_saved_pw),
+            interval_mins: stored_prefs.auto_sync_interval_mins.to_string(),
+        };
+    }
 
     ui.dialog("bw_sync_pw")
         .title("Bitwarden 同步")
@@ -293,12 +357,10 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             field(ui, "邮箱", |ui| {
                 ui.text(&email).text_sm().mono().truncate().w_fill();
             });
-            // 主密码（弹窗局部状态：clone 出 → 输入框 → 写回 local 存储；回车直接开始同步）。
-            let mut password = ui.local("bw_sync_pw", String::new);
             let mut submitted = false;
             field(ui, "主密码", |ui| {
                 submitted = ui
-                    .text_input(&mut password)
+                    .text_input(&mut draft.password)
                     .password()
                     .revealable()
                     .placeholder("Bitwarden 主密码")
@@ -306,7 +368,36 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .response()
                     .submitted();
             });
-            let pw_empty = password.is_empty();
+            // 记住密码 + 清除已存密码。
+            let mut forget_saved = false;
+            ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
+                if ui
+                    .switch(&mut draft.remember, "记住密码（加密保存在本地保险库）")
+                    .changed()
+                    && !draft.remember
+                {
+                    draft.auto_sync = false;
+                }
+                if has_saved_pw {
+                    forget_saved = ui.button("清除已存密码").ghost().small().clicked();
+                }
+            });
+            // 自动同步（开启自动联动记住密码）。
+            if ui
+                .switch(&mut draft.auto_sync, "自动同步（解锁后及定时拉取）")
+                .changed()
+                && draft.auto_sync
+            {
+                draft.remember = true;
+            }
+            if draft.auto_sync {
+                let opts = interval_options();
+                field(ui, "同步间隔", |ui| {
+                    ui.select(&mut draft.interval_mins, &opts).w_fill();
+                });
+            }
+
+            let pw_empty = draft.password.is_empty();
             // Wave 8：云端动作进行中禁用（cloud_busy 门控，防并发会话）。
             let busy = app.cloud_busy;
             let mut cancel = false;
@@ -324,8 +415,23 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             if submitted && !pw_empty && !busy {
                 go = true;
             }
-            // 写回局部存储（弹窗生命周期内持久；用后即弃，写回用克隆保留所有权）。
-            ui.local_mut("bw_sync_pw", String::new, |stored| *stored = password.clone());
+
+            if forget_saved {
+                if let Some(vault) = app.vault.as_mut() {
+                    vault.sync_state.account_prefs.remove(&account_id);
+                }
+                let _ = app.save_vault();
+                draft.password.clear();
+                draft.remember = false;
+                draft.auto_sync = false;
+                app.toast_ok("已清除", "已移除记住的 Bitwarden 主密码并关闭自动同步");
+            }
+
+            let next_draft = draft.clone();
+            ui.local_mut("bw_sync_draft", BwSyncDraft::default, |stored| {
+                *stored = next_draft;
+            });
+
             if cancel {
                 app.bw_sync_target = None;
                 clear_sync_pw(ui);
@@ -334,23 +440,44 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let Some(bus) = app.bus.clone() else {
                     return;
                 };
+                if let Some(vault) = app.vault.as_mut() {
+                    if draft.remember {
+                        let mins = draft.interval_mins.parse::<u32>().unwrap_or(15);
+                        vault.sync_state.account_prefs.insert(
+                            account_id.clone(),
+                            SyncAccountPrefs {
+                                remember_password: true,
+                                auto_sync: draft.auto_sync,
+                                auto_sync_interval_mins: mins,
+                                saved_password: Some(SecretString::new(draft.password.clone())),
+                            },
+                        );
+                    } else {
+                        vault.sync_state.account_prefs.remove(&account_id);
+                    }
+                }
+                let _ = app.save_vault();
+                crate::bw_auto_sync::mark_attempted(app.lock_epoch, &account_id);
                 app.bw_sync_target = None;
                 app.cloud_busy = true;
+                let password = draft.password;
                 clear_sync_pw(ui);
                 ui.close_dialog("bw_sync_pw");
                 start_sync_worker(&bus, server_url.clone(), email.clone(), password, account_id);
             }
         });
-    // Esc / 遮罩关闭：放弃本次同步（口令即弃）。
+    // Esc / 遮罩关闭：放弃未提交的草稿（口令即弃）。
     if ui.dialog_dismissed("bw_sync_pw") {
         app.bw_sync_target = None;
         clear_sync_pw(ui);
     }
 }
 
-/// 清空弹窗局部口令存储（取消 / 提交 / 关闭时调用；用后即弃）。
+/// 清空弹窗局部草稿（取消 / 提交 / 关闭时调用；用后即弃）。
 fn clear_sync_pw(ui: &mut Ui<'_>) {
-    ui.local_mut("bw_sync_pw", String::new, |stored| stored.clear());
+    ui.local_mut("bw_sync_draft", BwSyncDraft::default, |stored| {
+        *stored = BwSyncDraft::default();
+    });
 }
 
 #[cfg(test)]

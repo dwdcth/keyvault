@@ -32,18 +32,63 @@ fn lock_prev_path() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
     PREV_VAULT_PATH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 构造锁定页历史密码库下拉选项（去重并保证当前路径在列）。
-fn vault_history_options(recent: &[String], current: &Path) -> Vec<(String, String)> {
-    let cur_str = current.to_string_lossy().into_owned();
-    let mut paths: Vec<String> = Vec::with_capacity(recent.len() + 1);
-    if !cur_str.is_empty() {
-        paths.push(cur_str);
-    }
-    for p in recent {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() && !paths.iter().any(|x| x == trimmed) {
+/// 扫描当前保险库同目录下的其它 `.kvlt` 文件（排序返回；目录不可读时静默为空）。
+fn discover_sibling_vaults(current: &Path) -> Vec<String> {
+    let Some(dir) = current.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("kvlt"))
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    found
+}
+
+/// 用于路径去重的规范键（优先 `canonicalize`，文件暂不存在时退回原字符串）。
+fn path_dedup_key(raw: &str) -> String {
+    std::fs::canonicalize(raw)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw.to_owned())
+}
+
+/// 构造锁定页密码库下拉选项：当前路径置顶，合并 MRU 历史与同目录 `.kvlt` 并去重。
+fn vault_history_options(
+    recent: &[String],
+    current: &Path,
+    siblings: &[String],
+) -> Vec<(String, String)> {
+    let mut seen: Vec<String> = Vec::with_capacity(recent.len() + siblings.len() + 1);
+    let mut paths: Vec<String> = Vec::with_capacity(recent.len() + siblings.len() + 1);
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = path_dedup_key(trimmed);
+        if !seen.iter().any(|k| k == &key) {
+            seen.push(key);
             paths.push(trimmed.to_owned());
         }
+    };
+    let cur_str = current.to_string_lossy();
+    push_unique(&cur_str);
+    for p in recent {
+        push_unique(p);
+    }
+    for p in siblings {
+        push_unique(p);
     }
     paths
         .into_iter()
@@ -93,14 +138,20 @@ fn return_to_unlock(app: &mut KeyVaultApp, prev: &mut Option<PathBuf>) {
     }
 }
 
-/// 切换打开已有保险库文件（清掉残留密码与返回路径，防止串库）。
+/// 切换打开已有保险库文件（清掉残留密码与返回路径，并记住存在的文件）。
 fn switch_to_existing(app: &mut KeyVaultApp, prev: &mut Option<PathBuf>, chosen: PathBuf) {
     *prev = None;
+    let should_remember = chosen.is_file();
     app.vault_path = chosen;
     app.first_run = false;
     app.lock_password.clear();
     app.lock_confirm.clear();
     app.lock_error = None;
+    if should_remember {
+        let vp = app.vault_path.clone();
+        app.cfg.record_recent_vault(&vp);
+        app.save_cfg();
+    }
 }
 
 /// 渲染锁定 / 首次创建页（`app.locked` 时由 `app_run` 调用）。
@@ -309,16 +360,40 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         submit |= input.submitted();
     });
 
-    // 保险库文件路径：有多条历史记录时直接呈现下拉选择器，方便一键切换。
-    let history_opts = vault_history_options(&app.cfg.recent_vaults, &app.vault_path);
+    // 保险库文件路径：合并历史记录与同目录 `.kvlt`（目录扫描缓存 2 秒），超过 1 个时渲染下拉选择器。
+    let dir_key = app
+        .vault_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let vp_clone = app.vault_path.clone();
+    let siblings = ui.local_mut(
+        "lock_sibling_vaults_cache",
+        || (PathBuf::new(), None::<Instant>, Vec::<String>::new()),
+        |(cached_dir, cached_at, list)| {
+            let expired = cached_at
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+            if *cached_dir != dir_key || expired {
+                *cached_dir = dir_key.clone();
+                *cached_at = Some(Instant::now());
+                *list = discover_sibling_vaults(&vp_clone);
+            }
+            list.clone()
+        },
+    );
+    let history_opts = vault_history_options(&app.cfg.recent_vaults, &app.vault_path, &siblings);
     ui.column().gap(4).w_fill().children(|ui| {
-        ui.text("保险库文件").text_sm().muted();
         if history_opts.len() > 1 {
+            ui.text(format!("保险库文件（共 {} 个，点击切换）", history_opts.len()))
+                .text_sm()
+                .muted();
             let mut selected = app.vault_path.to_string_lossy().into_owned();
             if ui.select(&mut selected, &history_opts).w_fill().changed() {
                 switch_to_existing(app, &mut lock_prev_path(), PathBuf::from(selected));
             }
         } else {
+            ui.text("保险库文件").text_sm().muted();
             ui.text(app.vault_path.display())
                 .text_sm()
                 .mono()
@@ -677,10 +752,26 @@ mod tests {
                 "/a/work.kvlt".to_owned(),
             ],
             Path::new("/b/personal.kvlt"),
+            &["/c/backup.kvlt".to_owned(), "/a/work.kvlt".to_owned()],
         );
-        assert_eq!(opts.len(), 2);
+        assert_eq!(opts.len(), 3);
         assert_eq!(opts[0].0, "/b/personal.kvlt");
         assert!(opts[0].1.starts_with("personal.kvlt — "));
         assert_eq!(opts[1].0, "/a/work.kvlt");
+        assert_eq!(opts[2].0, "/c/backup.kvlt");
+    }
+
+    #[test]
+    fn discover_sibling_vaults_finds_only_kvlt_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.kvlt");
+        let b = dir.path().join("b.KVLT");
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&a, b"1").expect("write a");
+        std::fs::write(&b, b"2").expect("write b");
+        std::fs::write(&other, b"3").expect("write other");
+        let found = discover_sibling_vaults(&a);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|p| p.to_ascii_lowercase().ends_with(".kvlt")));
     }
 }

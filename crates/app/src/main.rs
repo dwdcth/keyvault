@@ -9,6 +9,7 @@ mod app_security;
 mod biometric;
 mod browser;
 mod bus;
+mod bw_auto_sync;
 mod daemon_client;
 mod daemon_ops;
 mod demo;

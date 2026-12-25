@@ -443,12 +443,48 @@ pub struct CipherMapping {
     pub dirty: bool,
 }
 
+/// 默认 Bitwarden 自动同步间隔（分钟）。
+const fn default_sync_interval_mins() -> u32 {
+    15
+}
+
+/// 单个 Bitwarden 账户的同步偏好（随保险库加密落盘，绝不写明文配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncAccountPrefs {
+    /// 是否记住 Bitwarden 主密码。
+    #[serde(default)]
+    pub remember_password: bool,
+    /// 是否启用自动同步（解锁后及按间隔定时拉取）。
+    #[serde(default)]
+    pub auto_sync: bool,
+    /// 自动同步间隔（分钟；`0` 表示仅解锁时同步一次，默认 15）。
+    #[serde(default = "default_sync_interval_mins")]
+    pub auto_sync_interval_mins: u32,
+    /// 记住的 Bitwarden 主密码（随 `.kvlt` 整体加密；取消记住立即清空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_password: Option<SecretString>,
+}
+
+impl Default for SyncAccountPrefs {
+    fn default() -> Self {
+        Self {
+            remember_password: false,
+            auto_sync: false,
+            auto_sync_interval_mins: default_sync_interval_mins(),
+            saved_password: None,
+        }
+    }
+}
+
 /// Bitwarden 云端同步状态（挂载在 [`Vault`] 上随保险库持久化；
 /// 非 Bitwarden 场景恒为空默认值）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncState {
     /// 本地条目 ID → cipher 映射。
     pub mappings: std::collections::BTreeMap<String, CipherMapping>,
+    /// Bitwarden 账户 ID → 记住密码与自动同步偏好（旧库缺省为空）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_prefs: std::collections::BTreeMap<String, SyncAccountPrefs>,
 }
 
 /// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。

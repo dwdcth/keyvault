@@ -305,6 +305,7 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
             .sync_state
             .mappings
             .retain(|item_id, _| !removed.iter().any(|item| &item.id == item_id));
+        vault.sync_state.account_prefs.remove(id);
         vault.items.retain(|item| item.account_id != id);
         vault.accounts.retain(|a| a.id != id);
     }
