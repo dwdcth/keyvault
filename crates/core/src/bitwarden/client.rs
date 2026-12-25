@@ -2,11 +2,11 @@
 //!
 //! 端点与请求形态（Clean-Room，对齐官方 API）：
 //!
-//! - `POST {base}/api/accounts/prelogin`：JSON `{"email"}`（无需 Bearer）
+//! - `POST {base}/identity/accounts/prelogin`：JSON `{"email"}`（无需 Bearer；404/405 时回退旧版 `/api/accounts/prelogin`）
 //!   → KDF 参数；
 //! - `POST {base}/identity/connect/token`：**form-urlencoded**
 //!   （`grant_type=password` / `username={email}` / `password={auth_hash_b64}`
-//!   / `scope="api offline_access"` / `client_id="cli"` 公共客户端无 secret）；
+//!   / `scope="api offline_access"` / `client_id="cli"` / `deviceType` / `deviceIdentifier` / `deviceName`）；
 //!   2FA：响应 400 且含 `TwoFactorProviders` → 回调取码重试，附
 //!   `twoFactorToken={code}` + `twoFactorProvider={0|1}`；
 //! - `GET {base}/api/sync`（Bearer）→ SyncResponse；
@@ -216,14 +216,26 @@ impl BitwardenClient {
         })
     }
 
-    /// prelogin：`POST /api/accounts/prelogin`（无需 Bearer）→ KDF 参数。
+    /// prelogin：`POST /identity/accounts/prelogin`（免认证主路径）→ KDF 参数；
+    /// 若服务端返回 404/405（极老版本 Vaultwarden），自动回退一次 `/api/accounts/prelogin`。
     pub fn prelogin(&self, email: &str) -> Result<PreloginResponse, CoreError> {
-        let response = self
+        let payload = PreloginRequest {
+            email: email.trim().to_owned(),
+        };
+        let mut response = self
             .http
             .post(self.transport.prelogin_url())
-            .json(&PreloginRequest { email: email.to_owned() })
+            .json(&payload)
             .send()
             .map_err(io_err)?;
+        if matches!(response.status().as_u16(), 404 | 405) {
+            response = self
+                .http
+                .post(self.transport.legacy_prelogin_url())
+                .json(&payload)
+                .send()
+                .map_err(io_err)?;
+        }
         let text = ensure_success("prelogin", response)?;
         serde_json::from_str(&text).map_err(|e| {
             CoreError::Format(format!("prelogin 响应解析失败: {e}"))
@@ -247,18 +259,30 @@ impl BitwardenClient {
         kdf: &PreloginResponse,
         two_factor: Option<&dyn TwoFactorCallback>,
     ) -> Result<LoginSecrets, CoreError> {
+        let email = email.trim();
         let master = MasterKey::derive(email, password, kdf)?;
         let auth_hash = master.auth_hash_b64(password);
+        let device_id = device_identifier(&self.transport.base_url, email);
+        let auth_email_hdr = auth_email_header(email);
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "password".to_owned()),
             ("username", email.to_owned()),
             ("password", auth_hash),
             ("scope", "api offline_access".to_owned()),
             ("client_id", "cli".to_owned()),
+            ("deviceType", device_type_code().to_owned()),
+            ("deviceIdentifier", device_id),
+            ("deviceName", "keyvault".to_owned()),
         ];
         let url = self.transport.login_url();
 
-        let mut response = self.http.post(&url).form(&form).send().map_err(io_err)?;
+        let mut response = self
+            .http
+            .post(&url)
+            .header("Auth-Email", &auth_email_hdr)
+            .form(&form)
+            .send()
+            .map_err(io_err)?;
         if response.status().as_u16() == 400 {
             // 可能是 2FA 要求（也可能只是密码错误，交由下方统一报错）。
             let body = response.text().map_err(io_err)?;
@@ -273,7 +297,13 @@ impl BitwardenClient {
             let code = callback.obtain(&prompt)?;
             form.push(("twoFactorToken", code));
             form.push(("twoFactorProvider", prompt.provider.as_u8().to_string()));
-            response = self.http.post(&url).form(&form).send().map_err(io_err)?;
+            response = self
+                .http
+                .post(&url)
+                .header("Auth-Email", &auth_email_hdr)
+                .form(&form)
+                .send()
+                .map_err(io_err)?;
             if response.status().as_u16() == 400 {
                 let retry_body = response.text().map_err(io_err)?;
                 if parse_two_factor_prompt(&retry_body, email).is_some() {
@@ -497,9 +527,50 @@ fn ensure_success(op: &str, response: reqwest::blocking::Response) -> Result<Str
         let status = response.status().as_u16();
         let body = response.text().unwrap_or_default();
         let head: String = body.chars().take(200).collect();
-        return Err(CoreError::Other(format!("Bitwarden {op} 失败: HTTP {status}: {head}")));
+        let hint = if op == "prelogin" && status == 401 {
+            "（请确认服务器地址为根域名且未套前置认证拦截，如 https://vault.example.com）"
+        } else {
+            ""
+        };
+        return Err(CoreError::Other(format!(
+            "Bitwarden {op} 失败: HTTP {status}: {head}{hint}"
+        )));
     }
     response.text().map_err(io_err)
+}
+
+/// Bitwarden `DeviceType` 枚举值（6=macOS / 7=Windows / 8=Linux Desktop）。
+const fn device_type_code() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "6"
+    } else if cfg!(windows) {
+        "7"
+    } else {
+        "8"
+    }
+}
+
+/// 生成稳定的 UUID 形态设备 ID（避免每次同步都被服务端判定为新设备）。
+fn device_identifier(base_url: &str, email: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"keyvault-device:");
+    hasher.update(base_url.trim_end_matches('/').as_bytes());
+    hasher.update(b":");
+    hasher.update(email.to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+/// 官方 `Auth-Email` 请求头值（小写去空白邮箱的 base64url 无填充编码）。
+fn auth_email_header(email: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(email.trim().to_ascii_lowercase().as_bytes())
 }
 
 /// 解析 2FA 提示：响应体 JSON 含 `TwoFactorProviders`（数组或对象键）且非空。

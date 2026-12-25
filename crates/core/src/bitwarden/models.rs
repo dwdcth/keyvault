@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-/// prelogin 请求体（`POST {base}/api/accounts/prelogin`）。
+/// prelogin 请求体（`POST {base}/identity/accounts/prelogin`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreloginRequest {
     /// 登录邮箱。
@@ -27,20 +27,21 @@ pub struct PreloginRequest {
 /// prelogin 响应（服务器要求的主密钥 KDF 参数）。
 ///
 /// `memory` 为官方 API 的 Argon2id 内存（**MiB**；派生时 × 1024 转 KiB）；
-/// 序列化字段兼容官方 `kdfIterations` / `kdfMemory` / `kdfParallelism`
-/// 与简写 `iterations` / `memory` / `parallelism` 两种形态。
+/// 序列化字段兼容官方 camelCase / PascalCase（`kdfIterations` / `KdfIterations` 等）
+/// 与简写 `iterations` / `memory` / `parallelism` 形态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreloginResponse {
     /// KDF 类型（见 [`KdfType`]）。
+    #[serde(alias = "Kdf")]
     pub kdf: u8,
     /// PBKDF2 迭代次数 / Argon2id 时间成本。
-    #[serde(alias = "kdfIterations")]
+    #[serde(alias = "kdfIterations", alias = "KdfIterations")]
     pub iterations: u32,
     /// Argon2id 内存（MiB），PBKDF2 时为 `None`。
-    #[serde(default, alias = "kdfMemory")]
+    #[serde(default, alias = "kdfMemory", alias = "KdfMemory")]
     pub memory: Option<u64>,
     /// Argon2id 并行度，PBKDF2 时为 `None`。
-    #[serde(default, alias = "kdfParallelism")]
+    #[serde(default, alias = "kdfParallelism", alias = "KdfParallelism")]
     pub parallelism: Option<u32>,
 }
 
@@ -228,15 +229,20 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    /// 以基地址构造（尾部 `/` 允许，内部去重）。
+    /// 以基地址构造（首尾空白与尾部 `/` 自动归一）。
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
-            base_url: base_url.into(),
+            base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
         }
     }
 
-    /// prelogin 端点：`{base}/api/accounts/prelogin`（官方 API 路径，无需 Bearer）。
+    /// prelogin 端点：`{base}/identity/accounts/prelogin`（Bitwarden / Vaultwarden 官方免认证路径）。
     pub fn prelogin_url(&self) -> String {
+        self.url("identity/accounts/prelogin")
+    }
+
+    /// 旧版 prelogin 回退端点：`{base}/api/accounts/prelogin`（仅在 `/identity/` 返回 404/405 时回退）。
+    pub fn legacy_prelogin_url(&self) -> String {
         self.url("api/accounts/prelogin")
     }
 
@@ -467,6 +473,10 @@ mod tests {
         let transport = HttpTransport::new("https://vault.bitwarden.com");
         assert_eq!(
             transport.prelogin_url(),
+            "https://vault.bitwarden.com/identity/accounts/prelogin"
+        );
+        assert_eq!(
+            transport.legacy_prelogin_url(),
             "https://vault.bitwarden.com/api/accounts/prelogin"
         );
         assert_eq!(
@@ -487,10 +497,10 @@ mod tests {
             "https://vault.bitwarden.com/api/sends"
         );
         // 自托管 Vaultwarden + 尾部 `/`：拼接时归一。
-        let self_hosted = HttpTransport::new("https://bw.example.com/");
+        let self_hosted = HttpTransport::new("  https://bw.example.com/  ");
         assert_eq!(
             self_hosted.prelogin_url(),
-            "https://bw.example.com/api/accounts/prelogin"
+            "https://bw.example.com/identity/accounts/prelogin"
         );
         assert_eq!(self_hosted.sync_url(), "https://bw.example.com/api/sync");
         assert_eq!(
@@ -501,7 +511,7 @@ mod tests {
         let mock = HttpTransport::new("http://127.0.0.1:38080");
         assert_eq!(
             mock.prelogin_url(),
-            "http://127.0.0.1:38080/api/accounts/prelogin"
+            "http://127.0.0.1:38080/identity/accounts/prelogin"
         );
     }
 }

@@ -466,7 +466,7 @@ mod tests {
 
         let server = MockServer::start(
             move |request| match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/accounts/prelogin") => ("200 OK".to_owned(), prelogin.clone()),
+                ("POST", "/identity/accounts/prelogin") => ("200 OK".to_owned(), prelogin.clone()),
                 ("POST", "/identity/connect/token") => ("200 OK".to_owned(), token.clone()),
                 ("POST", "/api/sends") => ("200 OK".to_owned(), created_body.clone()),
                 ("GET", "/api/sends") => ("200 OK".to_owned(), list_body.clone()),

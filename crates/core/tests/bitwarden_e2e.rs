@@ -267,12 +267,16 @@ fn route(
     let mut st = state.lock().expect("lock state");
     let ok_auth = || auth == Some(&format!("Bearer {TOKEN}"));
     match (method, path) {
-        ("POST", "/api/accounts/prelogin") => (
+        ("POST", "/identity/accounts/prelogin") => (
             "200 OK",
             serde_json::to_string(&st.prelogin).expect("prelogin json"),
         ),
         ("POST", "/identity/connect/token") => {
             let form = parse_form(body);
+            // Vaultwarden / 官方服务端必填设备元数据（防回归）。
+            assert!(form.contains_key("deviceType"), "缺少 deviceType");
+            assert!(form.contains_key("deviceIdentifier"), "缺少 deviceIdentifier");
+            assert!(form.contains_key("deviceName"), "缺少 deviceName");
             if let Some(expected_2fa) = st.two_factor_code.clone()
                 && form.get("twoFactorToken").map(String::as_str) != Some(expected_2fa.as_str())
             {

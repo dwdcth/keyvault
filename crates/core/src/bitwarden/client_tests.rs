@@ -194,8 +194,55 @@ fn cipher_write_response_parses_id_and_alias() {
 fn bitwarden_client_new_base_url() {
     let mut client = BitwardenClient::new("http://127.0.0.1:38080/").expect("客户端构造失败");
     // 会话初始为空；base 尾部 `/` 归一。
-    assert_eq!(client.transport.prelogin_url(), "http://127.0.0.1:38080/api/accounts/prelogin");
+    assert_eq!(client.transport.prelogin_url(), "http://127.0.0.1:38080/identity/accounts/prelogin");
+    assert_eq!(client.transport.legacy_prelogin_url(), "http://127.0.0.1:38080/api/accounts/prelogin");
     assert!(client.sync().is_err(), "未登录应报错");
+}
+
+#[test]
+fn prelogin_falls_back_to_legacy_api_on_404_and_parses_pascal_case() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        let mut paths = Vec::new();
+        for (status, body) in [
+            ("404 Not Found", "{}"),
+            (
+                "200 OK",
+                r#"{"Kdf":0,"KdfIterations":600000,"KdfMemory":null,"KdfParallelism":null}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 1024];
+            let n = stream.read(&mut buf).expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or_default().to_owned();
+            paths.push(first);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        }
+        paths
+    });
+    let client = BitwardenClient::new(format!("http://127.0.0.1:{port}")).expect("client");
+    let kdf = client.prelogin("User@Example.com").expect("fallback prelogin ok");
+    assert_eq!(kdf.kdf, 0);
+    assert_eq!(kdf.iterations, 600_000);
+    let paths = handle.join().expect("join");
+    assert!(paths[0].starts_with("POST /identity/accounts/prelogin "));
+    assert!(paths[1].starts_with("POST /api/accounts/prelogin "));
+}
+
+#[test]
+fn device_metadata_helpers_are_stable_and_valid() {
+    let a = device_identifier("https://vault.example.com/", "User@Example.com");
+    let b = device_identifier("https://vault.example.com", "user@example.com");
+    assert_eq!(a, b);
+    assert!(uuid::Uuid::parse_str(&a).is_ok());
+    assert_eq!(auth_email_header(" User@Example.com "), "dXNlckBleGFtcGxlLmNvbQ");
 }
 
 /// P0-11：仅当存在组织密钥时才要求 RSA `private_key`——
