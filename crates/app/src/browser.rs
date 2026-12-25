@@ -319,8 +319,14 @@ fn save_pairings(app: &mut KeyVaultApp) {
     }
 }
 
-/// 浏览器视角的凭据匹配（matcher 域名规则 + 回收站过滤）。
+/// 浏览器视角的凭据匹配（matcher 域名规则 + 回收站过滤 + 黑名单拦截）。
 fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<LoginEntry> {
+    // Blocked URIs（Wave 4）：命中黑名单的页面永不自动填充（含表单 URL 命中）。
+    if keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, url)
+        || submit_url.is_some_and(|s| keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, s))
+    {
+        return Vec::new();
+    }
     let Some(vault) = &app.vault else {
         return Vec::new();
     };

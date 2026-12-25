@@ -31,6 +31,11 @@
 //!                                               manifest 模块；host 二进制定位：当前可执行
 //!                                               文件同目录的 keyvault-browser-host）
 //!
+//! env list                                       全部环境变量条目（id/名称/变量数，Wave 4）
+//! env export <ID-OR-NAME> [--out <FILE>]         导出 .env 文本（缺省 stdout）
+//! env run <ID-OR-NAME> -- <CMD> [ARGS…]          以条目变量注入子进程运行（明文不落盘，
+//!                                               stdio 透传，退出码透传）
+//!
 //! mcp serve [--allow-secrets]                   stdio JSON-RPC 2.0 MCP Server：
 //!                                               方法 initialize / notifications/initialized /
 //!                                               ping / tools/list / tools/call；

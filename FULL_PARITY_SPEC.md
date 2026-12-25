@@ -111,7 +111,8 @@
 ### 4.4 Quick Search 独立悬浮快速搜索窗
 - 按全局热键 `ctrl-alt-f` 时支持打开轻量悬浮快速搜索面板（键盘 ↑/↓ 选条目、Enter 复制密码、Shift+Enter 复制用户名、Ctrl+T 复制 TOTP、Esc 关闭），免切主工作台页面。
 
-### 4.5 Placeholders（占位符）& 完整迁移导入 / 自动备份策略
+### 4.5 Placeholders（占位符）& 完整迁移导入 / 自动备份策略 / 高级搜索语法
+- **高级搜索字段限定语法（`crates/core/src/search_query.rs`）**：支持 `user:`/`username:`、`url:`/`site:`/`domain:`、`name:`/`title:`、`note:`、`tag:`、`folder:`、`type:`/`kind:`、`account:`、`has:totp`/`has:attachment`/`has:passkey`、`is:fav`/`is:trash` 及引号含空格值，AND 混用；主搜索框与 Quick Search 共用。
 - **Placeholders**：详情复制/浏览器填充/CLI 支持展开安全占位符（如 `{USERNAME}`、`{PASSWORD}`、`{TOTP}`、`{URL}`、`{REF:item_id:password}`），防循环引用（深度上限 4）。
 - **多源导入（Migrating）**：在既有 CSV/JSON/KDBX 基础上，扩展 **Bitwarden JSON**、**1Password `.1pif`/CSV**、**Chrome/Firefox 密码 CSV** 导入映射（全部走 `csv` / `serde_json`）。
 - **自动备份策略（Automatic Backups）**：支持配置保留份数、定期快照间隔、自定义备份目录与一键恢复备份列表。
@@ -210,9 +211,14 @@
 
 ---
 
+## Wave 5.5：长期维护基线与自动化 CI 门禁
+- **`UPSTREAM_BASELINE.md`**：记录三大上游基准锚点（`AChep/keyguard-app v3.15.0 / 2026-12-22`、`KeePassXC-Browser protocol 2.7.0`、`Bitwarden / Vaultwarden API`）、`cargo update` / `cargo audit` 升级检查清单、新增功能按小模块接入流程。
+- **`.github/workflows/ci.yml`**：自动执行全仓 `wc -l <= 800` 检查、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、Release 构建 + 全部二进制 `ldd` 零 WebKitGTK/GTK/OpenSSL/gpgme/libdbus/libusb 审计，以及可选定期 `cargo audit`。
+- **`README.md` 终版对齐**：汇总 Wave 0 → Wave 5.5 全部已实现能力、构建运行与低内存服务部署指引。
+
+---
+
 ## 推进顺序
-1. 当前：`wG:p2` 完成 **Wave 1**（Bitwarden 同步 + 冲突弹窗 + `.kdbx4` 写回 + HIBP + Sends）。
-2. 派发 **Wave 2**（按上表 A/B/C 三轨并行）。
-3. 派发 **Wave 3**（按上表 A/B/C 三轨并行）。
-4. 派发 **Wave 4**（按上表 A/B/C 三轨并行）。
-5. 派发 **Wave 5**（`keyvaultd` 后台常驻服务 + 局域网 HTTPS 共享，按上表 A/B/C 三轨并行）。
+1. 当前：`wG:p2` 完成 **Wave 4**（规则引擎 + 高级搜索 + 导入/备份/Env + UI 高级交互）。
+2. 派发 **Wave 5**（`keyvaultd` 后台常驻服务 + 局域网 HTTPS 共享 + 低内存实测门禁，按 A/B/C 三轨并行）。
+3. 执行 **Wave 5.5**（`UPSTREAM_BASELINE.md` + `.github/workflows/ci.yml` + `README.md` 终版汇总）。

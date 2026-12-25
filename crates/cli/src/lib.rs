@@ -15,6 +15,7 @@
 //!   `handle_request` 行级处理器）。
 
 pub mod ctx;
+pub mod env_cmd;
 pub mod gen_cmd;
 pub mod host_cmd;
 pub mod kdbx_cmd;
@@ -26,6 +27,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use keyvault_core::store;
+
+use env_cmd::EnvCmd;
 
 pub use ctx::{CliCtx, CliError, PASSWORD_ENV};
 
@@ -77,6 +80,11 @@ pub enum Commands {
     BrowserHost {
         #[command(subcommand)]
         cmd: HostCmd,
+    },
+    /// 环境变量条目（list / export / run，Wave 4）
+    Env {
+        #[command(subcommand)]
+        cmd: EnvCmd,
     },
     /// MCP stdio Server
     Mcp {
@@ -260,6 +268,11 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
             let ctx = CliCtx::resolve(vault_path, cli.password.as_deref(), false)?;
             let out = kdbx_cmd::dispatch(&ctx, cmd)?;
             println!("{out}");
+        }
+        Commands::Env { cmd } => {
+            // env run 的输出 / 退出码由子进程透传（dispatch 内不额外打印）。
+            let ctx = CliCtx::resolve(vault_path, cli.password.as_deref(), false)?;
+            env_cmd::dispatch(&ctx, cmd)?;
         }
         Commands::Mcp { cmd } => {
             let McpCmd::Serve { allow_secrets } = cmd;

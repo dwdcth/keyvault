@@ -3085,6 +3085,7 @@ dependencies = [
  "passwords",
  "pbkdf2",
  "rand 0.10.5",
+ "regex",
  "reqwest",
  "rsa 0.10.0",
  "serde",

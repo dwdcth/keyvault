@@ -15,6 +15,7 @@
 //! | 密码/PIN 生成 | `passwords 3.1.19` |
 //! | 助记词词表 | `diceware-wordlists 1.2.3`（EFF wordlist） |
 //! | URL 解析 | `url 2.5.9` |
+//! | URL 匹配 Regex 模式 | `regex 1.13`（Wave 4） |
 //! | HIBP SHA-1 前缀 | `sha1 0.11` |
 //! | Bitwarden 云端同步 HTTP | `reqwest 0.12`（rustls，零 native-tls） |
 //! | Bitwarden 密钥派生 | `pbkdf2 0.13` · `hkdf 0.13` · `hmac 0.13` · `argon2 0.6` |
@@ -395,21 +396,160 @@
 //! // COSE Key CBOR：Es256 {1:2,3:-7,-1:1,-2:x,-3:y}；EdDsa {1:1,3:-8,-1:6,-2:pk}。
 //! ```
 
+//! ### `url_match`（条目级 URL 匹配模式 / 黑名单 / 覆盖改写，Wave 4）
+//!
+//! 匹配模式经条目**自定义字段**承载（模型零改动）：label ==
+//! [`url_match::MODE_FIELD`]（`"url-match-mode"`）的字段 value 存模式名；
+//! 缺省 / 未知值 → `BaseDomain`。
+//! ```ignore
+//! pub enum MatchMode { BaseDomain, Host, Exact, StartsWith, Regex, Never }
+//! impl MatchMode {
+//!     pub fn parse(s: &str) -> Option<Self>;   // "base-domain"/"host"/"exact"/
+//!                                             // "starts-with"/"regex"/"never"（大小写不敏感）
+//!     pub fn label(self) -> &'static str;      // 中文名（设置 / 详情显示用）
+//!     pub fn as_str(self) -> &'static str;     // 持久化名（= parse 输入）
+//! }
+//! pub const MODE_FIELD: &str = "url-match-mode";
+//! pub fn item_match_mode(item: &VaultItem) -> MatchMode;   // 读自定义字段，缺省 BaseDomain
+//! pub fn matches_with_mode(mode: MatchMode, item_url: &str, page_url: &str) -> bool;
+//! // BaseDomain：与 browser-bridge matcher.rs 现行语义完全一致（scheme http/https 等价、
+//! //   host 相等或页面是条目子域、端口双方未显式视为相等 / 其余按缺省对齐、路径查询忽略、
+//! //   任一解析失败 → false）；
+//! // Host：仅 host 完全相等（大小写不敏感），scheme/端口/路径全忽略；解析失败 → false；
+//! // Exact：字符串 trim 后完全相等（不做 URL 归一）；
+//! // StartsWith：page_url 字符串以 item_url 为前缀（区分大小写）；
+//! // Regex：item_url 作为正则（regex crate），Regex::new 失败 → false，成功 → is_match(page_url)；
+//! // Never：恒 false。
+//! pub fn is_blocked(blocked: &[String], url: &str) -> bool;
+//! // 黑名单判定：pattern == url → true；pattern 可解析为 URL → 取 host，页面 host 相等
+//! // 或以 ".{pattern host}" 结尾 → true；pattern 非法 URL → 按裸 host 串比较（相等或
+//! // ".{pattern}" 后缀）；全部未命中 → false。空 url / 空列表恒 false。
+//! pub fn apply_override(template: &str, url: &url::Url) -> String;
+//! // 模板占位：{url} 完整串 / {scheme} / {host} / {port}（无显式端口 → 已知缺省端口数字）/
+//! // {path}（以 / 开头，空 → "/"）/ {query}（含 ? 前缀，空 → ""）；未知占位原样保留。
+//! pub fn resolve_override(overrides: &[config::UrlOverride], url: &str) -> Option<String>;
+//! // 逐条用 BaseDomain 语义匹配 pattern，首个命中者套用其 template；无命中 → None。
+//! ```
+//!
+//! ### `placeholders`（安全占位符展开，Wave 4）
+//! ```ignore
+//! pub const MAX_DEPTH: usize = 4;
+//! pub fn expand(template: &str, item: &VaultItem, vault: &Vault, unix_time: u64)
+//!     -> Result<String, CoreError>;
+//! // {USERNAME}/{PASSWORD}/{URL}/{NOTES} → 本条目对应字段（URL 取 primary_url，无 → 空串）；
+//! // {TOTP} → totp::code(item.totp, unix_time)；无 TOTP 配置 → Err(Format)。
+//! // {REF:<item_id>:<field>}：field ∈ username|password|url|totp|notes；目标条目不存在 →
+//! //   Err(Format)；目标字段值继续递归展开（同规则），嵌套深度 > MAX_DEPTH 或自引用 →
+//! //   Err(Format("占位符引用深度超上限"))。未知占位符原样保留；无占位符原样返回。
+//! ```
+//!
+//! ### `email_relay`（邮箱别名转发适配器，Wave 4）
+//! ```ignore
+//! pub enum RelayProvider { SimpleLogin, AddyIo, FirefoxRelay, DuckDuckGo }
+//! impl RelayProvider {
+//!     pub fn parse(s: &str) -> Option<Self>;  // "simplelogin"/"addy"/"firefox"/"duck"
+//!     pub fn label(self) -> &'static str;     // 中文名
+//! }
+//! pub fn default_base_url(provider: RelayProvider) -> &'static str;
+//! // https://app.simplelogin.io / https://app.addy.io /
+//! // https://relay.firefox.com / https://quack.duckduckgo.com
+//! pub struct RelayConfig { pub provider: RelayProvider, pub base_url: String,
+//!     pub api_key: SecretString, pub timeout_secs: u64 }
+//! pub fn create_alias(cfg: &RelayConfig, label: Option<&str>) -> Result<String, CoreError>;
+//! // base_url 空 → default_base_url；reqwest blocking + timeout；四家请求 / 响应形态：
+//! //   SimpleLogin  POST {base}/api/alias/new          Bearer；body {"note":label?}；resp {"alias"}
+//! //   Addy.io      POST {base}/api/v1/aliases         Bearer；body {"description":label?}；resp {"data":{"email"}}
+//! //   Firefox      POST {base}/api/v1/relayaddresses  Bearer；body {"enabled":true,"description":label?}；
+//! //                                                             resp {"full_address"}（回退 "address"）
+//! //   DuckDuckGo   POST {base}/email/addresses        Bearer；body {}；resp {"address"}
+//! // 非 2xx → Err(Format 含状态码)；网络 / 解析失败 → Err(Other)。
+//! // 单测：本地 TcpListener mock HTTP（手写请求行 / 头 / 体断言 + 响应）。
+//! ```
+//!
+//! ### `search_query`（高级搜索字段限定语法，Wave 4）
+//! ```ignore
+//! pub struct ParsedQuery { /* keywords + 各维度限定值（Vec<String>，AND 语义） */ }
+//! pub fn parse(query: &str) -> ParsedQuery;
+//! // 限定词（前缀大小写不敏感）：user:/username:、url:/site:/domain:、name:/title:、
+//! // note:、tag:、folder:、account:、type:/kind:、has:totp|attachment|passkey、
+//! // is:fav|trash。双引号值支持含空格（name:"My Bank"）；未知前缀整 token 按普通
+//! // 关键词处理；绝不 panic。
+//! pub struct QueryContext { pub folder_names: BTreeMap<String,String>,   // folder_id → name
+//!     pub account_labels: BTreeMap<String,String> }                     // account_id → label
+//! pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bool;
+//! // keywords 沿用 search.rs 档位语义（AND）；限定值一律子串不敏感命中对应字段；
+//! // folder: 命中 folder_id 或 ctx 名字；account: 同理；type: 值匹配 ItemKindTag 英文
+//! // 名（login/card/…）或中文标签；has:passkey = urls 含 "passkey://" 前缀或自定义
+//! // 字段 label == "passkey"（约定锚点）；is:fav/is:trash 布尔过滤。
+//! pub fn has_limiters(q: &ParsedQuery) -> bool;   // 是否含任一限定词（无 → 纯关键词）
+//! ```
+//!
+//! ### `importers`（多源迁移导入，Wave 4）
+//! ```ignore
+//! pub struct ImportResult { pub items: Vec<VaultItem>, pub folders: Vec<Folder> }
+//! pub fn import_bitwarden_json(text: &str, account_id: &str) -> Result<ImportResult, CoreError>;
+//! // 明文 JSON 导出（{"encrypted":false,"folders":[..],"items":[..]}）；encrypted:true →
+//! // Err(Unsupported)。type 1=Login/2=Note/3=Card/4=Identity 尽力映射；totp 字段为
+//! // otpauth URI（parse_otpauth）或裸 Base32；deletedDate 非空 → deleted+deleted_at；
+//! // uris[].uri → urls；favorite / notes / fields(名/值/隐藏)；folders 重建（新 UUID，
+//! // 旧 folderId 映射到 item.folder_id）。条目全部换新 UUID，时间戳取当前。
+//! pub fn import_1password_csv(text: &str, account_id: &str) -> Result<ImportResult, CoreError>;
+//! // 列 Title,Url,Username,Password,Notes（宽松列名匹配，坏行跳过）。
+//! pub fn import_chrome_csv(text: &str, account_id: &str) -> Result<ImportResult, CoreError>;
+//! // 列 name,url,username,password[,note]。
+//! pub fn import_firefox_csv(text: &str, account_id: &str) -> Result<ImportResult, CoreError>;
+//! // UTF-8 BOM 必须剥（\u{feff}）；列 url,username,password,httpRealm,…；url 与
+//! // username 皆空的行跳过。
+//! // 整体非 CSV/JSON → Err(Format)；行级坏数据跳过不报错。
+//! ```
+//!
+//! ### `backup`（自动备份快照 / 轮换 / 恢复，Wave 4）
+//! ```ignore
+//! pub struct BackupInfo { pub path: PathBuf, pub size_bytes: u64,
+//!     pub at: Option<DateTime<Utc>> }               // at 从文件名解析
+//! pub fn snapshot(vault_path: &Path, dir: &Path, keep: u32, now: DateTime<Utc>)
+//!     -> Result<PathBuf, CoreError>;
+//! // fs::copy → dir/keyvault-<YYYYmmdd-HHMMSS>.kvlt.bak（目录不存在则建；同名已存在
+//! // 追加 -2/-3 序号）；成功后按文件名降序只保留最新 keep 份；返回新备份路径。
+//! pub fn list_backups(dir: &Path) -> Vec<BackupInfo>;  // 按时间降序；目录不存在 → 空
+//! pub fn restore(backup: &Path, vault_path: &Path) -> Result<(), CoreError>;  // .tmp + rename 原子替换
+//! pub fn due_for_snapshot(last: Option<DateTime<Utc>>, interval_hours: u32, now: DateTime<Utc>) -> bool;
+//! // last=None → true；interval=0 → false；否则 now-last >= interval 小时。
+//! ```
+//!
+//! ### `env_export`（.env 解析导出 + 子进程注入，Wave 4）
+//! ```ignore
+//! pub fn parse_env(text: &str) -> Vec<EnvVar>;
+//! // 支持 KEY=VALUE / "双引号"（内部 \" 转义）/ '单引号' / export 前缀 / # 注释行 /
+//! // 空行忽略 / 无 = 行忽略 / 行内 # 属于值不截断。
+//! pub fn to_env_text(vars: &[EnvVar]) -> String;    // 保持输入顺序；值含空白/=/#/引号时双引号包裹转义
+//! pub fn run_with_env(vars: &[EnvVar], program: &str, args: &[&str]) -> Result<i32, CoreError>;
+//! // Command 继承父环境 + 注入 vars（覆盖同名）；启动失败 → Err(Io)；信号终止 →
+//! // Err(Other)；正常返回退出码。明文仅存于本进程与子进程内存（不落盘）。
+//! ```
+
 pub mod attachments;
+pub mod backup;
 pub mod bitwarden;
 pub mod config;
 pub mod crypto;
+pub mod email_relay;
+pub mod env_export;
 pub mod error;
 pub mod export;
 pub mod generator;
 pub mod hibp;
+pub mod importers;
 pub mod kdbx;
 pub mod model;
 pub mod passkeys;
+pub mod placeholders;
 pub mod search;
+pub mod search_query;
 pub mod sends;
 pub mod store;
 pub mod totp;
+pub mod url_match;
 pub mod watchtower;
 pub mod yubikey;
 

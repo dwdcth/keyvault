@@ -10,11 +10,13 @@
 
 pub mod accounts;
 pub mod generator;
+pub mod generator_relay;
 pub mod lock;
 pub mod modals;
 pub mod modals_browser;
 pub mod modals_ssh;
 pub mod modals_sync;
+pub mod quick_search;
 pub mod sends;
 pub mod sends_cloud;
 pub mod settings;

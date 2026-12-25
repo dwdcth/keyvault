@@ -40,6 +40,8 @@ impl App for KeyVaultApp {
         } else {
             crate::shell::render(self, ui);
             crate::views::modals::render_all(self, ui);
+            // Quick Search 悬浮面板（Wave 4）：热键触发，独立于当前页签。
+            crate::views::quick_search::render(self, ui);
         }
 
         // Toast 队列统一弹出（后台线程经 UiBus 推入 / 视图直接推入）。
@@ -152,9 +154,10 @@ impl App for KeyVaultApp {
                 if Some(shortcut) == self.hotkey_show {
                     self.request_open_main(None);
                 } else if Some(shortcut) == self.hotkey_search {
+                    // Quick Search 悬浮面板（Wave 4）：唤窗 + 置一次性触发器，
+                    // 面板本体在 `views::quick_search::render` 内打开。
                     self.request_open_main(None);
-                    self.tab = crate::app::Tab::Vault;
-                    self.vault_search.clear();
+                    self.quick_search_trigger = true;
                 }
             }
         }

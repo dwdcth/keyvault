@@ -18,11 +18,11 @@ const LABEL_W: f32 = 84.0;
 
 /// 生成器页渲染。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // 懒初始化：非 SSH 页签首次进入先补一个结果。
+    // 懒初始化：非 SSH / 邮箱别名页签首次进入先补一个结果。
     // 每个页签只自动尝试一次（`ui.local_mut` 局部标志）：若生成 Err（如
     // PIN 12 位且不重复这类不可行组合），结果保持为空，避免逐帧重试
     // 轰炸 Toast；改选项或点「重新生成」仍会立即重试。
-    if app.gen_tab != GenTab::SshKey {
+    if app.gen_tab != GenTab::SshKey && app.gen_tab != GenTab::EmailRelay {
         let tab_idx: u8 = app.gen_tab as u8;
         let attempted: bool = ui.local_mut(("gen_auto_init", tab_idx), || false, |v| *v);
         if !attempted && app.gen_result.is_empty() {
@@ -31,15 +31,22 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     }
 
-    // 子页签切换 → 按新页签立即重新生成（SSH 页签不自动重建）。
+    // 子页签切换 → 按新页签立即重新生成（SSH / 邮箱别名页签不自动重建）。
     let changed = ui.segmented(&mut app.gen_tab).children(|group| {
         group.item(GenTab::Password, "密码");
         group.item(GenTab::Passphrase, "助记词");
         group.item(GenTab::Pin, "PIN");
         group.item(GenTab::SshKey, "SSH 密钥");
+        group.item(GenTab::EmailRelay, "邮箱别名");
     });
-    if changed {
+    if changed && app.gen_tab != GenTab::EmailRelay {
         regenerate(app);
+    }
+
+    // ===== 邮箱别名页签：整体委托独立视图（Wave 4） =====
+    if app.gen_tab == GenTab::EmailRelay {
+        super::generator_relay::render(app, ui);
+        return;
     }
 
     // ===== 结果卡 =====
@@ -52,6 +59,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         GenTab::Passphrase => passphrase_options(app, ui, &mut dirty),
         GenTab::Pin => pin_options(app, ui, &mut dirty),
         GenTab::SshKey => ssh_options(app, ui),
+        // 邮箱别名页签在 render 顶部已整体委托并 return，此 arm 仅为穷尽性。
+        GenTab::EmailRelay => {}
     }
     if dirty {
         regenerate(app);
@@ -91,8 +100,8 @@ pub fn regenerate(app: &mut KeyVaultApp) {
                 Err(e) => app.toast_err("生成失败", e.to_string()),
             }
         }
-        // SSH 密钥由选项卡内按钮显式生成，切页签不自动重建。
-        GenTab::SshKey => {}
+        // SSH 密钥由选项卡内按钮显式生成；邮箱别名由独立视图生成，切页签不自动重建。
+        GenTab::SshKey | GenTab::EmailRelay => {}
     }
 }
 
@@ -142,7 +151,9 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         regenerate(app);
                     }
                 }
-                GenTab::SshKey => {}
+                // SSH 由选项卡内按钮生成；邮箱别名走独立视图（render 已提前返回，
+                // 此 arm 仅为穷尽性）。
+                GenTab::SshKey | GenTab::EmailRelay => {}
             }
         });
 
@@ -154,6 +165,7 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 ui.text(&entropy_line).text_sm().muted();
             }
             GenTab::SshKey => ssh_result(app, ui),
+            GenTab::EmailRelay => {}
         }
     });
 }
@@ -164,8 +176,9 @@ fn entropy_bits(app: &KeyVaultApp) -> f64 {
         GenTab::Password => keyvault_core::generator::password_entropy_bits(&app.gen_pw_opts),
         GenTab::Passphrase => keyvault_core::generator::passphrase_entropy_bits(app.gen_pp_words),
         GenTab::Pin => app.gen_pin_len as f64 * (10.0_f64).log2(),
-        // SSH 密钥强度由算法保证（Ed25519 约 128 位），不在此展示。
-        GenTab::SshKey => 0.0,
+        // SSH 密钥强度由算法保证（Ed25519 约 128 位），不在此展示；
+        // 邮箱别名无熵值概念（由转发服务分配）。
+        GenTab::SshKey | GenTab::EmailRelay => 0.0,
     }
 }
 

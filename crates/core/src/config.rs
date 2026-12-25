@@ -68,6 +68,69 @@ pub struct ExternalTools {
     pub browser_path: String,
 }
 
+/// 单条 URL 覆盖规则（Wave 4）：命中 `pattern` 的 URL 在外部打开前按
+/// `template` 改写（占位 `{url}` / `{scheme}` / `{host}` / `{port}` /
+/// `{path}` / `{query}`，见 `url_match::apply_override`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlOverride {
+    /// 匹配模式（BaseDomain 语义）。
+    #[serde(default)]
+    pub pattern: String,
+    /// 改写模板。
+    #[serde(default)]
+    pub template: String,
+}
+
+/// URL 规则配置（`[url_rules]` 段，Wave 4；`#[serde(default)]` 保证旧配置兼容）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UrlRulesConfig {
+    /// Blocked URIs 黑名单：命中的页面浏览器桥接永不自动填充。
+    #[serde(default)]
+    pub blocked_uris: Vec<String>,
+    /// URL Overrides 覆盖规则列表。
+    #[serde(default)]
+    pub url_overrides: Vec<UrlOverride>,
+}
+
+/// 自动备份策略配置（`[backup]` 段，Wave 4）。
+/// Default：`auto_enabled: false` / `keep: 5` / `interval_hours: 24` / `dir: ""`
+/// （空串 = 保险库同目录下的 `backups/`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// 是否启用定期自动快照。
+    pub auto_enabled: bool,
+    /// 保留份数（轮换上限）。
+    pub keep: u32,
+    /// 快照间隔（小时；0 = 关闭）。
+    pub interval_hours: u32,
+    /// 自定义备份目录（空串 = 默认位置）。
+    pub dir: String,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            auto_enabled: false,
+            keep: 5,
+            interval_hours: 24,
+            dir: String::new(),
+        }
+    }
+}
+
+/// 邮箱别名转发配置（`[email_relay]` 段，Wave 4）。**只存非敏感项**：
+/// API Key 仅在会话内存（`SecretString`，Drop 擦除）中驻留，绝不写盘。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailRelayConfig {
+    /// 服务商持久化名（`email_relay::RelayProvider::parse` 输入形态）。
+    pub provider: String,
+    /// 自定义 API 基地址（空串 = 服务商默认端点）。
+    pub base_url: String,
+}
+
 /// 应用配置（`config.toml` 的完整形状）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,6 +157,15 @@ pub struct AppConfig {
     /// SSH Agent 守护进程（Wave 2）。
     #[serde(default)]
     pub ssh_agent: SshAgentConfig,
+    /// URL 规则（黑名单 / 覆盖改写，Wave 4）。
+    #[serde(default)]
+    pub url_rules: UrlRulesConfig,
+    /// 自动备份策略（Wave 4）。
+    #[serde(default)]
+    pub backup: BackupConfig,
+    /// 邮箱别名转发（Wave 4；API Key 不落盘）。
+    #[serde(default)]
+    pub email_relay: EmailRelayConfig,
 }
 
 /// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
@@ -145,6 +217,9 @@ impl Default for AppConfig {
             tools: ExternalTools::default(),
             browser: BrowserConfig::default(),
             ssh_agent: SshAgentConfig::default(),
+            url_rules: UrlRulesConfig::default(),
+            backup: BackupConfig::default(),
+            email_relay: EmailRelayConfig::default(),
         }
     }
 }
@@ -283,6 +358,23 @@ mod tests {
                 enabled: true,
                 socket_path: "/tmp/kv-agent.sock".to_owned(),
                 require_confirm: true,
+            },
+            url_rules: UrlRulesConfig {
+                blocked_uris: vec!["https://evil.example.com".to_owned()],
+                url_overrides: vec![UrlOverride {
+                    pattern: "https://internal.example.com".to_owned(),
+                    template: "https://internal.example.com:8443{path}".to_owned(),
+                }],
+            },
+            backup: BackupConfig {
+                auto_enabled: true,
+                keep: 9,
+                interval_hours: 12,
+                dir: "/tmp/kv-backups".to_owned(),
+            },
+            email_relay: EmailRelayConfig {
+                provider: "addy".to_owned(),
+                base_url: String::new(),
             },
         }
     }

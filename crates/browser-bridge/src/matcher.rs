@@ -1,72 +1,38 @@
-//! 条目 URL 与页面 URL 的域名匹配（KeePassXC-Browser 语义）：
+//! 条目 URL 与页面 URL 的域名匹配（KeePassXC-Browser 语义）。
 //!
-//! - scheme：`http` / `https` 视为等价（双向兼容），其他 scheme 须完全相等；
-//! - host：大小写不敏感（`url` crate 解析时已归一为小写，双保险处理）；
-//! - 端口：双方均未显式指定端口时视为相等（http/https 的缺省端口 80/443
-//!   在 scheme 等价语义下**不构成差异**）；其余情况按
-//!   `port_or_known_default()` 比较；
-//! - 子域：页面 host 等于条目 host，或以 `.{条目 host}` 结尾才算命中
-//!   （条目是可注册后缀、页面是其子域；**反向不算**，安全保守）；
-//! - 路径 / 查询字符串忽略；任一 URL 解析失败 → 不命中。
+//! Wave 4 起匹配引擎收敛到 `keyvault_core::url_match`（六种条目级匹配模式，
+//! 经条目自定义字段 `url-match-mode` 选择，缺省 `BaseDomain`）；本模块只保留
+//! 浏览器桥接侧的薄适配与既有语义测试：
+//!
+//! - [`url_matches`]：`BaseDomain` 模式的直通；
+//! - [`item_matches`]：按条目自身模式匹配（回收站条目恒 `false`）。
+//!
+//! `BaseDomain` 语义（与 `url_match::matches_with_mode` 一致）：scheme
+//! `http`/`https` 等价、其他 scheme 须完全相等；host 大小写不敏感；端口双方
+//! 均未显式时视为相等（其余按已知缺省对齐）；子域单向（页面是条目 host 的
+//! 子域才命中）；路径 / 查询忽略；任一 URL 解析失败 → 不命中。
 
 use keyvault_core::model::VaultItem;
-use url::Url;
+use keyvault_core::url_match::{item_match_mode, matches_with_mode, MatchMode};
 
-/// 条目 URL 与页面 URL 是否域名匹配。
+/// 条目 URL 与页面 URL 是否域名匹配（`BaseDomain` 模式）。
 ///
 /// 任一 URL 解析失败 → `false`。
 pub fn url_matches(item_url: &str, page_url: &str) -> bool {
-    let Ok(item) = Url::parse(item_url) else {
-        return false;
-    };
-    let Ok(page) = Url::parse(page_url) else {
-        return false;
-    };
-
-    // scheme：http/https 等价；其他须完全相等。
-    let both_web = matches!(item.scheme(), "http" | "https")
-        && matches!(page.scheme(), "http" | "https");
-    if !both_web && item.scheme() != page.scheme() {
-        return false;
-    }
-
-    // host（小写比较）。
-    let (Some(item_host), Some(page_host)) = (item.host_str(), page.host_str()) else {
-        return false;
-    };
-    let item_host = item_host.to_ascii_lowercase();
-    let page_host = page_host.to_ascii_lowercase();
-
-    // 子域：相等，或页面以 ".{条目 host}" 结尾（反向不算——条目是子域、页面
-    // 是裸后缀时不命中，防钓鱼条目放大授权范围）。
-    if page_host != item_host && !page_host.ends_with(&format!(".{item_host}")) {
-        return false;
-    }
-    // 端口（双方未显式指定视为相等；显式端口按已知缺省值对齐比较）。
-    ports_match(&item, &page)
+    matches_with_mode(MatchMode::BaseDomain, item_url, page_url)
 }
 
-/// 端口匹配：
-/// - 双方均未显式指定端口 → 相等（http/https 的缺省 80/443 在 scheme
-///   等价语义下不构成差异，这也是「http 条目 ↔ https 页面」能命中的前提）；
-/// - 其余情况按 `port_or_known_default()` 显式比较。
-fn ports_match(item: &Url, page: &Url) -> bool {
-    match (item.port(), page.port()) {
-        (Some(a), Some(b)) => a == b,
-        (Some(a), None) => Some(a) == page.port_or_known_default(),
-        (None, Some(b)) => Some(b) == item.port_or_known_default(),
-        (None, None) => true,
-    }
-}
-
-/// 条目是否命中页面：任一条目 URL 命中页面 URL **或** 表单提交 URL，
+/// 条目是否命中页面：按条目级匹配模式（`url-match-mode` 字段，缺省
+/// `BaseDomain`）判定任一条目 URL 命中页面 URL **或** 表单提交 URL，
 /// 且非回收站（`deleted` → 恒 `false`）。
 pub fn item_matches(item: &VaultItem, page_url: &str, submit_url: Option<&str>) -> bool {
     if item.deleted {
         return false;
     }
+    let mode = item_match_mode(item);
     item.urls.iter().any(|u| {
-        url_matches(u, page_url) || submit_url.is_some_and(|s| url_matches(u, s))
+        matches_with_mode(mode, u, page_url)
+            || submit_url.is_some_and(|s| matches_with_mode(mode, u, s))
     })
 }
 
@@ -74,7 +40,7 @@ pub fn item_matches(item: &VaultItem, page_url: &str, submit_url: Option<&str>) 
 mod tests {
     use super::*;
     use chrono::Utc;
-    use keyvault_core::model::{ItemKind, LoginData, SecretString};
+    use keyvault_core::model::{CustomField, ItemKind, LoginData, SecretString};
 
     /// 构造带 URL 列表的最小条目。
     fn item(urls: &[&str], deleted: bool) -> VaultItem {
@@ -100,6 +66,17 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    /// 带匹配模式字段的条目（Wave 4：`url-match-mode` 自定义字段）。
+    fn item_with_mode(urls: &[&str], mode: &str) -> VaultItem {
+        let mut base = item(urls, false);
+        base.fields = vec![CustomField {
+            label: keyvault_core::url_match::MODE_FIELD.to_owned(),
+            value: SecretString::new(mode),
+            hidden: false,
+        }];
+        base
     }
 
     /// 等价域名：完全一致 + 路径 / 查询差异不影响。
@@ -195,5 +172,23 @@ mod tests {
         // 多 URL 列表：任一命中即可。
         let multi = item(&["https://nope.org", "https://good.example.com"], false);
         assert!(item_matches(&multi, "https://good.example.com", None));
+    }
+
+    /// 条目级匹配模式（Wave 4）：`url-match-mode` 字段改变命中行为。
+    #[test]
+    fn item_match_mode_field_switches_semantics() {
+        // Host 模式：只比 host，端口 / 路径 / scheme 差异全部忽略。
+        let host_item = item_with_mode(&["https://example.com:8080"], "host");
+        assert!(item_matches(&host_item, "https://example.com", None));
+        // Never 模式：恒不命中。
+        let never = item_with_mode(&["https://example.com"], "never");
+        assert!(!item_matches(&never, "https://example.com", None));
+        // Exact 模式：字符串全等。
+        let exact = item_with_mode(&["https://example.com/login"], "exact");
+        assert!(item_matches(&exact, "https://example.com/login", None));
+        assert!(!item_matches(&exact, "https://example.com/other", None));
+        // 未知模式值 → 回退 BaseDomain（子域命中照常）。
+        let fallback = item_with_mode(&["https://example.com"], "nonsense");
+        assert!(item_matches(&fallback, "https://sub.example.com", None));
     }
 }

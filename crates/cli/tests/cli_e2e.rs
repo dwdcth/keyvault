@@ -413,3 +413,69 @@ fn browser_host_status_install_uninstall() {
     assert_eq!(host_cmd::status(&home).matches("未安装").count(), 5);
     assert!(host_cmd::uninstall(&home).is_err(), "无清单可删应如实报错");
 }
+
+// ===== env（Wave 4：list / export；run 的注入逻辑由 core::env_export 单测覆盖）=====
+
+/// 独立建库：1 个 Env 条目 + 1 个登录条目（列表过滤验证）。
+fn env_setup() -> (TempDir, CliCtx) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("vault.kvlt");
+    let mut vault = sample_vault();
+    vault.items.push(make_item("item-env", "部署变量", json!({
+        "kind": {"kind": "env", "variables": [
+            {"key": "DATABASE_URL", "value": "postgres://u:p@localhost/db"},
+            {"key": "API_TOKEN", "value": "tok-42"},
+        ]},
+    })));
+    store::create(&path, MASTER, &vault).expect("造库");
+    let ctx = CliCtx::resolve(path, Some(MASTER), false).expect("ctx");
+    (dir, ctx)
+}
+
+#[test]
+fn env_parse_surface() {
+    assert!(matches!(
+        parse(&["keyvault-cli", "env", "list"]).command,
+        Commands::Env { .. }
+    ));
+    assert!(matches!(
+        parse(&["keyvault-cli", "env", "export", "部署变量", "--out", "/tmp/x.env"]).command,
+        Commands::Env { .. }
+    ));
+    // `--` 后的子命令整段收集（clap last=true）
+    assert!(matches!(
+        parse(&["keyvault-cli", "env", "run", "部署变量", "--", "sh", "-c", "echo $API_TOKEN"])
+            .command,
+        Commands::Env { .. }
+    ));
+}
+
+#[test]
+fn env_list_and_export() {
+    use keyvault_cli::env_cmd::{self, EnvCmd};
+    let (_dir, ctx) = env_setup();
+    // export 到 stdout 走 print!（不可捕获）→ 用 --out 落文件断言内容。
+    let out_path = std::env::temp_dir().join(format!("kv-env-test-{}.env", std::process::id()));
+    env_cmd::dispatch(
+        &ctx,
+        &EnvCmd::Export {
+            id_or_name: "部署变量".into(),
+            out: Some(out_path.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+    let text = fs::read_to_string(&out_path).unwrap();
+    fs::remove_file(&out_path).ok();
+    assert!(text.contains("DATABASE_URL=postgres://u:p@localhost/db"), "{text}");
+    assert!(text.contains("API_TOKEN=tok-42"), "{text}");
+    // 非 Env 条目报错。
+    let err = env_cmd::dispatch(
+        &ctx,
+        &EnvCmd::Export {
+            id_or_name: "GitHub".into(),
+            out: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("不是环境变量类型"), "{err}");
+}

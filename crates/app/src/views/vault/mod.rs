@@ -16,6 +16,7 @@ use crate::app::KeyVaultApp;
 use crate::theme::{empty_state, fmt_rel_time, stat_card};
 
 mod attachments;
+mod bulk;
 mod detail;
 
 /// 类型过滤候选（含「全部」）。
@@ -137,6 +138,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 搜索 + 文件夹筛选行 =====
     search_row(app, ui);
 
+    // ===== 批量操作栏（Wave 4：选中为空时整体不渲染） =====
+    bulk::action_bar(app, ui);
+
     // ===== 回收站模式提示 =====
     if show_trash {
         ui.alert("正在查看回收站；条目可在详情面板恢复或彻底删除。")
@@ -178,12 +182,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 条目表格（列：名称 / 类型 / 用户名 / URL / 收藏 / 更新）。
+/// 条目表格（列：多选 / 名称 / 类型 / 用户名 / URL / 收藏 / 更新）。
 ///
 /// 行点击 → `pending_select` → 退出 `.show()` 后统一写回
-/// `app.vault_selected` / `app.vault_reveal_pw`。
+/// `app.vault_selected` / `app.vault_reveal_pw`；复选框 → `pending_toggle`
+/// → 退出闭包后统一写回 `ui.local_mut` 选中集合（由 `bulk` 模块管理）。
 fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f32) {
     let cols = [
+        TableColumn::new("").w(36).align(Align::Center),
         TableColumn::new("名称").w_fill(),
         TableColumn::new("类型").w(96),
         TableColumn::new("用户名").w(150),
@@ -194,12 +200,28 @@ fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f
     let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 480.0);
 
     // 延迟收集铁律：`.show()` 闭包内不触碰 `app`。
+    // 复选框状态快照（当前选中集合 → 逐行布尔）。
+    let checked: Vec<bool> = rows
+        .iter()
+        .map(|r| {
+            ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
+                sel.contains(&r.id)
+            })
+        })
+        .collect();
     let mut pending_select: Option<usize> = None;
+    let mut pending_toggle: Option<usize> = None;
     let _ = ui.table(&cols, rows.len()).h(table_h).show(|row, idx| {
         let r = &rows[idx];
         if r.deleted {
             row.tooltip("回收站条目 · 详情面板可恢复");
         }
+        // 多选复选框（Wave 4）。
+        row.cell(|ui| {
+            if bulk::checkbox(ui, &r.id, checked[idx]) != checked[idx] {
+                pending_toggle = Some(idx);
+            }
+        });
         // 名称：类型图标 + ghost 按钮（整行可点击）。
         row.cell(|ui| {
             ui.row().gap(7).items_center().children(|ui| {
@@ -223,7 +245,18 @@ fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f
         });
         row.text(r.updated.as_str()).text_sm().muted();
     });
-    // 退出 `.show()` 之后才允许 `&mut app`。
+    // 退出 `.show()` 之后才允许 `&mut app` / 写回选中集合。
+    if let Some(i) = pending_toggle
+        && let Some(r) = rows.get(i) {
+            let id = r.id.clone();
+            ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
+                if let Some(pos) = sel.iter().position(|x| *x == id) {
+                    sel.remove(pos);
+                } else {
+                    sel.push(id);
+                }
+            });
+        }
     if let Some(i) = pending_select
         && let Some(r) = rows.get(i) {
             app.vault_selected = Some(r.id.clone());
@@ -378,7 +411,8 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let muted = t.muted_foreground;
         ui.icon(IconName::Search).size(16).text_color(muted);
         ui.text_input(&mut app.vault_search)
-            .placeholder("搜索名称 / 用户名 / URL / 标签…")
+            .placeholder("搜索或 user: / site: / tag: / type: / has:totp …")
+            .tooltip("高级语法（AND 组合）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、has:totp / has:attachment / has:passkey、is:fav / is:trash；未知前缀按普通关键词处理")
             .w_fill();
         // 容器闭包（非表格闭包）内可直接 `&mut app`：变化后回写文件夹筛选。
         if ui.select(&mut folder_sel, &folder_opts).w(150).changed() {

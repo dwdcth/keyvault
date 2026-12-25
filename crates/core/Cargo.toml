@@ -32,6 +32,8 @@ data-encoding = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 csv = { workspace = true }
+# Wave 4：URL 匹配模式 Regex（url_match.rs）。
+regex = { workspace = true }
 # Wave 1：云端同步与在线安全情报（Bitwarden 真实同步 + HIBP + Sends）。
 reqwest = { workspace = true }
 # Wave 3：Passkeys 软件凭据（ES256 / EdDSA / COSE CBOR）。

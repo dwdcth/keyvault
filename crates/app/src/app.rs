@@ -131,6 +131,8 @@ pub struct KeyVaultApp {
     pub vault_selected: Option<String>,
     /// 详情面板是否显示明文密码。
     pub vault_reveal_pw: bool,
+    /// 快速搜索面板一次性触发器（全局热键 / 页头入口置位，`quick_search.rs` 消费）。
+    pub quick_search_trigger: bool,
 
     // ===== 生成器视图状态 =====
     /// 生成器子页签。
@@ -328,6 +330,7 @@ impl KeyVaultApp {
             vault_folder: None,
             vault_selected: None,
             vault_reveal_pw: false,
+            quick_search_trigger: false,
             gen_tab: GenTab::Password,
             gen_pw_opts: keyvault_core::generator::PasswordOptions::default(),
             gen_pp_words: 6,
@@ -687,7 +690,7 @@ impl KeyVaultApp {
             return ids;
         }
         let filter = self.search_filter();
-        let mut hits: Vec<&VaultItem> = keyvault_core::search::filter_items(&vault.items, &filter);
+        let mut hits: Vec<&VaultItem> = keyvault_core::search::filter_items_named(vault, &filter);
         // 回收站模式只显示已删除条目；普通模式只显示存活条目。
         // （`search::filter_items` 的 `show_trash` 语义是「回收站条目
         // 参与匹配」，在此收窄为纯回收站视图。）

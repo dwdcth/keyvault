@@ -49,6 +49,8 @@ data-encoding = "2.11.1"
 base64 = "0.23.1"
 hex = "0.4.3"
 csv = "1.4.0"
+# Wave 4：条目级 URL 匹配模式 `Regex`（USTC 镜像核实存，纯 Rust，无新动态库）。
+regex = "1.13.2"
 
 # 桌面 UI 侧
 cpui = "0.4.3"

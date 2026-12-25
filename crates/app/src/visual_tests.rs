@@ -32,6 +32,9 @@ fn demo_cfg() -> AppConfig {
         },
         browser: Default::default(),
         ssh_agent: Default::default(),
+        url_rules: Default::default(),
+        backup: Default::default(),
+        email_relay: Default::default(),
     }
 }
 

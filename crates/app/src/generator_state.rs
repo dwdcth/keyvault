@@ -13,6 +13,8 @@ pub enum GenTab {
     Pin,
     /// SSH 密钥。
     SshKey,
+    /// 邮箱别名（Email Relay，Wave 4）。
+    EmailRelay,
 }
 
 impl GenTab {
@@ -23,6 +25,7 @@ impl GenTab {
             Self::Passphrase => "助记词",
             Self::Pin => "PIN",
             Self::SshKey => "SSH 密钥",
+            Self::EmailRelay => "邮箱别名",
         }
     }
 }

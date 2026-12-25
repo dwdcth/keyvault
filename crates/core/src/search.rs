@@ -3,8 +3,14 @@
 //! 过滤维度（AND 组合）：回收站可见性 / 类型 / 收藏 / 文件夹 / 标签 / 账户。
 //! 关键词 `query` 按空白拆词（AND 语义），按 name 前缀 > name 包含 >
 //! username 前缀 / 包含 > 其他字段（URL/标签/备注）做相关性排序，同分保持原顺序。
+//!
+//! Wave 4 高级语法：`query` 先经 [`crate::search_query::parse`] 解析——
+//! `user:` / `site:` / `tag:` / `type:` / `has:totp` / `is:trash` 等限定词
+//! 作为额外 AND 条件过滤（见 `search_query` 契约），剩余普通关键词仍走上述
+//! 相关性排序。名字级 folder/account 匹配用 [`filter_items_named`]。
 
-use crate::model::{ItemKindTag, VaultItem};
+use crate::model::{ItemKindTag, Vault, VaultItem};
+use crate::search_query::{self, QueryContext};
 
 /// 搜索过滤条件（全维度 AND 组合；`query` 为空 = 不按关键词过滤）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,18 +61,64 @@ pub fn matches(item: &VaultItem, filter: &SearchFilter) -> bool {
 /// 按过滤条件筛出条目并按关键词相关性排序。
 ///
 /// - `query` 为空（或全空白）：保持原顺序，返回全部通过过滤的条目引用；
-/// - `query` 非空：按空白拆词（每个词都要命中才算匹配），条目档位取
+/// - `query` 非空：先解析高级限定词（`user:` / `tag:` / `has:totp` 等，AND
+///   过滤，folder/account 退化为 ID 子串——名字级匹配用 [`filter_items_named`]），
+///   剩余普通关键词按空白拆词（每个词都要命中才算匹配），条目档位取
 ///   各词中最差（最大）的一个，档位小者靠前，同分保持原相对顺序（稳定排序）。
 pub fn filter_items<'a>(items: &'a [VaultItem], filter: &SearchFilter) -> Vec<&'a VaultItem> {
+    filter_items_ctx(items, filter, &QueryContext::default())
+}
+
+/// [`filter_items`] 的名字级版本（Wave 4）：`folder:` / `account:` 限定词
+/// 除 ID 外还匹配文件夹名 / 账户显示名。主视图与 Quick Search 用本入口。
+pub fn filter_items_named<'a>(vault: &'a Vault, filter: &SearchFilter) -> Vec<&'a VaultItem> {
+    let ctx = QueryContext {
+        folder_names: vault
+            .folders
+            .iter()
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect(),
+        account_labels: vault
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.label.clone()))
+            .collect(),
+    };
+    filter_items_ctx(&vault.items, filter, &ctx)
+}
+
+/// 过滤主体（限定词 AND 过滤 + 关键词相关性排序）。
+fn filter_items_ctx<'a>(
+    items: &'a [VaultItem],
+    filter: &SearchFilter,
+    ctx: &QueryContext,
+) -> Vec<&'a VaultItem> {
     let matched: Vec<&VaultItem> = items.iter().filter(|item| matches(item, filter)).collect();
 
     let query = filter.query.trim();
     if query.is_empty() {
         return matched;
     }
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    // 高级语法：限定词先过滤（无限定词时零开销直通）。
+    let parsed = search_query::parse(query);
+    let limited: Vec<&VaultItem> = if search_query::has_limiters(&parsed) {
+        matched
+            .into_iter()
+            .filter(|item| search_query::matches_item(&parsed, item, ctx))
+            .collect()
+    } else {
+        matched
+    };
+    if parsed.keywords.is_empty() {
+        return limited;
+    }
+    let words: Vec<String> = parsed
+        .keywords
+        .iter()
+        .map(|k| k.to_lowercase())
+        .collect();
 
-    let mut ranked: Vec<(&VaultItem, u8)> = matched
+    let mut ranked: Vec<(&VaultItem, u8)> = limited
         .into_iter()
         .filter_map(|item| rank_item(item, &words).map(|rank| (item, rank)))
         .collect();
