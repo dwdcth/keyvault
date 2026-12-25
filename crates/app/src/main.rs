@@ -5,6 +5,7 @@
 
 mod app;
 mod app_run;
+mod biometric;
 mod browser;
 mod bus;
 mod daemon_client;

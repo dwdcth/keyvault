@@ -1,17 +1,158 @@
-//! 设置页「安全增强」节：系统密钥环快捷解锁 + 硬件密钥信息卡（Wave 3）。
+//! 设置页「安全增强」节：系统指纹解锁 + 系统密钥环快捷解锁 + 硬件密钥信息卡。
 //!
-//! 从 `settings.rs::render` 末尾挂载；交互逻辑在 `crate::keyring_unlock`
-//! （子代理 B 实现），本文件只做卡片与按钮接线。快捷解锁**默认关闭**：
-//! 只在用户点击「启用」时才把主密码写入系统密钥环（KeePassXC 同款安全模型）。
+//! 从 `settings.rs::render` 末尾挂载；指纹验证在 `crate::biometric`
+//! （Touch ID / Windows Hello / Linux fprintd），密钥环存取在 `crate::keyring_unlock`。
+//! 启用指纹解锁后，启动阶段将跳过静默免密解锁，改为要求指纹验证。
 use cpui::{IconName, Tone, Ui};
 
 use crate::app::KeyVaultApp;
+use crate::biometric::{self, BioPurpose};
 use crate::theme::card_style;
 
 /// 渲染「安全增强」卡片（settings.rs 挂载）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    render_biometric(app, ui);
     render_keyring(app, ui);
     render_hardware(app, ui);
+}
+
+/// 系统指纹 / 生物识别解锁卡（Touch ID / Windows Hello / Linux fprintd）。
+fn render_biometric(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let card = card_style(&t);
+    let provider = biometric::provider_name();
+    let avail = biometric::available_state();
+    let busy = biometric::is_busy();
+    let enabled = app.cfg.biometric_unlock;
+    let can_enable = !app.locked && app.master_password.is_some() && !app.first_run;
+
+    let mut want_enable = false;
+    let mut want_disable = false;
+    let mut want_test = false;
+    let mut want_reprobe = false;
+
+    ui.container(card).children(|ui| {
+        ui.heading(format!("系统指纹解锁（{provider}）"));
+        ui.text(
+            "通过系统原生生物识别验证后再从系统密钥环读取主密码解锁保险库。\
+             启用后，下次启动将跳过静默免密解锁，必须通过指纹验证。",
+        )
+        .text_sm()
+        .muted();
+
+        form_row(ui, "设备状态", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                match avail {
+                    Some(true) => {
+                        ui.badge("可用").success();
+                    }
+                    Some(false) => {
+                        ui.badge("不可用").tone(Tone::Warning);
+                    }
+                    None => {
+                        ui.badge("检测中").tone(Tone::Neutral);
+                    }
+                }
+                if enabled {
+                    ui.badge("已启用").success();
+                } else {
+                    ui.badge("未启用").tone(Tone::Neutral);
+                }
+                if ui
+                    .button("重新检测")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Refresh)
+                    .disabled(busy)
+                    .clicked()
+                {
+                    want_reprobe = true;
+                }
+            });
+        });
+
+        form_row(ui, "生物识别", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if !enabled {
+                    let mut btn = ui
+                        .button(format!("启用 {provider} 解锁"))
+                        .primary()
+                        .small()
+                        .icon(IconName::ShieldCheck);
+                    if !can_enable || avail != Some(true) || busy {
+                        let tip = if busy {
+                            "正在等待系统验证"
+                        } else if !can_enable {
+                            "请先解锁保险库后再启用"
+                        } else {
+                            "当前设备暂未检测到可用指纹/生物识别"
+                        };
+                        btn = btn.disabled(true).tooltip(tip);
+                    }
+                    if btn.clicked() {
+                        want_enable = true;
+                    }
+                } else {
+                    if ui
+                        .button(format!("禁用 {provider}"))
+                        .danger()
+                        .small()
+                        .icon(IconName::Trash)
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        want_disable = true;
+                    }
+                    if ui
+                        .button("测试验证")
+                        .outline()
+                        .small()
+                        .icon(IconName::Key)
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        want_test = true;
+                    }
+                }
+                if busy {
+                    ui.spinner();
+                    ui.text(format!("请在系统弹窗中完成 {provider} 验证…"))
+                        .text_sm()
+                        .muted();
+                }
+            });
+        });
+
+        ui.text(
+            "macOS 使用 LocalAuthentication（Touch ID）；Windows 使用 Windows Hello；\
+             Linux 调用 fprintd-verify（零 libdbus 依赖）。",
+        )
+        .text_sm()
+        .muted();
+    });
+
+    if want_reprobe
+        && let Some(bus) = app.bus.clone()
+    {
+        biometric::reprobe_availability_async(&bus);
+    }
+    if want_enable
+        && let Some(bus) = app.bus.clone()
+    {
+        biometric::start_verify(
+            &bus,
+            BioPurpose::Enable,
+            "验证身份以启用 KeyVault 指纹解锁",
+        );
+    }
+    if want_test
+        && let Some(bus) = app.bus.clone()
+    {
+        biometric::start_verify(&bus, BioPurpose::Test, "测试 KeyVault 指纹验证");
+    }
+    if want_disable {
+        biometric::disable(app);
+    }
 }
 
 /// 系统密钥环快捷解锁卡：状态徽章 + 启用（存入当前主密码）/ 清除。
@@ -92,7 +233,7 @@ fn render_keyring(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         }
 
-        ui.text("Linux 无 Secret Service 守护（如未装 gnome-keyring）时功能自动降级，不影响其他能力。")
+        ui.text("Linux 无 Secret Service 守护（如未装 gnome-keyring）时功能自动降级，不影响其他能力；若已启用「系统指纹解锁」，启动时将要求指纹而非自动免密。")
             .text_sm()
             .muted();
     });
@@ -104,16 +245,22 @@ fn render_keyring(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             return;
         };
         match crate::keyring_unlock::store(&app.vault_path, &password) {
-            Ok(()) => app.toast_ok(
-                "快捷解锁已启用",
-                "主密码已存入系统密钥环，下次启动自动解锁",
-            ),
+            Ok(()) => {
+                biometric::refresh_stored_cache(&app.vault_path);
+                app.toast_ok(
+                    "快捷解锁已启用",
+                    "主密码已存入系统密钥环，下次启动自动解锁",
+                );
+            }
             Err(e) => app.toast_err("启用失败", format!("系统密钥环不可用：{e}")),
         }
     }
     if clear_clicked {
         match crate::keyring_unlock::clear(&app.vault_path) {
-            Ok(()) => app.toast_ok("已清除", "快捷解锁凭据已从系统密钥环删除"),
+            Ok(()) => {
+                biometric::refresh_stored_cache(&app.vault_path);
+                app.toast_ok("已清除", "快捷解锁凭据已从系统密钥环删除");
+            }
             Err(e) => app.toast_err("清除失败", e),
         }
     }

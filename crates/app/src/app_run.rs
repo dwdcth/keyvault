@@ -159,9 +159,17 @@ impl App for KeyVaultApp {
                     );
                 }
             }
+            // 系统指纹 / 生物识别可用性后台探测（不阻塞首帧）。
+            if let Some(bus) = self.bus.as_ref() {
+                crate::biometric::probe_availability_async(bus);
+            }
             // Wave 3：启动一次性尝试系统密钥环快捷解锁（未启用 / 未存凭据为
-            // no-op；服务模式已接管时跳过，保持零本地解密副本）。
-            if self.locked && !self.first_run && !daemon_took_over {
+            // no-op；服务模式已接管或已启用指纹解锁时跳过——后者必须先过指纹验证）。
+            if self.locked
+                && !self.first_run
+                && !daemon_took_over
+                && !self.cfg.biometric_unlock
+            {
                 crate::keyring_unlock::try_auto_unlock(self);
             }
         }
@@ -452,6 +460,12 @@ impl App for KeyVaultApp {
                         );
                     }
                 }
+                AppMsg::BiometricAvailability(avail) => {
+                    crate::biometric::set_availability(avail);
+                }
+                AppMsg::BiometricDone { purpose, result } => {
+                    crate::biometric::on_done(self, purpose, result);
+                }
             }
         }
 
@@ -492,8 +506,11 @@ impl App for KeyVaultApp {
 
     fn close_requested(&mut self, window: Window) -> bool {
         // close-to-tray：主窗关闭请求只保存配置并返回（不退出不隐藏），
-        // 由 update 的常驻判定决定是否真正退出。
+        // 由 update 的常驻判定决定是否真正退出；启用「关闭即锁」时先清空内存锁定。
         if window == Window::MAIN {
+            if self.cfg.lock_on_close && !self.locked && !crate::views::daemon_vault::is_active() {
+                self.lock_now();
+            }
             self.save_cfg();
             if !self.set_close_tray {
                 self.should_quit = true;

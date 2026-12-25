@@ -94,71 +94,185 @@ pub fn shortcut_display(raw: &str) -> String {
         .join("+")
 }
 
-/// 构建托盘图标：64×64 盾牌 + 钥匙孔，纯 Rust 像素光栅化（带软边缘抗锯齿）。
+/// 构建托盘图标：64×64 中式横梁铜锁（墨玉底 + 古金拱梁 + 横锁身 + 丁字竖孔），
+/// 纯 Rust 像素 SDF 光栅化（带抗锯齿，零外部依赖）。
 pub fn tray_icon() -> Option<Bitmap> {
     const SIZE: u32 = 64;
     let mut rgba = vec![0_u8; (SIZE * SIZE * 4) as usize];
     let scale = SIZE as f32;
+    let aa = 2.6 / scale;
+
+    let cov = |d: f32| -> f32 { (0.5 - d / aa).clamp(0.0, 1.0) };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let blend = |dst: &mut [f32; 4], r: f32, g: f32, b: f32, a: f32| {
+        let sa = a.clamp(0.0, 1.0);
+        let out_a = sa + dst[3] * (1.0 - sa);
+        if out_a > 1e-6 {
+            dst[0] = (r * sa + dst[0] * dst[3] * (1.0 - sa)) / out_a;
+            dst[1] = (g * sa + dst[1] * dst[3] * (1.0 - sa)) / out_a;
+            dst[2] = (b * sa + dst[2] * dst[3] * (1.0 - sa)) / out_a;
+            dst[3] = out_a;
+        }
+    };
+
     for y in 0..SIZE {
         for x in 0..SIZE {
             // 归一化坐标 [-1, 1]。
             let nx = (x as f32 + 0.5) / scale * 2.0 - 1.0;
             let ny = (y as f32 + 0.5) / scale * 2.0 - 1.0;
-            // 盾牌 SDF：圆角矩形近似 + 底部收尖。
-            let shield = shield_distance(nx, ny);
-            // 钥匙孔：上方圆孔 + 下方竖柄。
-            let hole_c = ((nx - 0.0).powi(2) + (ny + 0.18).powi(2)).sqrt() - 0.16;
-            let stem = ((nx.abs() - 0.09).max(0.0).powi(2)
-                + (ny - (0.02 + 0.16)).max(0.0).powi(2))
-            .sqrt();
-            let keyhole = (hole_c.min(stem)).min(1.0);
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let aa = |d: f32| -> u8 { ((1.0 - d.clamp(-1.0, 0.0)) * 255.0) as u8 };
-            let sh_alpha = aa(shield);
-            if sh_alpha > 0 {
-                // 盾底：深蓝 #1F3A8F；洞：白色。
-                let hole_alpha = aa(keyhole);
-                let (r, g, b) = if hole_alpha > 200 {
-                    (0xF2, 0xF5, 0xFA)
-                } else {
-                    (0x1F, 0x3A, 0x8F)
-                };
-                let a = sh_alpha.max(hole_alpha);
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = a;
+            let mut px = [0.0_f32; 4];
+
+            // 1. 墨玉圆角方底 + 古金细边。
+            let outer = sd_round_box(nx, ny, 0.94, 0.94, 0.42);
+            let outer_a = cov(outer);
+            if outer_a > 0.0 {
+                let diag = ((nx + ny + 2.0) * 0.25).clamp(0.0, 1.0);
+                // 外缘古金镶边。
+                blend(
+                    &mut px,
+                    lerp(0.91, 0.49, diag),
+                    lerp(0.78, 0.34, diag),
+                    lerp(0.48, 0.13, diag),
+                    outer_a * 0.85,
+                );
+                // 内层深墨玉底。
+                let inner = sd_round_box(nx, ny, 0.88, 0.88, 0.37);
+                let inner_a = cov(inner);
+                if inner_a > 0.0 {
+                    blend(
+                        &mut px,
+                        lerp(0.11, 0.04, diag),
+                        lerp(0.23, 0.09, diag),
+                        lerp(0.22, 0.10, diag),
+                        inner_a,
+                    );
+                }
             }
+
+            // 2. 顶部宽拱锁梁（半圆弧 + 双肩竖柱，SDF 精确描边）。
+            let shackle_d = chinese_shackle_distance(nx, ny);
+            let sh_outline = cov(shackle_d - 0.112);
+            if sh_outline > 0.0 {
+                blend(&mut px, 0.32, 0.19, 0.05, sh_outline);
+            }
+            let sh_fill = cov(shackle_d - 0.082);
+            if sh_fill > 0.0 {
+                let hi = ((-ny - 0.36) * 2.4).clamp(0.0, 1.0);
+                blend(
+                    &mut px,
+                    lerp(0.82, 0.98, hi),
+                    lerp(0.62, 0.88, hi),
+                    lerp(0.26, 0.56, hi),
+                    sh_fill,
+                );
+            }
+
+            // 3. 锁梁肩座铜箍。
+            for sx in [-0.49_f32, 0.49_f32] {
+                let collar = sd_round_box(nx - sx, ny + 0.10, 0.115, 0.075, 0.03);
+                let ca = cov(collar);
+                if ca > 0.0 {
+                    blend(&mut px, 0.86, 0.67, 0.32, ca);
+                }
+            }
+
+            // 4. 横梁铜锁主体（含投影 + 暗铜包边 + 中央亮金匾面）。
+            let shadow = sd_round_box(nx - 0.02, ny - 0.33, 0.72, 0.335, 0.12);
+            let sha = cov(shadow);
+            if sha > 0.0 {
+                blend(&mut px, 0.01, 0.03, 0.04, sha * 0.52);
+            }
+            let body_out = sd_round_box(nx, ny - 0.27, 0.745, 0.36, 0.13);
+            let boa = cov(body_out);
+            if boa > 0.0 {
+                blend(&mut px, 0.31, 0.18, 0.04, boa);
+            }
+            let body = sd_round_box(nx, ny - 0.27, 0.71, 0.325, 0.11);
+            let ba = cov(body);
+            if ba > 0.0 {
+                let vt = ((ny - (0.27 - 0.325)) / 0.65).clamp(0.0, 1.0);
+                // 两侧暗铜包边。
+                if nx.abs() > 0.54 {
+                    blend(
+                        &mut px,
+                        lerp(0.73, 0.48, vt),
+                        lerp(0.51, 0.30, vt),
+                        lerp(0.18, 0.08, vt),
+                        ba,
+                    );
+                } else if nx.abs() < 0.41 && (ny - 0.27).abs() < 0.235 {
+                    // 中央如意亮金匾面。
+                    blend(
+                        &mut px,
+                        lerp(0.98, 0.76, vt),
+                        lerp(0.89, 0.54, vt),
+                        lerp(0.62, 0.18, vt),
+                        ba,
+                    );
+                } else {
+                    blend(
+                        &mut px,
+                        lerp(0.96, 0.60, vt),
+                        lerp(0.85, 0.39, vt),
+                        lerp(0.53, 0.12, vt),
+                        ba,
+                    );
+                }
+            }
+
+            // 5. 中式丁字竖锁孔（高对比深漆褐）。
+            let bar = sd_round_box(nx, ny - 0.18, 0.155, 0.045, 0.032);
+            let stem = sd_round_box(nx, ny - 0.31, 0.058, 0.125, 0.036);
+            let hole_a = cov(bar.min(stem));
+            if hole_a > 0.0 {
+                blend(&mut px, 0.13, 0.07, 0.03, hole_a);
+            }
+
+            let idx = ((y * SIZE + x) * 4) as usize;
+            rgba[idx] = (px[0].clamp(0.0, 1.0) * 255.0) as u8;
+            rgba[idx + 1] = (px[1].clamp(0.0, 1.0) * 255.0) as u8;
+            rgba[idx + 2] = (px[2].clamp(0.0, 1.0) * 255.0) as u8;
+            rgba[idx + 3] = (px[3].clamp(0.0, 1.0) * 255.0) as u8;
         }
     }
     Bitmap::from_rgba(SIZE, SIZE, rgba)
 }
 
-/// 盾牌带符号距离（`nx` / `ny` ∈ [-1,1]，负值 = 内部）。
-fn shield_distance(nx: f32, ny: f32) -> f32 {
-    // 盾形：上半为圆角方，下半收成尖底。
-    let half_w = 0.72;
-    let top = -0.62;
-    let bottom_tip = 0.86;
-    let bottom_flat = 0.42;
-    let corner = 0.28;
-    if ny < bottom_flat {
-        // 圆角矩形上半。
-        let qx = nx.abs() - (half_w - corner);
-        let qy = ny - (top + corner);
-        let outside = qx.max(0.0).hypot(qy.max(0.0));
-        let inside = qx.max(qy).min(0.0);
-        
-        outside + inside - corner
+/// 圆角矩形 SDF（中心在原点，半宽 `bx` / 半高 `by` / 圆角 `r`）。
+fn sd_round_box(x: f32, y: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = x.abs() - bx + r;
+    let qy = y.abs() - by + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// 中式宽拱锁梁中心线距离（椭圆顶部弧 + 左右竖柱）。
+fn chinese_shackle_distance(nx: f32, ny: f32) -> f32 {
+    let sx = 0.49_f32;
+    let shoulder_y = -0.27_f32;
+    let base_y = -0.02_f32;
+    if ny >= shoulder_y {
+        // 左右竖直柱段。
+        let dx = nx.abs() - sx;
+        let dy = (ny - base_y).max(0.0);
+        dx.hypot(dy)
     } else {
-        // 下半收尖：到底部尖端宽度线性收缩到 0.34。
-        let t = ((ny - bottom_flat) / (bottom_tip - bottom_flat)).clamp(0.0, 1.0);
-        let w_at_y = half_w - t * (0.72 - 0.17);
-        let dx = nx.abs() - w_at_y;
-        let dy = ny - bottom_tip;
-        let outside = dx.max(0.0).hypot(dy.max(0.0));
-        let inside = dx.max(dy).min(0.0);
-        outside + inside
+        // 顶部宽拱（横向半轴 0.49、纵向半轴 0.30，用分段折线采样保持零三角函数误差）。
+        let mut best = f32::MAX;
+        let steps = 16;
+        for i in 0..steps {
+            let t0 = std::f32::consts::PI * (i as f32 / steps as f32);
+            let t1 = std::f32::consts::PI * ((i + 1) as f32 / steps as f32);
+            let p0 = (sx * t0.cos(), shoulder_y - 0.30 * t0.sin());
+            let p1 = (sx * t1.cos(), shoulder_y - 0.30 * t1.sin());
+            let vx = p1.0 - p0.0;
+            let vy = p1.1 - p0.1;
+            let t = (((nx - p0.0) * vx + (ny - p0.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+            let d = (nx - (p0.0 + vx * t)).hypot(ny - (p0.1 + vy * t));
+            if d < best {
+                best = d;
+            }
+        }
+        best
     }
 }
 

@@ -22,6 +22,8 @@ fn demo_cfg() -> AppConfig {
         auto_lock_minutes: 15,
         clipboard_clear_secs: 30,
         close_to_tray: true,
+        lock_on_close: false,
+        biometric_unlock: false,
         hotkeys: Hotkeys {
             show_app: "ctrl-alt-k".to_owned(),
             quick_search: "ctrl-alt-f".to_owned(),

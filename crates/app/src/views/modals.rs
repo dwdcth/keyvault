@@ -57,6 +57,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     super::modals_sync::render(app, ui);
     super::modals_ssh::render(app, ui);
     super::modals_kdbx::render(app, ui);
+    super::modals_account_edit::render(app, ui);
 
     // ===== 遮罩 / Esc 关闭后的状态清理（须在声明之后询问）=====
     if ui.dialog_dismissed("add_account") {

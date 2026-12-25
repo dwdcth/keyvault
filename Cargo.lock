@@ -3148,6 +3148,7 @@ name = "keyvault-app"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "chrono",
  "cpui",
  "cpui-desktop",
@@ -3158,6 +3159,8 @@ dependencies = [
  "keyvault-core",
  "keyvault-gpg-tools",
  "keyvault-ssh-agent",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "png",
  "serde",
  "serde_json",
@@ -3165,6 +3168,7 @@ dependencies = [
  "tempfile",
  "url",
  "uuid",
+ "windows",
 ]
 
 [[package]]

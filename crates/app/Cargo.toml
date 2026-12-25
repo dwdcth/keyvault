@@ -33,6 +33,15 @@ url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# 系统生物识别解锁（复用 Cargo.lock 已有版本，零新增外部 crate 下载）。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI", "Win32_System_Com"] }
+
 [dev-dependencies]
 png = { workspace = true }
 tempfile = { workspace = true }

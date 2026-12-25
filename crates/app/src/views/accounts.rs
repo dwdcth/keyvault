@@ -100,6 +100,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         return;
     }
 
+    let mut pending_edit: Vec<String> = Vec::new();
     let mut pending_sync: Vec<(String, CardKind)> = Vec::new();
     let mut pending_push: Vec<(String, CardKind)> = Vec::new();
     let mut pending_lock: Vec<String> = Vec::new();
@@ -108,6 +109,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     ui.grid(300).gap(16).children(|ui| {
         for card in &cards {
+            let mut edit = false;
             let mut sync = false;
             let mut push = false;
             let mut lock = false;
@@ -117,6 +119,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 render_card(
                     card,
                     ui,
+                    &mut edit,
                     &mut sync,
                     &mut push,
                     &mut lock,
@@ -124,6 +127,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     &mut export_kdbx,
                 );
             });
+            if edit {
+                pending_edit.push(card.id.clone());
+            }
             if sync {
                 pending_sync.push((card.id.clone(), card.kind));
             }
@@ -143,6 +149,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
 
     // ===== 循环外统一派发（此处才可变借用保险库）=====
+    if let Some(vault) = app.vault.as_ref() {
+        for id in pending_edit {
+            if let Some(account) = vault.accounts.iter().find(|a| a.id == id) {
+                super::modals_account_edit::request_edit(account);
+            }
+        }
+    }
     dispatch_sync(app, pending_sync);
     dispatch_push(app, pending_push);
     dispatch_lock(app, pending_lock);
@@ -279,9 +292,11 @@ fn dispatch_delete(app: &mut KeyVaultApp, pending: Vec<String>) {
 }
 
 /// 单张账户卡：头行（色点 + 名称 + 锁定徽章）/ 类型行 / 底行（同步时间 + 操作组）。
+#[allow(clippy::too_many_arguments)]
 fn render_card(
     card: &AccountCard,
     ui: &mut Ui<'_>,
+    edit: &mut bool,
     sync: &mut bool,
     push: &mut bool,
     lock: &mut bool,
@@ -319,10 +334,21 @@ fn render_card(
         ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
             ui.text(&card.last_sync).text_sm().muted().truncate();
             ui.row().gap(2).items_center().children(|ui| {
+                if ui
+                    .button("")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Edit)
+                    .icon_only()
+                    .tooltip("修改账户")
+                    .clicked()
+                {
+                    *edit = true;
+                }
                 let sync_tip = match card.kind {
                     CardKind::Local => "本地账户实时保存",
                     CardKind::Bitwarden => "从 Bitwarden 云端拉取同步",
-                    CardKind::Kdbx => "重新导入 .kdbx（路线图）",
+                    CardKind::Kdbx => "KeePass 账户（导出请点下载按钮）",
                 };
                 if ui
                     .button("")

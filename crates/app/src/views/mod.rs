@@ -14,6 +14,7 @@ pub mod generator;
 pub mod generator_relay;
 pub mod lock;
 pub mod modals;
+pub mod modals_account_edit;
 pub mod modals_browser;
 pub mod modals_kdbx;
 pub mod modals_ssh;

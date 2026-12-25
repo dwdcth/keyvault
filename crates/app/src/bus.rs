@@ -45,6 +45,15 @@ pub enum AppMsg {
     SshAgent(SshAgentEvent),
     /// keyvaultd 待决审批摘要（Track C 心跳轮询 `prompt_list()` 的回报；空 vec = 无待决）。
     DaemonPrompts(Vec<String>),
+    /// 系统生物识别可用性探测结果。
+    BiometricAvailability(bool),
+    /// 系统生物识别验证完成（Unlock / Enable / Test）。
+    BiometricDone {
+        /// 本次验证用途。
+        purpose: crate::biometric::BioPurpose,
+        /// 验证结果（`Err` 为中文错误提示）。
+        result: Result<(), String>,
+    },
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。

@@ -231,6 +231,33 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     }
 
+    // 系统指纹 / 生物识别解锁按钮（启用且密钥环已有凭据时展示；带缓存不每帧查 Keychain）。
+    if app.cfg.biometric_unlock && crate::biometric::has_stored_cached(&app.vault_path) {
+        let provider = crate::biometric::provider_name();
+        let busy = crate::biometric::is_busy();
+        let label = if busy {
+            format!("正在等待 {provider} 验证…")
+        } else {
+            format!("使用 {provider} 解锁")
+        };
+        if ui
+            .button(label)
+            .outline()
+            .w_fill()
+            .icon(IconName::ShieldCheck)
+            .disabled(busy)
+            .clicked()
+            && let Some(bus) = app.bus.clone()
+        {
+            app.lock_error = None;
+            crate::biometric::start_verify(
+                &bus,
+                crate::biometric::BioPurpose::Unlock,
+                "解锁 KeyVault 本地密码库",
+            );
+        }
+    }
+
     // 次按钮：浏览其他保险库文件。
     browse_button(ui);
 

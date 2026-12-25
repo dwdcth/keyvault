@@ -4,7 +4,10 @@
 //! （圆角 / 控件高度 / 行高），以及全站通用的卡片、页头、KPI 指标卡、空状态、
 //! 分割线与品牌图标（纯 CPU `ui.canvas` 矢量绘制）。
 
-use cpui::{Align, Color, IconName, Style, Theme, Tone, Ui};
+use cpui::{
+    Align, Color, ColorStop, FillRule, GradientShape, IconName, LineCap, LineJoin, Path, Rect,
+    StrokeStyle, Style, Theme, Tone, Ui,
+};
 
 /// 一套强调色预设（种子 RGB）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,30 +204,234 @@ pub fn empty_state(ui: &mut Ui<'_>, icon: IconName, title: &str, desc: &str) {
     });
 }
 
-/// 纯 CPU Canvas 矢量品牌图标：盾牌 + 钥匙孔（零外部 SVG 依赖）。
+/// 纯 CPU Canvas 矢量品牌图标：中式横梁铜锁（墨玉底 + 古铜横梁锁身 + 如意锁面 + 竖孔）。
 pub fn brand_logo(ui: &mut Ui<'_>, size: f32) {
     ui.canvas(cpui::Sizing::Fixed(size), cpui::Sizing::Fixed(size))
         .paint(|p| {
             let (w, h) = p.size();
-            let accent = p.theme().accent;
-            let accent_fg = p.theme().accent_foreground;
-            // 盾牌主体：圆角矩形 + 顶部内收（用大圆角近似）。
-            p.rounded(cpui::Rect::new(0.0, 0.0, w, h), w * 0.28, accent);
-            // 钥匙孔：上方圆 + 下方竖条，前景色。
-            let circle_cx = w * 0.5;
-            let circle_cy = h * 0.42;
-            let r = w * 0.13;
-            p.circle((circle_cx, circle_cy), r, r * 2.0, accent_fg);
-            let stem_w = r * 1.3;
+            let rx = w * 0.23;
+            let rim = (w * 0.026).max(0.8);
+
+            // 1. 墨玉圆角底 + 细古金镶边（双层嵌套圆角矩形，32px 依然锐利）。
+            let rim_stops = [
+                ColorStop::new(Color::hex(0xE8C87A).alpha(0.72), 0.0),
+                ColorStop::new(Color::hex(0x7E5722).alpha(0.65), 1.0),
+            ];
+            p.fill_gradient(
+                Rect::new(0.0, 0.0, w, h),
+                rx,
+                GradientShape::Linear(145.0),
+                &rim_stops,
+            );
+            let bg_stops = [
+                ColorStop::new(Color::hex(0x1C3A39), 0.0),
+                ColorStop::new(Color::hex(0x102427), 0.55),
+                ColorStop::new(Color::hex(0x0A1619), 1.0),
+            ];
+            p.fill_gradient(
+                Rect::new(rim, rim, w - rim * 2.0, h - rim * 2.0),
+                (rx - rim * 0.7).max(2.0),
+                GradientShape::Linear(145.0),
+                &bg_stops,
+            );
+
+            // 2. 顶部柔光（衬托铜锁金属轮廓）。
+            p.fill_gradient(
+                Rect::new(w * 0.14, h * 0.12, w * 0.72, h * 0.44),
+                w * 0.22,
+                GradientShape::Radial,
+                &[
+                    ColorStop::new(Color::hex(0xE8C26B).alpha(0.18), 0.0),
+                    ColorStop::new(Color::hex(0xE8C26B).alpha(0.0), 1.0),
+                ],
+            );
+
+            // 3. 中式宽拱锁梁（双肩竖柱 + 平缓弧梁 + 顶部高光脊线）。
+            let mut shackle = Path::new();
+            shackle
+                .move_to(w * 0.255, h * 0.475)
+                .line_to(w * 0.255, h * 0.355)
+                .cubic_to(
+                    w * 0.255,
+                    h * 0.215,
+                    w * 0.745,
+                    h * 0.215,
+                    w * 0.745,
+                    h * 0.355,
+                )
+                .line_to(w * 0.745, h * 0.475);
+            let sh_w = (w * 0.088).max(2.2);
+            p.stroke_path(
+                &shackle,
+                StrokeStyle::new(sh_w + (w * 0.024).max(0.7))
+                    .cap(LineCap::Round)
+                    .join(LineJoin::Round),
+                Color::hex(0x52320D),
+            );
+            p.stroke_path(
+                &shackle,
+                StrokeStyle::new(sh_w)
+                    .cap(LineCap::Round)
+                    .join(LineJoin::Round),
+                Color::hex(0xDFB459),
+            );
+            // 锁梁顶弧高光。
+            let mut shackle_hi = Path::new();
+            shackle_hi
+                .move_to(w * 0.31, h * 0.295)
+                .quad_to(w * 0.50, h * 0.195, w * 0.69, h * 0.295);
+            p.stroke_path(
+                &shackle_hi,
+                StrokeStyle::new((w * 0.026).max(0.7)).cap(LineCap::Round),
+                Color::hex(0xFFF0BE).alpha(0.78),
+            );
+
+            // 锁梁入锁肩座（左右阶梯铜箍）。
+            let col_w = w * 0.115;
+            let col_h = h * 0.068;
+            for cx in [w * 0.198, w * 0.687] {
+                p.fill_gradient(
+                    Rect::new(cx, h * 0.418, col_w, col_h),
+                    w * 0.02,
+                    GradientShape::Linear(90.0),
+                    &[
+                        ColorStop::new(Color::hex(0x9E6B24), 0.0),
+                        ColorStop::new(Color::hex(0xF0CE7D), 0.45),
+                        ColorStop::new(Color::hex(0x8C5B1B), 1.0),
+                    ],
+                );
+            }
+
+            // 4. 锁身投影。
+            let bx = w * 0.135;
+            let by = h * 0.465;
+            let bw = w * 0.73;
+            let bh = h * 0.335;
+            let br = w * 0.062;
             p.rounded(
-                cpui::Rect::new(
-                    circle_cx - stem_w / 2.0,
-                    circle_cy + r * 0.55,
-                    stem_w,
-                    h * 0.30,
-                ),
-                stem_w * 0.4,
-                accent_fg,
+                Rect::new(bx + w * 0.012, by + h * 0.036, bw, bh),
+                br,
+                Color::hex(0x02080A).alpha(0.55),
+            );
+
+            // 5. 横梁古铜锁身（上下金属渐变 + 暗铜描边）。
+            p.rounded(
+                Rect::new(bx - rim * 0.45, by - rim * 0.45, bw + rim * 0.9, bh + rim * 0.9),
+                br + rim * 0.35,
+                Color::hex(0x4E2F0A),
+            );
+            p.fill_gradient(
+                Rect::new(bx, by, bw, bh),
+                br,
+                GradientShape::Linear(180.0),
+                &[
+                    ColorStop::new(Color::hex(0xF6DC93), 0.0),
+                    ColorStop::new(Color::hex(0xDFAF4F), 0.38),
+                    ColorStop::new(Color::hex(0xB97E26), 0.80),
+                    ColorStop::new(Color::hex(0x8D5817), 1.0),
+                ],
+            );
+
+            // 左右包边铜带（古典横锁结构特征）。
+            let cap_w = w * 0.088;
+            let cap_stops = [
+                ColorStop::new(Color::hex(0xBA862E), 0.0),
+                ColorStop::new(Color::hex(0x7F4E14), 1.0),
+            ];
+            p.fill_gradient(
+                Rect::new(bx, by, cap_w, bh),
+                br,
+                GradientShape::Linear(180.0),
+                &cap_stops,
+            );
+            p.fill_gradient(
+                Rect::new(bx + bw - cap_w, by, cap_w, bh),
+                br,
+                GradientShape::Linear(180.0),
+                &cap_stops,
+            );
+            // 包边接缝暗线与亮线。
+            let line_w = (w * 0.014).max(0.6);
+            for sx in [bx + cap_w, bx + bw - cap_w] {
+                p.line((sx, by + h * 0.015), (sx, by + bh - h * 0.015), line_w, Color::hex(0x52310B));
+            }
+            // 包边铜钉（上下成对，仅在尺寸够大时清晰点缀）。
+            let rivet_r = (w * 0.016).max(0.6);
+            for rx_c in [bx + cap_w * 0.5, bx + bw - cap_w * 0.5] {
+                for ry_c in [by + bh * 0.24, by + bh * 0.76] {
+                    p.circle((rx_c, ry_c), rivet_r, rivet_r * 2.0, Color::hex(0xF6DC93).alpha(0.9));
+                }
+            }
+
+            // 锁身顶棱高光。
+            p.line(
+                (bx + cap_w + w * 0.01, by + h * 0.022),
+                (bx + bw - cap_w - w * 0.01, by + h * 0.022),
+                (w * 0.020).max(0.65),
+                Color::hex(0xFFF3C8).alpha(0.8),
+            );
+
+            // 6. 中央如意匾额饰面（浅浮雕亮金面板）。
+            let px = w * 0.295;
+            let py = by + h * 0.045;
+            let pw = w * 0.41;
+            let ph = bh - h * 0.09;
+            p.rounded(
+                Rect::new(px - line_w, py - line_w, pw + line_w * 2.0, ph + line_w * 2.0),
+                w * 0.042,
+                Color::hex(0x6E4312).alpha(0.75),
+            );
+            p.fill_gradient(
+                Rect::new(px, py, pw, ph),
+                w * 0.036,
+                GradientShape::Linear(175.0),
+                &[
+                    ColorStop::new(Color::hex(0xF8E2A1), 0.0),
+                    ColorStop::new(Color::hex(0xE2B555), 0.55),
+                    ColorStop::new(Color::hex(0xBF8629), 1.0),
+                ],
+            );
+
+            // 如意四角菱形小纹样（仅在 ≥40px 时凸显精致感，32px 仍清爽不糊）。
+            if w >= 40.0 {
+                let mut diamond = Path::new();
+                let d = w * 0.019;
+                for (dx, dy) in [
+                    (px + w * 0.048, py + h * 0.045),
+                    (px + pw - w * 0.048, py + h * 0.045),
+                    (px + w * 0.048, py + ph - h * 0.045),
+                    (px + pw - w * 0.048, py + ph - h * 0.045),
+                ] {
+                    diamond
+                        .move_to(dx, dy - d)
+                        .line_to(dx + d, dy)
+                        .line_to(dx, dy + d)
+                        .line_to(dx - d, dy)
+                        .close();
+                }
+                p.fill_path(&diamond, FillRule::NonZero, Color::hex(0x8D5A18).alpha(0.55));
+            }
+
+            // 7. 中式「丁/祥云」竖锁孔（深漆褐，极高对比）。
+            let hole_col = Color::hex(0x221307);
+            let bar_w = w * 0.145;
+            let bar_h = h * 0.042;
+            let stem_w = w * 0.056;
+            let stem_h = h * 0.145;
+            let bar_x = w * 0.5 - bar_w * 0.5;
+            let bar_y = py + ph * 0.23;
+            p.rounded(Rect::new(bar_x, bar_y, bar_w, bar_h), bar_h * 0.45, hole_col);
+            p.rounded(
+                Rect::new(w * 0.5 - stem_w * 0.5, bar_y + bar_h * 0.35, stem_w, stem_h),
+                stem_w * 0.42,
+                hole_col,
+            );
+            // 锁孔下沿细微反光（凹槽立体感）。
+            p.line(
+                (bar_x + bar_w * 0.15, bar_y + bar_h + line_w * 0.9),
+                (bar_x + bar_w * 0.85, bar_y + bar_h + line_w * 0.9),
+                line_w * 0.8,
+                Color::hex(0xFFF1C1).alpha(0.45),
             );
         });
 }

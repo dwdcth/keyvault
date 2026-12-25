@@ -195,6 +195,12 @@ pub struct AppConfig {
     pub clipboard_clear_secs: u32,
     /// 关闭窗口时驻留托盘。
     pub close_to_tray: bool,
+    /// 关闭窗口时立即锁定保险库（驻留托盘时清空内存明文）。
+    #[serde(default)]
+    pub lock_on_close: bool,
+    /// 是否启用系统指纹 / 生物识别解锁（启用后启动时跳过静默密钥环自动解锁）。
+    #[serde(default)]
+    pub biometric_unlock: bool,
     /// 全局热键。
     pub hotkeys: Hotkeys,
     /// 外部工具路径。
@@ -285,6 +291,8 @@ impl Default for AppConfig {
             auto_lock_minutes: Self::DEFAULT_AUTO_LOCK_MINUTES,
             clipboard_clear_secs: Self::DEFAULT_CLIPBOARD_CLEAR_SECS,
             close_to_tray: true,
+            lock_on_close: false,
+            biometric_unlock: false,
             hotkeys: Hotkeys::default(),
             tools: ExternalTools::default(),
             browser: BrowserConfig::default(),
@@ -445,6 +453,8 @@ mod tests {
             auto_lock_minutes: 45,
             clipboard_clear_secs: 10,
             close_to_tray: false,
+            lock_on_close: true,
+            biometric_unlock: true,
             hotkeys: Hotkeys {
                 show_app: "super-p".to_owned(),
                 quick_search: "ctrl-shift-f".to_owned(),
@@ -534,6 +544,8 @@ mod tests {
         assert_eq!(cfg.auto_lock_minutes, AppConfig::DEFAULT_AUTO_LOCK_MINUTES);
         assert_eq!(cfg.clipboard_clear_secs, AppConfig::DEFAULT_CLIPBOARD_CLEAR_SECS);
         assert!(cfg.close_to_tray);
+        assert!(!cfg.lock_on_close);
+        assert!(!cfg.biometric_unlock);
         assert_eq!(cfg.hotkeys, Hotkeys::default());
         assert_eq!(cfg.tools, ExternalTools::default());
     }

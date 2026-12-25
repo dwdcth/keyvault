@@ -203,7 +203,20 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.switch(&mut app.set_close_tray, "关闭窗口时驻留托盘").changed();
         });
 
-        ui.text("设置点击页头「保存设置」生效并写入 config.toml。")
+        // 关闭窗口即锁定（切换后立即生效并落盘，与浏览器集成开关同款）。
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.container(Style::row().w(156).items_center()).children(|ui| {
+                ui.text("关闭即锁").text_sm().muted();
+            });
+            if ui
+                .switch(&mut app.cfg.lock_on_close, "关闭窗口时立即锁定保险库")
+                .changed()
+            {
+                app.save_cfg();
+            }
+        });
+
+        ui.text("「关闭即锁」切换后立即生效（驻留托盘时清空内存明文）；其余设置点击页头「保存设置」写入 config.toml。")
             .text_sm()
             .muted();
     });
