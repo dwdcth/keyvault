@@ -84,6 +84,8 @@
 pub mod approve;
 pub mod keys;
 pub mod service;
+#[cfg(windows)]
+pub mod win_sec;
 
 pub use approve::{AlwaysApprove, SignApproval, SignRequestInfo};
 pub use keys::{fingerprint_of, KeySnapshot, SshKeyEntry};

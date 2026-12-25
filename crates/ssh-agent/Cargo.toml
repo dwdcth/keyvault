@@ -22,3 +22,16 @@ ed25519-dalek = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+# Wave 6 Track B：Windows 命名管道安全三件套（SID / SDDL 最小 FFI 面）。
+# windows-sys 0.61.2 与 Cargo.lock 既有版本对齐（纯 Rust 绑定，仅链
+# kernel32 / advapi32，零 MinGW DLL）；管道本体由 tokio（net feature）创建，
+# 此处只取 SecurityDescriptorGuard 所需最小 features。
+# 依赖隔离红线：不引入 keyvault-browser-bridge（Guard / 监听器在 win_sec 自含）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }

@@ -1,12 +1,17 @@
 //! `run(cfg)` 编排：加载配置 → 组装 state / hub → 按需启动浏览器桥接、
 //! SSH Agent、LAN 服务 → 绑定控制 IPC → **current_thread** tokio 运行时内跑
-//! accept 循环 + 心跳 + SIGTERM/SIGINT，直至 `Op::Quit` 或信号 → 优雅停机。
+//! accept 循环 + 心跳 + 停机信号（Unix SIGTERM/SIGINT；Windows
+//! Ctrl+C），直至 `Op::Quit` 或信号 → 优雅停机。
 //!
 //! 线程 / 运行时结构：
 //! - 主（调用）线程：同步编排 + `Runtime::block_on`；
 //! - browser-bridge / ssh-agent / lan-server：各自的自管 std 服务线程（不动）；
 //! - IPC 连接任务：current_thread 运行时上的 tokio task（dispatch 走
 //!   `spawn_blocking` 阻塞线程池，Argon2id 不卡心跳）。
+//!
+//! 平台差异吸收：控制 IPC 的监听建立（Unix UDS bind / Windows 命名管道
+//! 首实例）与停机信号（`shutdown_signal`）在本模块 cfg 分支内处理，
+//! 其余编排流程两平台共用。
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -26,7 +31,8 @@ use crate::DaemonConfig;
 /// 浏览器桥接每连接并发上限（与桌面侧一致）。
 const MAX_BRIDGE_CONNECTIONS: usize = 16;
 
-/// daemon 阻塞运行直至 `Op::Quit`（同 UID 控制连接）或 SIGTERM/SIGINT。
+/// daemon 阻塞运行直至 `Op::Quit`（同 UID 控制连接）或 SIGTERM/SIGINT
+/// （Windows：Ctrl+C）。
 pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let app_cfg = config::load(&cfg.config_path);
     let state = Arc::new(DaemonState::new(
@@ -90,8 +96,14 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         .socket_path
         .clone()
         .unwrap_or_else(crate::default_socket_path);
+    #[cfg(unix)]
     let std_listener = ipc::bind_socket(&socket_path)
         .map_err(|e| format!("控制 IPC 绑定失败（{}）：{e}", socket_path.display()))?;
+    // Windows：管道名即路径文本（`\\.\pipe\keyvaultd_<USERNAME>`；命名
+    // 管道不走文件系统，无 bind / remove_file 步骤——首实例创建在
+    // 运行时上下文内的 `ipc_win::bind_pipe`）。
+    #[cfg(windows)]
+    let pipe_name = socket_path.to_string_lossy().into_owned();
     let (quit_tx, quit_rx) = watch::channel(false);
     let ctx = Arc::new(IpcContext { state: Arc::clone(&state), hub: Arc::clone(&hub), quit: quit_tx });
 
@@ -107,23 +119,34 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         .build()
         .map_err(|e| format!("tokio 运行时创建失败：{e}"))?;
     let outcome: Result<(), String> = rt.block_on(async {
-        // `from_std` 需要运行时 reactor 上下文，必须在此转换。
-        let listener = match ipc::from_std_listener(std_listener) {
-            Ok(listener) => listener,
+        // ---- 控制 IPC 监听建立（失败短路 Err：无法被管理的 daemon 不
+        // 该带病运行；Unix `from_std` 与 Windows 首个管道实例的
+        // `CreateNamedPipeW` 都需要运行时 reactor 上下文，必须在此创建）。
+        #[cfg(unix)]
+        let control = match ipc::from_std_listener(std_listener) {
+            Ok(listener) => ipc::serve_ipc(listener, ctx),
             Err(e) => return Err(format!("控制 IPC 初始化失败：{e}")),
+        };
+        #[cfg(windows)]
+        let control = match crate::ipc_win::bind_pipe(&pipe_name) {
+            Ok(server) => crate::ipc_win::serve_ipc_win(server, pipe_name, ctx),
+            Err(e) => {
+                return Err(format!("控制 IPC 绑定失败（{}）：{e}", socket_path.display()))
+            }
         };
         tokio::spawn(auto_lock_task(Arc::clone(&state)));
         tokio::spawn(backup_task(Arc::clone(&state)));
         let mut quit = quit_rx.clone();
         tokio::select! {
-            _ = ipc::serve_ipc(listener, ctx) => {}
+            _ = control => {}
             _ = shutdown_signal() => {}
             _ = ipc::wait_quit(&mut quit) => {}
         }
         Ok(())
     });
 
-    // ---- 优雅停机：停服务线程 → 删 socket 文件 → 锁定（擦除明文）。
+    // ---- 优雅停机：停服务线程 → 删 socket 文件（Unix；Windows 命名管道
+    // 无文件实体，严禁对 `\\.\pipe\...` remove_file）→ 锁定（擦除明文）。
     drop(rt);
     if let Some(handle) = bridge_handle {
         handle.stop();
@@ -132,6 +155,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         let _ = handle.stop();
     }
     state.shutdown_lan();
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&socket_path);
     state.lock_now();
     outcome
@@ -172,7 +196,9 @@ fn resolve_browser_socket(configured: &str) -> PathBuf {
     }
 }
 
-/// SIGTERM / SIGINT 任一到达即完成（信号源不可用时永久挂起，靠 Quit 退出）。
+/// 停机信号（Unix）：SIGTERM / SIGINT 任一到达即完成（信号源不可用
+/// 时永久挂起，靠 Quit 退出）。
+#[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
@@ -183,5 +209,15 @@ async fn shutdown_signal() {
             }
         }
         _ => std::future::pending::<()>().await,
+    }
+}
+
+/// 停机信号（Windows）：Ctrl+C（`tokio::signal::ctrl_c`，覆盖
+/// CTRL_C_EVENT 控制台事件；服务场景下的标准停机信号源）。信号源不可
+/// 用（无控制台）时永久挂起，靠 `Op::Quit` 退出，与 Unix 侧语义一致。
+#[cfg(windows)]
+async fn shutdown_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }

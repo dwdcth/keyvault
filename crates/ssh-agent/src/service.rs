@@ -96,13 +96,29 @@ impl Session for VaultSession {
     }
 }
 
+/// Windows 会话工厂：`listen` 的 `Agent` blanket impl 只覆盖内建三
+/// listener（UnixListener / TcpListener / NamedPipeListener），自定义
+/// [`SecureNamedPipeListener`](crate::win_sec::SecureNamedPipeListener)
+/// 需为 [`VaultSession`] 显式实现（orphan rule 禁在 `win_sec` 里写
+/// `impl<T> Agent<...> for T` 泛型形态）；与内建同式：逐连接 Clone 会话。
+#[cfg(windows)]
+impl ssh_agent_lib::agent::Agent<crate::win_sec::SecureNamedPipeListener> for VaultSession {
+    fn new_session(
+        &mut self,
+        _socket: &tokio::net::windows::named_pipe::NamedPipeServer,
+    ) -> impl ssh_agent_lib::agent::Session {
+        self.clone()
+    }
+}
+
 /// 服务句柄（停止监听用）。
 pub struct AgentHandle {
     /// 停止信号（drop 即视为停止；`stop` 显式发送后 join）。
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
     /// 工作线程 JoinHandle。
     join: Option<std::thread::JoinHandle<()>>,
-    /// socket 文件路径（stop 时兜底清理）。
+    /// socket 文件路径（stop 时兜底清理；Windows 命名管道无文件语义）。
+    #[cfg(unix)]
     socket_path: PathBuf,
 }
 
@@ -114,7 +130,8 @@ impl AgentHandle {
 
     /// 停止监听并 join 工作线程，返回最终状态文案。
     ///
-    /// 幂等安全：线程退出前会自删 socket 文件，此处再兜底删一次。
+    /// 幂等安全：线程退出前会自删 socket 文件，此处再兜底删一次
+    /// （仅 Unix；Windows 命名管道无文件语义，不清理）。
     pub fn stop(mut self) -> String {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(true);
@@ -122,19 +139,49 @@ impl AgentHandle {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
         "已停止".to_owned()
     }
 }
 
 /// 默认 socket 路径：`$XDG_RUNTIME_DIR/keyvault-ssh-agent.sock`
-/// （XDG 缺失回退 `$TMPDIR` / `/tmp`）。
+/// （XDG 缺失回退 `$TMPDIR` / `/tmp`）；Windows 命名管道
+/// `\\.\pipe\keyvault-ssh-agent_<用户名清洗>`。
 pub fn default_socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("keyvault-ssh-agent.sock")
+    #[cfg(unix)]
+    fn platform_default() -> PathBuf {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        dir.join("keyvault-ssh-agent.sock")
+    }
+    #[cfg(windows)]
+    fn platform_default() -> PathBuf {
+        windows_pipe_path()
+    }
+    platform_default()
+}
+
+/// Windows 默认 SSH Agent 命名管道路径
+/// `\\.\pipe\keyvault-ssh-agent_<用户名清洗>`。清洗规则与 bridge
+/// `ipc_path` 一致（本地实现，不引其依赖）：读 `USERNAME` 回退
+/// `USER`，仅 `[A-Za-z0-9._-]`，截 64，空回退 `default`。
+#[cfg(windows)]
+fn windows_pipe_path() -> PathBuf {
+    let raw = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default();
+    let mut name: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        name = "default".to_owned();
+    }
+    PathBuf::from(format!(r"\\.\pipe\keyvault-ssh-agent_{name}"))
 }
 
 /// 解析配置的 socket 路径（空串 → 默认路径）。
@@ -149,7 +196,9 @@ pub fn resolve_socket_path(configured: &str) -> PathBuf {
 /// 启动守护进程（独立 std 线程内跑 tokio current_thread 运行时）。
 ///
 /// 启动结果经 `on_status` 异步回报（「监听中」/「启动失败：<io 错误>」），
-/// [`serve`] 本身立即返回句柄；旧 socket 文件残留时先删除再 bind。
+/// [`serve`] 本身立即返回句柄；旧 socket 文件残留时先删除再 bind
+/// （Unix）；Windows 经 `win_sec::SecureNamedPipeListener` 走命名
+/// 管道（防劫持 / 拒 SMB 远端 / 用户 SID DACL 三件套齐备）。
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     socket_path: &std::path::Path,
@@ -159,8 +208,9 @@ pub fn serve(
     on_status: impl Fn(String) + Send + Sync + 'static,
 ) -> AgentHandle {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
     let bind_path = socket_path.to_path_buf();
-    let thread_path = bind_path.clone();
+    let thread_path = socket_path.to_path_buf();
     let join = std::thread::Builder::new()
         .name("keyvault-ssh-agent".to_owned())
         .spawn(move || {
@@ -175,10 +225,44 @@ pub fn serve(
                 }
             };
             runtime.block_on(async move {
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 {
                     let _ = (&thread_path, &snapshot, require_confirm, &approval, &shutdown_rx);
-                    on_status("当前平台暂不支持 Unix Domain Socket SSH Agent".to_owned());
+                    on_status("当前平台暂不支持 SSH Agent IPC".to_owned());
+                }
+                #[cfg(windows)]
+                {
+                    // Windows Named Pipe：安全三件套（首实例防劫持 / 拒
+                    // SMB 远端 / 当前用户 SID DACL）由 SecureNamedPipeListener
+                    // 保证；命名管道无文件语义，严禁 remove_file（spec 红线）。
+                    let Some(pipe_name) = thread_path.to_str() else {
+                        on_status("启动失败：管道名含非 UTF-8 字符".to_owned());
+                        return;
+                    };
+                    let listener =
+                        match crate::win_sec::SecureNamedPipeListener::bind(pipe_name) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                on_status(format!("启动失败：{e}"));
+                                return;
+                            }
+                        };
+                    on_status("监听中".to_owned());
+
+                    let session = VaultSession {
+                        snapshot,
+                        require_confirm,
+                        approval,
+                    };
+                    let mut shutdown = shutdown_rx;
+                    tokio::select! {
+                        _ = shutdown.changed() => {}
+                        result = ssh_agent_lib::agent::listen(listener, session) => {
+                            if let Err(e) = result {
+                                on_status(format!("监听中断：{e}"));
+                            }
+                        }
+                    }
                 }
                 #[cfg(unix)]
                 {
@@ -220,6 +304,7 @@ pub fn serve(
     AgentHandle {
         shutdown: Some(shutdown_tx),
         join: Some(join),
+        #[cfg(unix)]
         socket_path: bind_path,
     }
 }

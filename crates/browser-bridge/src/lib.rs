@@ -101,7 +101,8 @@
 //!     pub fn stop(self);                    // 置标志 → join（非阻塞 accept + 100ms 轮询退出）
 //!     pub fn is_running(&self) -> bool;
 //! }
-//! pub fn default_socket_path() -> PathBuf;  // $XDG_RUNTIME_DIR/SOCKET_NAME 或回退 /tmp/SOCKET_NAME
+//! pub fn default_socket_path() -> PathBuf;  // Unix：$XDG_RUNTIME_DIR/SOCKET_NAME 或 /tmp/SOCKET_NAME；
+//!                                           // Windows：\\.\pipe\SOCKET_NAME_<USERNAME>（Wave 6 win_pipe）
 //! pub fn start_server(socket_path: Option<&Path>, handler: impl SessionHandler + 'static,
 //!     max_connections: usize) -> Result<ServerHandle, BridgeError>;
 //! ```
@@ -109,6 +110,7 @@
 //! → `write_frame`）；0600 权限；启动时先移除遗留 socket 文件。
 
 pub mod crypto;
+pub mod ipc_path;
 pub mod manifest;
 pub mod matcher;
 pub mod pairing;
@@ -116,6 +118,12 @@ pub mod passkeys;
 pub mod protocol;
 pub mod server;
 pub mod session;
+
+/// Windows 命名管道底层（Wave 6；仅 Windows 目标编译——安全三件套 +
+/// OVERLAPPED 全双工 + SDDL 安全描述符，见 `win_pipe` 模块头注释；
+/// 纯字符串辅助在跨平台 [`ipc_path`]）。
+#[cfg(windows)]
+pub mod win_pipe;
 
 pub use crypto::SessionKeys;
 pub use manifest::{BrowserKind, ALL_KINDS};

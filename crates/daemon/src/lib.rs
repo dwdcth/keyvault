@@ -11,6 +11,8 @@
 //!   （严禁多线程工作栈；browser-bridge / ssh-agent 各自的 std 服务线程照旧）；
 //! - 控制 IPC：`$XDG_RUNTIME_DIR/keyvaultd.sock`（`cfg.socket_path` 覆盖），
 //!   **权限 0600** + Linux `SO_PEERCRED` 同 UID 校验（非同 UID 连接立即断开）；
+//!   Windows：`\\.\pipe\keyvaultd_<USERNAME>` 命名管道（SDDL DACL 同
+//!   SID 等价校验，见 `ipc_win`；安全等价论证在 `ipc::handle_conn`）；
 //! - **Argon2id 峰值回收**：每次解锁 / 保存（KDF 完成）后 `drop` 临时缓冲并
 //!   `#[cfg(target_os = "linux")] libc::malloc_trim(0)`（64 MiB 临时 arena 归还
 //!   内核，防 glibc RSS 虚高）——封装为 `pub fn trim_heap()` 供测试断言不炸；
@@ -58,12 +60,12 @@
 pub mod proto;
 
 mod browser_host;
-#[cfg(unix)]
 mod ipc;
+#[cfg(windows)]
+mod ipc_win;
 mod prompt;
 mod ssh_host;
 mod state;
-#[cfg(unix)]
 mod supervisor;
 mod tasks;
 
@@ -87,23 +89,31 @@ pub struct DaemonConfig {
     pub prompt_app_path: Option<PathBuf>,
 }
 
-/// 控制 IPC 默认 socket 路径：`$XDG_RUNTIME_DIR/keyvaultd.sock`
-/// （XDG 缺失回退 `$TMPDIR` / `/tmp`）。
+/// 控制 IPC 默认 socket 路径：Unix `$XDG_RUNTIME_DIR/keyvaultd.sock`
+/// （XDG 缺失回退 `$TMPDIR` / `/tmp`）；Windows 当前用户专属命名管道
+/// `\\.\pipe\keyvaultd_<USERNAME>`（`win_pipe::user_pipe_path`）。
 pub fn default_socket_path() -> PathBuf {
-    fn base() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
-            && !dir.is_empty()
-        {
-            return PathBuf::from(dir);
-        }
-        if let Some(tmp) = std::env::var_os("TMPDIR")
-            && !tmp.is_empty()
-        {
-            return PathBuf::from(tmp);
-        }
-        PathBuf::from("/tmp")
+    #[cfg(windows)]
+    {
+        PathBuf::from(keyvault_browser_bridge::win_pipe::user_pipe_path("keyvaultd"))
     }
-    base().join("keyvaultd.sock")
+    #[cfg(not(windows))]
+    {
+        fn base() -> PathBuf {
+            if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+                && !dir.is_empty()
+            {
+                return PathBuf::from(dir);
+            }
+            if let Some(tmp) = std::env::var_os("TMPDIR")
+                && !tmp.is_empty()
+            {
+                return PathBuf::from(tmp);
+            }
+            PathBuf::from("/tmp")
+        }
+        base().join("keyvaultd.sock")
+    }
 }
 
 /// KDF 峰值内存回收：Linux 上 `malloc_trim(0)` 把 Argon2id 的 64 MiB 临时
@@ -119,15 +129,7 @@ pub fn trim_heap() {
 
 /// 阻塞运行 daemon（契约见模块文档；实现见 `supervisor` 模块）。
 pub fn run(cfg: DaemonConfig) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        supervisor::run(cfg)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cfg;
-        Err("当前平台暂不支持 Unix Domain Socket 控制 IPC 的 keyvaultd".to_owned())
-    }
+    supervisor::run(cfg)
 }
 
 /// 解析 socket 路径参数（空串 / `None` → 默认路径；透传 `~` 不要求展开）。

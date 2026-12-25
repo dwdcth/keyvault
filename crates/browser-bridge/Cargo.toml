@@ -21,3 +21,20 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+# Wave 6：Windows 侧注册表与命名管道 FFI（仅 Windows 目标编译；纯 Rust，零 C 依赖）。
+# winreg 0.56.0 与 windows-sys 0.61.2 均已核实于本地缓存（USTC 镜像）。
+# feature 最小集 = 安全描述符（SID/SDDL/SECURITY_ATTRIBUTES）+ 管道（CreateNamedPipeW/
+# WaitNamedPipeW/PIPE_REJECT_REMOTE_CLIENTS）+ 文件标志（FILE_FLAG_*）+
+# OVERLAPPED（System/IO）+ 进程令牌（OpenProcessToken/CreateEventW）。
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

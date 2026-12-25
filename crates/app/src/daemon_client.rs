@@ -8,13 +8,14 @@
 //! 附加职责：`--prompt <id>` 薄客户端审批窗（[`run_prompt_dialog`]，
 //! 独立迷你 cpui App；UI 不可用时退化为 [`prompt_flow`] 纯协议往返）。
 
-#[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::time::Duration;
+#[cfg(windows)]
+use keyvault_browser_bridge::win_pipe::PipeStream;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,22 +25,31 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// 控制 IPC 默认 socket 路径（镜像 `daemon::default_socket_path` 语义）：
-/// `$XDG_RUNTIME_DIR/keyvaultd.sock`，XDG 缺失回退 `$TMPDIR` / `/tmp`。
+/// Unix `$XDG_RUNTIME_DIR/keyvaultd.sock`，XDG 缺失回退 `$TMPDIR` / `/tmp`；
+/// Windows 当前用户专属命名管道 `\\.\pipe\keyvaultd_<USERNAME>`
+/// （`browser-bridge` `win_pipe::user_pipe_path`）。
 pub fn default_socket_path() -> PathBuf {
-    fn base() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
-            && !dir.is_empty()
-        {
-            return PathBuf::from(dir);
-        }
-        if let Some(tmp) = std::env::var_os("TMPDIR")
-            && !tmp.is_empty()
-        {
-            return PathBuf::from(tmp);
-        }
-        PathBuf::from("/tmp")
+    #[cfg(windows)]
+    {
+        PathBuf::from(keyvault_browser_bridge::win_pipe::user_pipe_path("keyvaultd"))
     }
-    base().join("keyvaultd.sock")
+    #[cfg(not(windows))]
+    {
+        fn base() -> PathBuf {
+            if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+                && !dir.is_empty()
+            {
+                return PathBuf::from(dir);
+            }
+            if let Some(tmp) = std::env::var_os("TMPDIR")
+                && !tmp.is_empty()
+            {
+                return PathBuf::from(tmp);
+            }
+            PathBuf::from("/tmp")
+        }
+        base().join("keyvaultd.sock")
+    }
 }
 
 // ===== 镜像载荷结构（字段名与 proto.rs 严格一致；仅 Deserialize）=====
@@ -146,73 +156,80 @@ fn encode_request(id: u64, body: &Value) -> Result<String, String> {
     serde_json::to_string(&req).map_err(|e| format!("请求编码失败：{e}"))
 }
 
-/// keyvaultd 控制连接（一问一答锁步；每请求读写超时 2 秒）。
+/// keyvaultd 控制连接（一问一答锁步；每请求读写超时 2 秒）。Unix 走
+/// `UnixStream`；Windows 走命名管道 `\\.\pipe\keyvaultd_<USERNAME>`
+/// （`browser-bridge` `win_pipe::PipeStream`，与 daemon `ipc_win` 对端）。
 pub struct DaemonClient {
     #[cfg(unix)]
     stream: UnixStream,
-    #[cfg(unix)]
+    #[cfg(windows)]
+    stream: PipeStream,
     next_id: u64,
 }
 
+/// Windows：管道名即路径文本（默认路径出自 `user_pipe_path`，恒为
+/// ASCII 合法管道名；配置路径经 `to_string_lossy` 容错转换）。
+#[cfg(windows)]
+fn pipe_name(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// 设置读写超时（Unix socket 与 Windows 管道句柄同语义：到点后读写
+/// 返回 `TimedOut` 错误，连接保持可重试）。
+#[cfg(unix)]
+fn apply_io_timeouts(stream: &mut UnixStream, timeout: Duration) -> Result<(), String> {
+    stream.set_read_timeout(Some(timeout)).map_err(|e| format!("设置读超时失败：{e}"))?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| format!("设置写超时失败：{e}"))
+}
+
+#[cfg(windows)]
+fn apply_io_timeouts(stream: &mut PipeStream, timeout: Duration) -> Result<(), String> {
+    stream.set_read_timeout(Some(timeout)).map_err(|e| format!("设置读超时失败：{e}"))?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| format!("设置写超时失败：{e}"))
+}
+
 impl DaemonClient {
-    /// 连接控制 socket（读写超时 2s）。
+    /// 连接控制 socket（读写超时 2s；Unix `UnixStream::connect`，Windows
+    /// `win_pipe::PipeStream::connect`）。
     pub fn connect(path: &Path) -> Result<Self, String> {
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Err("当前平台暂不支持 Unix Domain Socket 控制 IPC".to_owned())
-        }
         #[cfg(unix)]
+        let mut stream = UnixStream::connect(path)
+            .map_err(|e| format!("连接 keyvaultd 失败（{}）：{e}", path.display()))?;
+        #[cfg(windows)]
+        let mut stream = PipeStream::connect(&pipe_name(path))
+            .map_err(|e| format!("连接 keyvaultd 失败（{}）：{e}", path.display()))?;
+        apply_io_timeouts(&mut stream, Duration::from_secs(2))?;
+        Ok(Self { stream, next_id: 1 })
+    }
+
+    /// 探测连接（总预算 ~500ms）：Unix `connect`（UDS 连接失败即时）后
+    /// 覆写 500ms 读写超时；Windows `connect_timeout(500ms)`
+    /// （`WaitNamedPipeW` 有界探测，绝不无限等不存在 / 繁忙管道）+
+    /// 500ms 读写超时。
+    fn probe_connect(path: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
         {
-            let stream = UnixStream::connect(path)
-                .map_err(|e| format!("连接 keyvaultd 失败（{}）：{e}", path.display()))?;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .map_err(|e| format!("设置读超时失败：{e}"))?;
-            stream
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .map_err(|e| format!("设置写超时失败：{e}"))?;
+            let mut stream =
+                PipeStream::connect_timeout(&pipe_name(path), Duration::from_millis(500))
+                    .map_err(|e| format!("连接 keyvaultd 失败（{}）：{e}", path.display()))?;
+            apply_io_timeouts(&mut stream, Duration::from_millis(500))?;
             Ok(Self { stream, next_id: 1 })
+        }
+        #[cfg(not(windows))]
+        {
+            let mut client = Self::connect(path)?;
+            apply_io_timeouts(&mut client.stream, Duration::from_millis(500))?;
+            Ok(client)
         }
     }
 
     /// 单请求-单响应：注入自增 id、单行写（`\n` 结尾）、单行读、校验回显
-    /// 序号；`ok:false` → `Err(error 文案)`，`ok:true` → `Ok(result)`。
+    /// 序号；`ok:false` → `Err(error 文案)`，`ok:true` → `Ok(result)`
+    /// （交换核心为平台无关 [`exchange`]）。
     pub fn request(&mut self, body: Value) -> Result<Value, String> {
-        #[cfg(not(unix))]
-        {
-            let _ = body;
-            Err("当前平台暂不支持 Unix Domain Socket 控制 IPC".to_owned())
-        }
-        #[cfg(unix)]
-        {
-            let id = self.next_id;
-            self.next_id += 1;
-            let mut wire = encode_request(id, &body)?;
-            wire.push('\n');
-            self.stream
-                .write_all(wire.as_bytes())
-                .map_err(|e| format!("发送请求失败：{e}"))?;
-            self.stream.flush().map_err(|e| format!("发送请求失败：{e}"))?;
-            let mut buf = String::new();
-            let mut reader = BufReader::new(&mut self.stream);
-            let n = reader
-                .read_line(&mut buf)
-                .map_err(|e| format!("读取响应失败：{e}"))?;
-            if n == 0 {
-                return Err("keyvaultd 关闭了连接".to_owned());
-            }
-            let resp: WireResponse = serde_json::from_str(buf.trim_end())
-                .map_err(|e| format!("解析响应失败：{e}"))?;
-            if resp.id != id {
-                return Err(format!("响应序号不匹配（期望 {id}，收到 {}）", resp.id));
-            }
-            match (resp.ok, resp.error) {
-                (false, Some(err)) => Err(err),
-                (false, None) => Err("未知错误".to_owned()),
-                (true, _) => Ok(resp.result.unwrap_or(Value::Null)),
-            }
-        }
+        let id = self.next_id;
+        self.next_id += 1;
+        exchange(id, &mut self.stream, &body)
     }
 
     /// 状态探测（永远可应答）。
@@ -293,21 +310,45 @@ impl DaemonClient {
     }
 }
 
+/// 单次请求-响应交换（平台无关核心：`std::io::Read` + `Write` 泛型——
+/// Unix `UnixStream` 与 Windows `win_pipe::PipeStream` 均实现，协议行为
+/// 与原 Unix 版逐行一致：单行写 → 单行读 → 回显序号校验）。
+fn exchange<S: std::io::Read + std::io::Write>(
+    id: u64,
+    stream: &mut S,
+    body: &Value,
+) -> Result<Value, String> {
+    let mut wire = encode_request(id, body)?;
+    wire.push('\n');
+    stream
+        .write_all(wire.as_bytes())
+        .map_err(|e| format!("发送请求失败：{e}"))?;
+    stream.flush().map_err(|e| format!("发送请求失败：{e}"))?;
+    let mut buf = String::new();
+    let n = BufReader::new(stream)
+        .read_line(&mut buf)
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    if n == 0 {
+        return Err("keyvaultd 关闭了连接".to_owned());
+    }
+    let resp: WireResponse = serde_json::from_str(buf.trim_end())
+        .map_err(|e| format!("解析响应失败：{e}"))?;
+    if resp.id != id {
+        return Err(format!("响应序号不匹配（期望 {id}，收到 {}）", resp.id));
+    }
+    match (resp.ok, resp.error) {
+        (false, Some(err)) => Err(err),
+        (false, None) => Err("未知错误".to_owned()),
+        (true, _) => Ok(resp.result.unwrap_or(Value::Null)),
+    }
+}
+
 /// 连接 + `status` 探测（总超时 ~500ms；失败 → `None`，绝不 panic）。
+/// 平台差异收敛在 [`DaemonClient::probe_connect`]（Unix `connect` 即时
+/// 失败；Windows `connect_timeout` 有界探测）。
 pub fn probe(path: &Path) -> Option<StatusInfo> {
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-    #[cfg(unix)]
-    {
-        let mut client = DaemonClient::connect(path).ok()?;
-        // 探测预算收紧：UDS connect 失败是即时的，读等超时即总超时。
-        let _ = client.stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = client.stream.set_write_timeout(Some(Duration::from_millis(500)));
-        client.status().ok()
-    }
+    let mut client = DaemonClient::probe_connect(path).ok()?;
+    client.status().ok()
 }
 
 /// 默认 socket 路径探测。
@@ -464,35 +505,9 @@ pub fn run_prompt_dialog(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
-
-    /// 一次性伪 daemon：锁步处理多轮「读一行请求 → 断言（Value 等值，容忍
-    /// 键序）→ 回一行响应」。返回 socket 路径与线程句柄。
-    fn fake_daemon(
-        dir: &Path,
-        name: &str,
-        rounds: Vec<(Value, String)>,
-    ) -> (PathBuf, std::thread::JoinHandle<()>) {
-        let path = dir.join(name);
-        let listener = UnixListener::bind(&path).expect("bind 伪 daemon");
-        let handle = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().expect("accept");
-            for (expect, reply) in rounds {
-                let mut line = String::new();
-                let mut reader = BufReader::new(&conn);
-                reader.read_line(&mut line).expect("读请求");
-                let got: Value =
-                    serde_json::from_str(line.trim_end()).expect("请求行是合法 JSON");
-                assert_eq!(got, expect, "请求形状不一致：{line}");
-                conn.write_all(format!("{reply}\n").as_bytes()).expect("写响应");
-                conn.flush().expect("flush");
-            }
-        });
-        (path, handle)
-    }
 
     /// status 成功载荷样本（与 proto.rs `result_payloads_parse_from_value` 同形）。
-    fn status_json() -> Value {
+    pub(super) fn status_json() -> Value {
         json!({
             "locked": true,
             "vault_path": "/tmp/v.kvlt",
@@ -570,6 +585,43 @@ mod tests {
         }))
         .expect("PromptSummary 解析");
         assert_eq!(prompt.kind, "ssh_sign");
+    }
+}
+
+/// UDS 回环端到端测试（Linux 宿主跑；Windows 无 `UnixStream`，整个模块
+/// 跳过——Windows 命名管道侧端到端待实机 / CI `windows-latest` 验证，
+/// 见 `WAVE6_WINDOWS_IPC_SPEC` §2.5）。
+#[cfg(all(test, unix))]
+mod tests_unix {
+    use super::tests::status_json;
+    use super::*;
+
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    /// 一次性伪 daemon：锁步处理多轮「读一行请求 → 断言（Value 等值，容忍
+    /// 键序）→ 回一行响应」。返回 socket 路径与线程句柄。
+    fn fake_daemon(
+        dir: &Path,
+        name: &str,
+        rounds: Vec<(Value, String)>,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let path = dir.join(name);
+        let listener = UnixListener::bind(&path).expect("bind 伪 daemon");
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            for (expect, reply) in rounds {
+                let mut line = String::new();
+                let mut reader = BufReader::new(&conn);
+                reader.read_line(&mut line).expect("读请求");
+                let got: Value =
+                    serde_json::from_str(line.trim_end()).expect("请求行是合法 JSON");
+                assert_eq!(got, expect, "请求形状不一致：{line}");
+                conn.write_all(format!("{reply}\n").as_bytes()).expect("写响应");
+                conn.flush().expect("flush");
+            }
+        });
+        (path, handle)
     }
 
     /// 端到端：status 往返（分帧 / id 回显 / 镜像解析）。

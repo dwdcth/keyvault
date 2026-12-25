@@ -1,18 +1,28 @@
-//! 控制 IPC 服务器：`keyvaultd.sock` 上的行分帧 JSON 协议（见 `proto`）。
+//! 控制 IPC 服务器：控制通道上的行分帧 JSON 协议（见 `proto`）。
 //!
-//! - std `UnixListener::bind` → chmod 0600 → `from_std`（先删除遗留 socket 文件）；
-//! - 每连接先 `peer_cred()` 校验同 UID（不匹配立即断开，`quit` 因此只对同 UID 可达）；
+//! - **Unix**：std `UnixListener::bind` → chmod 0600 → `from_std`（先删除
+//!   遗留 socket 文件）；每连接先 `peer_cred()` 校验同 UID（`quit` 因此
+//!   只对同 UID 可达）；
+//! - **Windows**：`ipc_win` 命名管道轮转实例（`\\.\pipe\keyvaultd_<用户>`），
+//!   同用户校验由 SDDL DACL 在内核 `CreateFile` 阶段等价保证（见
+//!   [`handle_conn`] 的安全等价论证）；
+//! - 协议循环 [`handle_stream`] 平台无关（`AsyncRead` + `AsyncWrite`
+//!   泛型，两平台连接任务共用）；
 //! - 单行上限 1 MiB（超限断开连接）；
 //! - dispatch 在 `spawn_blocking` 中执行（Argon2id 解锁不卡心跳任务）；
 //! - 任何请求都刷新 `ui_present` 与自动锁定计时（`attach` 语义即在于此）。
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener as StdListener;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
@@ -35,6 +45,7 @@ pub struct IpcContext {
 
 /// 绑定控制 socket（0600；遗留文件先删）。返回 std listener——
 /// tokio 化（`from_std`）必须在运行时上下文内做（见 `from_std_listener`）。
+#[cfg(unix)]
 pub fn bind_socket(path: &Path) -> std::io::Result<StdListener> {
     crate::ensure_parent(path);
     let _ = std::fs::remove_file(path);
@@ -45,11 +56,13 @@ pub fn bind_socket(path: &Path) -> std::io::Result<StdListener> {
 }
 
 /// std listener → tokio listener（须在运行时上下文内调用）。
+#[cfg(unix)]
 pub fn from_std_listener(listener: StdListener) -> std::io::Result<UnixListener> {
     UnixListener::from_std(listener)
 }
 
 /// accept 循环（`quit` 置位或 bind 失效时退出）。
+#[cfg(unix)]
 pub async fn serve_ipc(listener: UnixListener, ctx: Arc<IpcContext>) {
     let mut quit_rx = ctx.quit.subscribe();
     loop {
@@ -78,13 +91,32 @@ pub async fn wait_quit(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// 单连接处理：同 UID 校验 → 逐行「请求 → 响应」。
+/// 单连接处理（Unix）：`SO_PEERCRED` 同 UID 校验 → 协议循环
+/// [`handle_stream`]。
+///
+/// 安全等价性（Windows 侧论证）：Unix 在此用 `SO_PEERCRED` 拒绝异
+/// UID 连接；Windows 命名管道（`ipc_win`）由创建实例的 SDDL DACL
+/// `D:(A;;GA;;;<当前用户 SID>)` 在内核 `CreateFile`（客户端建立连接）
+/// 阶段拒绝异 SID 连接——校验时机更早（连接建立而非协议首读）且无法
+/// 在用户态绕过，安全等级不低于 `SO_PEERCRED`；故 `handle_stream`
+/// 不做平台二次校验，两个平台等价地只服务当前用户。
+#[cfg(unix)]
 async fn handle_conn(stream: UnixStream, ctx: Arc<IpcContext>) {
     // SO_PEERCRED 同 UID 校验：不匹配立即关闭（协议红线）。
     match stream.peer_cred() {
         Ok(cred) if cred.uid() == unsafe { libc::getuid() } => {}
         _ => return,
     }
+    handle_stream(stream, ctx).await
+}
+
+/// 协议循环（平台无关，Unix / Windows 连接任务共用）：逐行
+/// 「请求 → 响应」。连接身份校验由调用方在进入前完成（Unix：
+/// `SO_PEERCRED` 见 `handle_conn`；Windows：SDDL DACL 见 `ipc_win`）。
+pub(crate) async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    ctx: Arc<IpcContext>,
+) {
     let mut reader = BufReader::new(stream);
     loop {
         let line = match read_line_limited(&mut reader).await {
@@ -133,8 +165,8 @@ async fn handle_conn(stream: UnixStream, ctx: Arc<IpcContext>) {
 }
 
 /// 读一行（不含换行）；`Ok(None)` = 干净 EOF；超上限 / IO 失败 → `Err`。
-async fn read_line_limited(
-    reader: &mut BufReader<UnixStream>,
+async fn read_line_limited<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut line = Vec::with_capacity(8192);
     loop {
@@ -164,8 +196,12 @@ async fn read_line_limited(
     }
 }
 
-/// 写一行响应（JSON + `\n`）。
-async fn write_line(reader: &mut BufReader<UnixStream>, resp: &Response) -> std::io::Result<()> {
+/// 写一行响应（JSON + `\n`；`get_mut` 需要 `S: AsyncRead`——`BufReader`
+/// 的读写两端同界）。
+async fn write_line<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    resp: &Response,
+) -> std::io::Result<()> {
     let mut out = resp.encode();
     out.push('\n');
     reader.get_mut().write_all(out.as_bytes()).await

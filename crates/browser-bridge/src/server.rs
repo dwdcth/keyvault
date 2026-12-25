@@ -1,40 +1,46 @@
-//! Unix Domain Socket 服务端：非阻塞 accept + 100ms 轮询、每连接独立线程
-//! 帧循环、并发上限守卫、1 MiB 帧上限（超限直接断开该连接，防 OOM）、
-//! socket 文件 0600 权限与优雅退出。
+//! 浏览器桥接服务端：每连接独立线程帧循环、并发上限守卫、
+//! 1 MiB 帧上限（超限直接断开该连接，防 OOM）与优雅退出。
+//!
+//! 平台承载（帧循环与守卫逻辑两平台共享一份实现——`serve_connection`
+//! 泛型 `Read + Write`，Unix 流与 Windows 命名管道流同走此函数）：
+//! - Unix：Unix Domain Socket——非阻塞 accept + [`ACCEPT_POLL_MS`] 轮询、
+//!   socket 文件 0600 权限、bind 前清理遗留 socket 文件；
+//! - Windows：命名管道 `\\.\pipe\<SOCKET_NAME>_<USERNAME>`——
+//!   `win_pipe::PipeListener` 阻塞 accept + `stop()` 自连唤醒（毫秒级
+//!   优雅退出）；安全三件套（`FILE_FLAG_FIRST_PIPE_INSTANCE` 防同名
+//!   管道劫持、`PIPE_REJECT_REMOTE_CLIENTS` 拒 SMB 远端、当前用户 SID
+//!   DACL 限本用户连接）由 `win_pipe` 在内核层保证；命名管道命名空间由
+//!   内核管理——无遗留文件清理概念，**严禁对 `\\.\pipe\...` 调用
+//!   `std::fs::remove_file`**（Unix 的清理逻辑仅存在于其平台分支）。
 //!
 //! 回调访问的线程模型：`SessionHandler` 只保证 `Send`（无 `Sync` 契约），
 //! 故 `Arc<Mutex<H>>` 跨连接线程共享——所有回调调用全局串行化（桌面端
 //! 审批回调允许阻塞等 UI，串行化也避免并发请求压垮主线程）。
 
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::Mutex;
-use std::thread::JoinHandle;
-#[cfg(unix)]
-use std::thread;
-#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-#[cfg(unix)]
 use crate::protocol;
-#[cfg(unix)]
 use crate::session::BrowserSession;
 use crate::{BridgeError, SessionHandler, SOCKET_NAME};
+#[cfg(windows)]
+use crate::win_pipe;
 
 /// socket 文件权限：仅属主可读写。
 #[cfg(unix)]
 const SOCKET_FILE_MODE: u32 = 0o600;
-/// accept 轮询间隔（非阻塞 + 轮询 → 优雅退出的最大延迟）。
-#[cfg(unix)]
+/// accept 轮询 / 错误退避间隔（Unix：非阻塞轮询 → 优雅退出的最大延迟；
+/// Windows：accept 瞬时错误重试退避，防热循环空转烧 CPU）。
 const ACCEPT_POLL_MS: u64 = 100;
 
 /// 服务端句柄（Debug 友好：`JoinHandle` / `AtomicBool` 均实现 `Debug`）。
@@ -46,18 +52,30 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
-    /// 监听的 socket 文件路径。
+    /// 监听的 socket 路径（Windows 为管道名 `\\.\pipe\...`）。
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// 停止监听线程：置停止标志 → join（非阻塞轮询保证 ≤ 100ms 内退出）。
+    /// 停止监听线程：置停止标志 → 唤醒阻塞的 accept → join。
     ///
-    /// 退出时**不删除** socket 文件：再次 [`start_server`] 会先清理遗留
-    /// 文件（bind 前移除），幂等且无需额外状态。已建立的连接线程随对端
-    /// 关闭自然退出（守护式，不阻塞本方法）。
+    /// - Unix：非阻塞 accept 轮询 → ≤ [`ACCEPT_POLL_MS`] 内退出；
+    /// - Windows：`win_pipe::PipeListener::wakeup` 自连打断阻塞中的
+    ///   accept → 监听线程查标志退出（丢弃唤醒连接）→ join 毫秒级
+    ///   返回，不挂死。
+    ///
+    /// 退出时**不删除** socket 文件（Unix：再次 [`start_server`] 会先清理
+    /// 遗留文件，幂等且无需额外状态；Windows：命名管道无文件概念，也
+    /// **严禁**对 `\\.\pipe\...` 调用 `std::fs::remove_file`）。已建立的
+    /// 连接线程随对端关闭自然退出（守护式，不阻塞本方法）。
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            // 唤醒监听线程的阻塞 accept（管道名与 bind 时一致——
+            // `start_server` 存入 `socket_path` 的正是它）。
+            win_pipe::PipeListener::wakeup(&self.socket_path.to_string_lossy());
+        }
         if let Some(handle) = self.thread {
             // 连接线程理论不 panic；即便 panic（join 返回 Err）也忽略，
             // 不把服务端生命周期暴露给调用方。
@@ -72,37 +90,53 @@ impl ServerHandle {
     }
 }
 
-/// 默认 socket 路径：`$XDG_RUNTIME_DIR/<SOCKET_NAME>`，未设置（或为空）
-/// 时回退 `/tmp/<SOCKET_NAME>`（与 KeePassXC 官方路径约定一致）。
+/// 默认 socket 路径（[`start_server`] 的默认监听目标）：
+/// - Unix：`$XDG_RUNTIME_DIR/<SOCKET_NAME>`，未设置（或为空）时回退
+///   `/tmp/<SOCKET_NAME>`（与 KeePassXC 官方路径约定一致）；
+/// - Windows：命名管道 `\\.\pipe\<SOCKET_NAME>_<USERNAME>`
+///   （KeePassXC 官方 Windows 约定，官方扩展零改动直连；用户名清洗见
+///   [`crate::ipc_path::sanitize_username`]）。
 pub fn default_socket_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
+    #[cfg(windows)]
     {
-        return PathBuf::from(dir).join(SOCKET_NAME);
+        PathBuf::from(win_pipe::user_pipe_path(SOCKET_NAME))
     }
-    PathBuf::from("/tmp").join(SOCKET_NAME)
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join(SOCKET_NAME);
+        }
+        PathBuf::from("/tmp").join(SOCKET_NAME)
+    }
 }
 
 /// 启动服务端（`socket_path` 为 `None` 时用 [`default_socket_path`]）：
 ///
-/// 1. bind 前移除遗留 socket 文件（忽略不存在——上次运行的残留；
-///    父目录须已存在，`/tmp` 与 `$XDG_RUNTIME_DIR` 均直接可用）；
-/// 2. `UnixListener::bind` + socket 文件 0600 权限；
-/// 3. 监听线程：非阻塞 accept + [`ACCEPT_POLL_MS`] 轮询；并发上限守卫
-///    （活跃连接 ≥ `max_connections` 时直接拒收新连接）；
-/// 4. 每连接独立线程：`read_frame` → [`BrowserSession::handle_frame`]
-///    → `write_frame` 循环；IO 失败（含对端 EOF）/ 帧超限 / 非 UTF-8
-///    均断开该连接，**连接线程退出不 panic**、不影响服务端。
+/// - Unix：bind 前移除遗留 socket 文件（忽略不存在——上次运行的残留；
+///   父目录须已存在，`/tmp` 与 `$XDG_RUNTIME_DIR` 均直接可用）→
+///   `UnixListener::bind` + socket 文件 0600 权限 + 监听线程
+///   （非阻塞 accept + [`ACCEPT_POLL_MS`] 轮询）；
+/// - Windows：`win_pipe::PipeListener::bind`（首实例
+///   `FILE_FLAG_FIRST_PIPE_INSTANCE` 防同名管道劫持——同名管道被占用即
+///   bind Err；`PIPE_REJECT_REMOTE_CLIENTS` 与当前用户 SID DACL 亦在
+///   其中内核层保证）；命名管道**无**遗留文件清理概念（严禁
+///   remove_file）→ 监听线程（阻塞 accept + `stop()` 自连唤醒）；
+/// - 两平台共享：并发上限守卫（活跃连接 ≥ `max_connections` 时直接
+///   拒收新连接）+ 每连接独立线程帧循环（`read_frame` → `handle_frame`
+///   → `write_frame`）；IO 失败（含对端 EOF）/ 帧超限 / 非 UTF-8
+///   均断开该连接，**连接线程退出不 panic**、不影响服务端。
 pub fn start_server<H: SessionHandler + 'static>(
     socket_path: Option<&Path>,
     handler: H,
     max_connections: usize,
 ) -> Result<ServerHandle, BridgeError> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (socket_path, handler, max_connections);
         return Err(BridgeError::Protocol(
-            "当前平台暂不支持 Unix Domain Socket 浏览器桥接".to_owned(),
+            "当前平台暂不支持浏览器桥接本地 IPC".to_owned(),
         ));
     }
     #[cfg(unix)]
@@ -111,6 +145,8 @@ pub fn start_server<H: SessionHandler + 'static>(
             .map(Path::to_path_buf)
             .unwrap_or_else(default_socket_path);
         // 移除遗留 socket 文件（bind 会因文件已存在而失败；NotFound 忽略）。
+        // 仅 Unix——Windows 命名管道命名空间由内核管理，无文件清理概念
+        // （严禁对 `\\.\pipe\...` remove_file）。
         let _ = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(SOCKET_FILE_MODE))?;
@@ -131,9 +167,38 @@ pub fn start_server<H: SessionHandler + 'static>(
             thread: Some(handle),
         })
     }
+    #[cfg(windows)]
+    {
+        // 管道名：显式路径原样使用（调用方自定）；None → 官方约定
+        // `\\.\pipe\<SOCKET_NAME>_<USERNAME>`。字符串存入 `socket_path`
+        // 供 stop() 唤醒使用（PathBuf ↔ 字符串往返无损）。
+        let pipe_name = match socket_path {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => win_pipe::user_pipe_path(SOCKET_NAME),
+        };
+        // 首实例三件套（FIRST_PIPE_INSTANCE 防同名劫持 +
+        // REJECT_REMOTE_CLIENTS + 当前用户 SID DACL）由
+        // PipeListener::bind 在内核层保证；同名管道被他人占用 → bind Err。
+        let listener = win_pipe::PipeListener::bind(&pipe_name)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(Mutex::new(handler));
+        let accept_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("browser-bridge-accept".to_owned())
+            .spawn(move || {
+                accept_loop_pipe(listener, &accept_stop, &handler, &active, max_connections);
+            })?;
+        Ok(ServerHandle {
+            socket_path: PathBuf::from(pipe_name),
+            stop,
+            thread: Some(handle),
+        })
+    }
 }
 
-/// accept 轮询主循环（监听线程内运行）。
+/// accept 轮询主循环（Unix 监听线程内运行）。
 #[cfg(unix)]
 fn accept_loop<H: SessionHandler + 'static>(
     listener: UnixListener,
@@ -149,18 +214,9 @@ fn accept_loop<H: SessionHandler + 'static>(
         match listener.accept() {
             Ok((stream, _addr)) => {
                 // 并发上限守卫：活跃 ≥ max → 拒收（drop，对端读到 EOF）。
-                // 用 CAS 循环原子占位，防两个新连接同时穿过 load 检查。
-                let mut admitted = false;
-                while !admitted {
-                    let current = active.load(Ordering::SeqCst);
-                    if current >= max_connections {
-                        break;
-                    }
-                    admitted = active
-                        .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok();
-                }
-                if !admitted {
+                // CAS 循环原子占位见 [`try_admit`]（防两个新连接同时穿过
+                // load 检查）。
+                if !try_admit(active, max_connections) {
                     // drop(stream) 关闭连接。
                     continue;
                 }
@@ -191,13 +247,87 @@ fn accept_loop<H: SessionHandler + 'static>(
     }
 }
 
-/// 单连接帧循环（连接线程内运行）。
+/// accept 主循环（Windows 监听线程内运行）。
+///
+/// `win_pipe::PipeListener::accept` 阻塞等待（内部轮转实例，新客户端
+/// 随时可连）；`stop()` 置标志后 `PipeListener::wakeup` 自连唤醒 →
+/// 循环头查标志退出（唤醒连接被丢弃：不占并发槽位、不进帧循环）。
+#[cfg(windows)]
+fn accept_loop_pipe<H: SessionHandler + 'static>(
+    listener: win_pipe::PipeListener,
+    stop: &AtomicBool,
+    handler: &Arc<Mutex<H>>,
+    active: &Arc<AtomicUsize>,
+    max_connections: usize,
+) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match listener.accept() {
+            Ok(stream) => {
+                // stop 置位后到达的连接 = 唤醒自连：丢弃并退出（不服务、
+                // 不占槽位——< 5ms 优雅退出语义）。
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                // 并发上限守卫：活跃 ≥ max → 拒收（drop，对端读到 EOF）。
+                if !try_admit(active, max_connections) {
+                    continue;
+                }
+                let handler = Arc::clone(handler);
+                let active_thread = Arc::clone(active);
+                let spawned = thread::Builder::new()
+                    .name("browser-bridge-conn".to_owned())
+                    .spawn(move || {
+                        serve_connection(stream, &handler);
+                        active_thread.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .is_ok();
+                if !spawned {
+                    // 连接线程没起来（线程资源耗尽）：回滚占位计数。
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Err(_) => {
+                // stop 唤醒可能表现为 accept 错误（自连即时断开）：查标志
+                // 退出；其余瞬时错误退避后继续（不 panic、不退出监听线程）。
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+            }
+        }
+    }
+}
+
+/// 并发上限占位：CAS 循环抢一个活跃槽位（`active` + 1）；已满
+///（活跃 ≥ `max_connections`）返回 `false`（拒收新连接）。
+///
+/// 两平台 accept 循环共用；CAS 循环而非简单 load 后 store：
+/// 防两个新连接同时穿过 load 检查。
+fn try_admit(active: &AtomicUsize, max_connections: usize) -> bool {
+    let mut admitted = false;
+    while !admitted {
+        let current = active.load(Ordering::SeqCst);
+        if current >= max_connections {
+            break;
+        }
+        admitted = active
+            .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+    }
+    admitted
+}
+
+/// 单连接帧循环（连接线程内运行；`S: Read + Write`——Unix UDS 流与
+/// Windows 命名管道流共用同一实现；`protocol::read_frame` / `write_frame`
+/// 本就是泛型 `Read` / `Write`）。
 ///
 /// 任何帧层错误（IO / EOF / 超限 / 非 UTF-8）或回调锁中毒都直接返回：
 /// 断开本连接，服务端与其他连接不受影响。
-#[cfg(unix)]
-fn serve_connection<H: SessionHandler + 'static>(
-    mut stream: UnixStream,
+fn serve_connection<S: Read + Write, H: SessionHandler + 'static>(
+    mut stream: S,
     handler: &Arc<Mutex<H>>,
 ) {
     let mut session = BrowserSession::new();
@@ -226,7 +356,7 @@ mod tests {
     use crate::protocol::{read_frame, write_frame};
     use base64::Engine as _;
     use serde_json::{Value, json};
-    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
     use tempfile::TempDir;
 
     /// 极简回调（只关心握手是否打通）。

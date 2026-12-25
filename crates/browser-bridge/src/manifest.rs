@@ -68,22 +68,72 @@ struct FirefoxManifest {
     allowed_extensions: [&'static str; 1],
 }
 
-/// 清单文件路径（`home_dir` 相对；文件名统一 `{HOST_NAME}.json`）。
+/// 清单文件路径（文件名 Unix 统一 `{HOST_NAME}.json`）。
 ///
+/// Unix（`home_dir` = `$HOME`）：
 /// - Chrome：`~/.config/google-chrome/NativeMessagingHosts/`
 /// - Chromium：`~/.config/chromium/NativeMessagingHosts/`
 /// - Edge：`~/.config/microsoft-edge/NativeMessagingHosts/`
 /// - Brave：`~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/`
 /// - Firefox：`~/.mozilla/native-messaging-hosts/`
+///
+/// Windows（`home_dir` = `%LOCALAPPDATA%`，见 `browser-host::current_home_dir`）：
+/// 转调 [`windows_manifest_path`]（`KeyVault\native-messaging\{slug}.json`）。
 pub fn manifest_path(kind: BrowserKind, home_dir: &Path) -> PathBuf {
-    let relative = match kind {
-        BrowserKind::Chrome => ".config/google-chrome/NativeMessagingHosts",
-        BrowserKind::Chromium => ".config/chromium/NativeMessagingHosts",
-        BrowserKind::Edge => ".config/microsoft-edge/NativeMessagingHosts",
-        BrowserKind::Brave => ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-        BrowserKind::Firefox => ".mozilla/native-messaging-hosts",
+    #[cfg(windows)]
+    {
+        windows_manifest_path(kind, home_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let relative = match kind {
+            BrowserKind::Chrome => ".config/google-chrome/NativeMessagingHosts",
+            BrowserKind::Chromium => ".config/chromium/NativeMessagingHosts",
+            BrowserKind::Edge => ".config/microsoft-edge/NativeMessagingHosts",
+            BrowserKind::Brave => ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            BrowserKind::Firefox => ".mozilla/native-messaging-hosts",
+        };
+        home_dir.join(relative).join(format!("{HOST_NAME}.json"))
+    }
+}
+
+/// Windows 注册表键路径（`HKCU` 相对；Native Messaging 官方约定，Wave 6）。
+///
+/// 浏览器据此键的默认值（清单 JSON 绝对路径）加载 Host；
+/// 纯字符串函数——Windows 实际写入在 [`install_manifest`]（`winreg`）。
+pub fn windows_registry_key(kind: BrowserKind) -> &'static str {
+    match kind {
+        BrowserKind::Chrome => r"Software\Google\Chrome\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
+        BrowserKind::Chromium => r"Software\Chromium\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
+        BrowserKind::Edge => r"Software\Microsoft\Edge\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
+        BrowserKind::Brave => r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
+        BrowserKind::Firefox => r"Software\Mozilla\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
+    }
+}
+
+/// Windows 清单文件路径：`{local_app_data}\KeyVault\native-messaging\{kind_slug}.json`
+///（`kind_slug`：chrome / chromium / edge / brave / firefox；Wave 6；
+/// 注册表默认值指向该文件）。
+pub fn windows_manifest_path(kind: BrowserKind, local_app_data: &Path) -> PathBuf {
+    let slug = match kind {
+        BrowserKind::Chrome => "chrome",
+        BrowserKind::Chromium => "chromium",
+        BrowserKind::Edge => "edge",
+        BrowserKind::Brave => "brave",
+        BrowserKind::Firefox => "firefox",
     };
-    home_dir.join(relative).join(format!("{HOST_NAME}.json"))
+    local_app_data
+        .join("KeyVault")
+        .join("native-messaging")
+        .join(format!("{slug}.json"))
+}
+
+/// 剥离 Windows `\\?\` verbatim 前缀（`fs::canonicalize` 会加上它；
+/// Chrome / Edge / Firefox 解析 Native Messaging 注册表默认值时可能
+/// 不识别 verbatim 路径——写入与比较前一律归一）。
+#[cfg(windows)]
+fn strip_verbatim_prefix(p: String) -> String {
+    p.strip_prefix(r"\\?\").unwrap_or(p.as_str()).to_owned()
 }
 
 /// 清单 JSON 内容（pretty 格式；`exe_path` 为宿主二进制绝对路径）。
@@ -118,6 +168,9 @@ fn serialize_pretty<T: Serialize>(manifest: &T) -> String {
 }
 
 /// 安装清单（幂等：父目录自动创建、已存在则**覆盖**写），返回清单路径。
+///
+/// Windows 额外写注册表：`HKCU\{windows_registry_key}` 默认值 =
+/// 清单 JSON 绝对路径（`winreg`，HKCU 无需管理员）。
 pub fn install_manifest(
     kind: BrowserKind,
     home_dir: &Path,
@@ -130,17 +183,75 @@ pub fn install_manifest(
         fs::create_dir_all(parent)?;
     }
     fs::write(&path, manifest_json(kind, exe_path).as_bytes())?;
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        // 默认值 = 清单 JSON 绝对路径（canonicalize 统一分隔符，再剥离
+        // `\\?\` verbatim 前缀——浏览器可能不识别 verbatim 路径）。
+        let abs = fs::canonicalize(&path).unwrap_or_else(|_| path.to_path_buf());
+        let reg_val = strip_verbatim_prefix(abs.to_string_lossy().into_owned());
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(windows_registry_key(kind))?;
+        key.set_value("", &reg_val)?;
+    }
     Ok(path)
 }
 
-/// 卸载清单：返回是否删除了文件（不存在 → `Ok(false)`；
-/// `Err` 仅在真实 IO 错误时）。
+/// 卸载清单：返回是否删除了内容（不存在 → `Ok(false)`；
+/// `Err` 仅在真实 IO 错误时）。Windows 同时删除 JSON 文件与
+/// `HKCU` 对应子键（`NotFound` 均视为未删除）。
 pub fn uninstall_manifest(kind: BrowserKind, home_dir: &Path) -> Result<bool, BridgeError> {
     let path = manifest_path(kind, home_dir);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
+    let file_removed = match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    // Windows：另删 `HKCU` 子键（`NotFound` 视为未删除）；
+    // Unix 无注册表概念 → 恒 false（`file_removed || false` 语义不变）。
+    let reg_removed = {
+        #[cfg(windows)]
+        {
+            use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+            match RegKey::predef(HKEY_CURRENT_USER).delete_subkey(windows_registry_key(kind)) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    Ok(file_removed || reg_removed)
+}
+
+/// 清单是否已安装（Wave 6）：Unix 查清单文件存在；Windows 查文件存在
+/// **且** `HKCU` 注册表默认值指向同一文件（二者一致才算安装）。
+pub fn is_manifest_installed(kind: BrowserKind, home_dir: &Path) -> bool {
+    let path = manifest_path(kind, home_dir);
+    #[cfg(not(windows))]
+    {
+        path.is_file()
+    }
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(windows_registry_key(kind))
+        else {
+            return false;
+        };
+        let Ok(registered) = key.get_value::<String, _>("") else {
+            return false;
+        };
+        // 注册表默认值与清单文件指向同一文件：小写归一 + 剥离 `\\?\`
+        // verbatim 前缀后比较（两侧同步剥——注册表值可能带也可能不带）。
+        let norm = |s: String| strip_verbatim_prefix(s.to_lowercase());
+        let want = fs::canonicalize(&path)
+            .ok()
+            .map(|c| norm(c.to_string_lossy().into_owned()));
+        let got = Some(norm(registered));
+        want == got
     }
 }
 
@@ -246,5 +357,67 @@ mod tests {
         // 不存在 → Ok(false)。
         assert!(!uninstall_manifest(kind, dir.path()).unwrap());
         assert!(!uninstall_manifest(BrowserKind::Firefox, dir.path()).unwrap());
+    }
+
+    /// Windows 注册表键路径（官方约定；纯字符串，Linux 宿主直接跑）。
+    #[test]
+    fn windows_registry_keys_match_conventions() {
+        assert_eq!(
+            windows_registry_key(BrowserKind::Chrome),
+            r"Software\Google\Chrome\NativeMessagingHosts\org.keepassxc.keepassxc_browser"
+        );
+        assert_eq!(
+            windows_registry_key(BrowserKind::Chromium),
+            r"Software\Chromium\NativeMessagingHosts\org.keepassxc.keepassxc_browser"
+        );
+        assert_eq!(
+            windows_registry_key(BrowserKind::Edge),
+            r"Software\Microsoft\Edge\NativeMessagingHosts\org.keepassxc.keepassxc_browser"
+        );
+        assert_eq!(
+            windows_registry_key(BrowserKind::Brave),
+            r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.keepassxc.keepassxc_browser"
+        );
+        assert_eq!(
+            windows_registry_key(BrowserKind::Firefox),
+            r"Software\Mozilla\NativeMessagingHosts\org.keepassxc.keepassxc_browser"
+        );
+    }
+
+    /// Windows 清单路径（`KeyVault\native-messaging\{slug}.json`；纯字符串。
+    /// 断言用尾部三组件——Linux 宿主 `join` 用 `/`、Windows 用 `\`，完整
+    /// 路径字符串比较会因分隔符不等而误报）。
+    #[test]
+    fn windows_manifest_paths_in_local_app_data() {
+        let lad = Path::new(r"C:\Users\t\AppData\Local");
+        for (kind, slug) in [
+            (BrowserKind::Chrome, "chrome"),
+            (BrowserKind::Firefox, "firefox"),
+        ] {
+            let p = windows_manifest_path(kind, lad);
+            assert!(p.starts_with(lad), "应以 LOCALAPPDATA 为前缀: {p:?}");
+            let tail: Vec<String> = p
+                .components()
+                .rev()
+                .take(3)
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                tail,
+                vec![format!("{slug}.json"), "native-messaging".to_owned(), "KeyVault".to_owned()]
+            );
+        }
+    }
+
+    /// 安装状态查询（Unix：文件存在性；与安装 / 卸载状态一致）。
+    #[test]
+    fn is_manifest_installed_reflects_install_state() {
+        let dir = TempDir::new().unwrap();
+        let kind = BrowserKind::Chromium;
+        assert!(!is_manifest_installed(kind, dir.path()));
+        install_manifest(kind, dir.path(), "/bin/x").unwrap();
+        assert!(is_manifest_installed(kind, dir.path()));
+        uninstall_manifest(kind, dir.path()).unwrap();
+        assert!(!is_manifest_installed(kind, dir.path()));
     }
 }

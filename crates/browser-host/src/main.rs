@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! 浏览器扩展 ──stdin/stdout（u32 LE 长度头 + UTF-8 JSON）──▶ 本进程
-//!   ──Unix Domain Socket──▶ keyvault-app（browser-bridge::server）
+//!   ──Unix Domain Socket / Windows 命名管道──▶ keyvault-app（browser-bridge::server）
 //! ```
 //!
 //! 帧编解码全部复用 `keyvault_browser_bridge::protocol`（冻结契约，
@@ -34,14 +34,18 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
-#[cfg(unix)]
 use std::thread;
+#[cfg(windows)]
+use std::time::Duration;
 
 use keyvault_browser_bridge::manifest::{
-    ALL_KINDS, BrowserKind, install_manifest, manifest_path, uninstall_manifest,
+    ALL_KINDS, BrowserKind, install_manifest, is_manifest_installed, manifest_path,
+    uninstall_manifest,
 };
 use keyvault_browser_bridge::protocol::{FrameError, read_frame, write_frame};
 use keyvault_browser_bridge::server::default_socket_path;
+#[cfg(windows)]
+use keyvault_browser_bridge::win_pipe::PipeStream;
 
 fn main() -> ExitCode {
     // 跳过 argv[0]（用迭代器而非切片下标，杜绝空参越界路径）。
@@ -125,8 +129,10 @@ fn usage_text() -> String {
         "",
         "模式 / Modes:",
         "  (无参数 / no argument)  代理模式（默认）：浏览器扩展 stdin/stdout 帧",
-        "     ↔ KeyVault UDS socket 双向转发；由浏览器作为 Native Messaging 宿主启动。",
-        "     Proxy mode (default): bridge browser frames to the KeyVault UDS socket.",
+        "     ↔ KeyVault socket 双向转发（Unix：UDS；Windows：命名管道）；由浏览器",
+        "     作为 Native Messaging 宿主启动。",
+        "     Proxy mode (default): bridge browser frames to the KeyVault socket",
+        "     (Unix: UDS / Windows: named pipe).",
         "  --install    为 Chrome / Chromium / Edge / Brave / Firefox 安装 Native",
         "     Messaging 清单，manifest 的 path 指向本二进制；重复执行原样覆盖（幂等）。",
         "     Install manifests for all supported browsers (path = this binary).",
@@ -144,12 +150,27 @@ fn usage_text() -> String {
     text
 }
 
-/// 当前用户 home 目录（`$HOME`；浏览器 Native Messaging 清单安装位置的根）。
+/// 清单安装位置根目录：Unix 为 `$HOME`；Windows 为 `%LOCALAPPDATA%`
+/// （空回退 `%USERPROFILE%`——manifest 存
+/// `%LOCALAPPDATA%\KeyVault\native-messaging\{slug}.json`，
+/// 见 `manifest::windows_manifest_path`）。
 fn current_home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| "无法确定用户 home 目录（$HOME 未设置）".to_string())
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "无法确定用户 home 目录（$HOME 未设置）".to_string())
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|dir| !dir.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|dir| !dir.is_empty()));
+        base.map(PathBuf::from).ok_or_else(|| {
+            "无法确定用户目录（%LOCALAPPDATA% / %USERPROFILE% 均未设置）".to_string()
+        })
+    }
 }
 
 /// 当前二进制绝对路径（清单 `path` 字段内容；非 UTF-8 路径报错而非乱码）。
@@ -206,8 +227,10 @@ fn cmd_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-/// `--status`：每浏览器清单路径 + 是否存在 + socket 是否在监听
-/// （`UnixStream::connect` 成功即监听中）+ 当前二进制路径。
+/// `--status`：每浏览器清单安装状态（`is_manifest_installed`：Unix 查文件；
+/// Windows 查文件 **且** 注册表默认值一致）+ socket 监听探测（Unix
+/// `UnixStream::connect` / Windows `PipeStream::connect_timeout(500ms)`
+/// 有界防阻塞）+ 当前二进制路径。
 fn cmd_status() -> Result<(), String> {
     let home = current_home_dir()?;
     let exe = current_exe_str()?;
@@ -215,11 +238,20 @@ fn cmd_status() -> Result<(), String> {
     // 探测连接（建立后立即关闭，不发送任何数据）。
     #[cfg(unix)]
     let listening = UnixStream::connect(&socket_path).is_ok();
-    #[cfg(not(unix))]
-    let listening = false;
+    // Windows：命名管道 500ms 有界探测（无监听者 → NotFound 即刻返回）。
+    #[cfg(windows)]
+    let listening = PipeStream::connect_timeout(
+        &socket_path.to_string_lossy(),
+        Duration::from_millis(500),
+    )
+    .is_ok();
     for kind in ALL_KINDS {
         let path = manifest_path(kind, &home);
-        let state = if path.exists() { "已安装 / installed" } else { "未安装 / not installed" };
+        let state = if is_manifest_installed(kind, &home) {
+            "已安装 / installed"
+        } else {
+            "未安装 / not installed"
+        };
         println!("[{}] {state}: {}", kind_label(kind), path.display());
     }
     let socket_state =
@@ -241,10 +273,55 @@ fn cmd_status() -> Result<(), String> {
 /// - 主线程跑完下行后 `join` 子线程再定退出码——宿主进程的生命周期
 ///   归浏览器（stdin）管：即便服务端先关闭，也会等到浏览器断开 stdin
 ///   后自然退出（与官方 keepassxc-proxy 的存活语义一致）。
-#[cfg(not(unix))]
+/// 代理模式（Windows）：连接 KeyVault 命名管道（`default_socket_path` 在
+/// Windows 为 `win_pipe::user_pipe_path(SOCKET_NAME)` 的 `\\.\pipe\...`）
+/// 后双向转发帧。与 Unix 版同构：
+/// - `PipeStream::split()` 拆全双工半柄（`FILE_FLAG_OVERLAPPED` 独立事件
+///   ——读写互不阻塞，**无**同步句柄串行化死锁）；
+/// - 子线程 `stdin → PipeWriter`，主线程 `PipeReader → stdout`；
+/// - stdin EOF 后 `close_for_eof()` 半关闭（Windows 无 `shutdown(Write)`
+///   语义——`closed` 置位 + `CancelIoEx` 打断未决读，读半柄映射为干净
+///   EOF），主线程随之下行 EOF 退出；**不**用 `FlushFileBuffers`
+///   （对端未读时会阻塞——挂死隐患）；
+/// - std 的 stdin/stdout 二进制安全（无 CRLF 转换），`read_frame`/
+///   `write_frame` 直通。
+#[cfg(windows)]
 fn run_proxy() -> ExitCode {
-    log_err("keyvault-browser-host: 当前平台暂不支持 Unix Domain Socket 转发");
-    ExitCode::from(1)
+    let socket_path = default_socket_path();
+    let pipe_name = socket_path.to_string_lossy().into_owned();
+    let stream = match PipeStream::connect(&pipe_name) {
+        Ok(stream) => stream,
+        Err(e) => {
+            log_err(&format!(
+                "keyvault-browser-host: 无法连接 KeyVault 管道 {pipe_name} : {e}（请确认 KeyVault 桌面端正在运行 / is the desktop app running?）"
+            ));
+            return ExitCode::from(1);
+        }
+    };
+    let (mut down_reader, mut up_writer) = match stream.split() {
+        Ok(pair) => pair,
+        Err(e) => {
+            log_err(&format!("keyvault-browser-host: 拆分管道半柄失败: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    // 子线程：stdin → 管道写半柄；stdin EOF 后 `close_for_eof()` 半关闭，
+    // 主线程读半柄随即读到干净 EOF（不挂僵尸）。
+    let up = thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let clean = pump(&mut stdin, &mut up_writer, "stdin→pipe");
+        up_writer.close_for_eof();
+        clean
+    });
+    // 主线程：管道读半柄 → stdout（`write_frame` 自带 flush，帧边界即时送达）。
+    let mut stdout = io::stdout();
+    let down_clean = pump(&mut down_reader, &mut stdout, "pipe→stdout");
+    let up_clean = up.join().unwrap_or(false);
+    if down_clean && up_clean {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 #[cfg(unix)]
