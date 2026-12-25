@@ -33,8 +33,14 @@ pub fn build_theme(dark: bool, seed_rgb: u32, compact: bool) -> Theme {
             background: Color::hex(0x0E1117),
             surface: Color::hex(0x161B24),
             muted: Color::hex(0x1E2532),
-            border: Color::hex(0x283142),
-            border_strong: Color::hex(0x3B475E),
+            // 暗色边框（Wave 5.6 对比度修正）：输入框静止边框取 `border`
+            // （field_frame：hover 混向 border_strong、focus 混向 accent），
+            // 旧值 0x283142 / 0x3B475E 相对 surface 0x161B24 每通道仅差
+            // 18~29（发灰、辨识度不足）——加深为 0x364254 / 0x4A5874
+            // （亮度 48→65 / 70→88，与背景差约 38 / 55），肉眼可辨且仍低于
+            // 主流暗色库（zinc-600 ≈ 82）的亮度，低对比美学保持。
+            border: Color::hex(0x364254),
+            border_strong: Color::hex(0x4A5874),
             foreground: Color::hex(0xE8ECF4),
             muted_foreground: Color::hex(0x94A3B8),
             success: Color::hex(0x22C55E),

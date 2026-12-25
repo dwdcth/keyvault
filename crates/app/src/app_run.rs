@@ -15,16 +15,33 @@ use crate::toast_state::ToastTone;
 
 impl App for KeyVaultApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // 主题注入：跟随设置草稿，即时生效（每帧设置等价、幂等）。
-        let light = build_theme(false, self.set_accent, self.set_compact);
-        let dark = build_theme(true, self.set_accent, self.set_compact);
-        ui.set_themes(light, dark);
-        let appearance = match self.set_theme {
-            ThemeMode::System => Appearance::System,
-            ThemeMode::Light => Appearance::Light,
-            ThemeMode::Dark => Appearance::Dark,
-        };
-        ui.set_appearance(appearance);
+        // 主题注入：跟随设置草稿，即时生效。Wave 5.6 性能优化：三元组
+        // （`set_theme` / `set_accent` / `set_compact`）不变时跳过重建——
+        // local 缓存初值 `None` 与任何真实三元组不等 → 首帧必设一次；
+        // 纯重绘帧（指针移动 / TOTP 倒计时）不再重复 build_theme×2。
+        // 设置页改动主题 / 强调色 / 紧凑模式 → 下帧比较不等 → 重设，体验不变。
+        let theme_needs_apply = ui.local_mut(
+            "theme_settings_cache",
+            || None::<(ThemeMode, u32, bool)>,
+            |cache: &mut Option<(ThemeMode, u32, bool)>| {
+                let current = (self.set_theme, self.set_accent, self.set_compact);
+                let hit = *cache == Some(current);
+                *cache = Some(current);
+                // 命中（三元组与上次一致）→ 无需重设；未命中 → 需要下发主题。
+                !hit
+            },
+        );
+        if theme_needs_apply {
+            let light = build_theme(false, self.set_accent, self.set_compact);
+            let dark = build_theme(true, self.set_accent, self.set_compact);
+            ui.set_themes(light, dark);
+            let appearance = match self.set_theme {
+                ThemeMode::System => Appearance::System,
+                ThemeMode::Light => Appearance::Light,
+                ThemeMode::Dark => Appearance::Dark,
+            };
+            ui.set_appearance(appearance);
+        }
         ui.set_toast_position(cpui::ToastPosition::BottomRight);
 
         // 用户活跃（按下 / 按键 / 移动指针）→ 刷新自动锁定计时。

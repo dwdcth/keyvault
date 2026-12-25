@@ -118,6 +118,16 @@ pub fn derive_key(password: &str, salt: &[u8], params: &KdfParams) -> Result<[u8
     argon
         .hash_password_into(password.as_bytes(), salt, &mut out)
         .map_err(|e| CoreError::Crypto(format!("Argon2id 派生失败: {e}")))?;
+    // Linux / glibc：Argon2id 的 64 MiB 工作内存来自进程堆的临时 arena，
+    // 派生完成后归还内核（glibc 的 `free` 不缩 RSS，会留下数十 MiB 虚高）。
+    // 放在 `derive_key` 尾部单点：`store` 的 create / unlock / relock、
+    // `export` 的备份导入导出、app 侧附件解锁等**全部**调用路径一并覆盖；
+    // 多次调用幂等无害（daemon 的 `trim_heap` 同款调用不受影响）。
+    // 桌面端（keyvault-app）经 core 间接获得同样收益。非 Linux 零编译。
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
     Ok(out)
 }
 

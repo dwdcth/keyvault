@@ -1,6 +1,12 @@
 target/
+# 根 target/ 是指向 cargo 共享缓存目录的符号链接：`target/`（尾斜杠）只匹配
+# 实体目录、不匹配软链本体，故需无斜杠形式补一条。
+target
 *.tmp
 *.bak
 .idea/
 .vscode/
 .DS_Store
+
+# Claude Code 本地会话/代理目录（与交付无关）
+.claude/

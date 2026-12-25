@@ -1,120 +1,416 @@
 # KeyVault
 
-> 基于 **Rust（edition 2024）+ CPUI 0.4.3 纯 CPU 软件渲染**的本地优先密码管理器桌面端。
-> Bitwarden / Vaultwarden 与 KeePass `.kdbx` 的跨平台开源替代品形态，零 WebKitGTK / GTK / GPU 依赖。
+> **Clean-Rust 密码管理器全家桶**：纯 CPU 软件渲染桌面 GUI + 无头低内存常驻守护
+> + CLI + MCP server + 浏览器桥接 + 局域网 HTTPS 共享。
+> Rust（edition 2024）· cpui 0.4.3 纯软件渲染 · rustls TLS · 纯 Rust rPGP——
+> **零 WebKitGTK / GTK / OpenSSL / gpgme / DBus / USB 动态依赖**（4 个二进制
+> ldd 实测审计，见「全量门禁」）。
 
-```
-$ ldd target/release/keyvault-app
-# 仅 libc / libm / libgcc_s 等系统基础库 —— 无 webkit / gtk / gdk / soup
-```
+## 1. 项目定位
 
----
+一个 **9-crate Cargo workspace**，产出 **4 个二进制**：
 
-## ✨ 已实现能力（v0.1 MVP）
-
-### 核心引擎（`crates/core`，`keyvault-core`，零 UI 依赖，100% 可单测）
-
-| 能力 | 说明 | 复用的成熟库 |
+| 二进制 | 形态 | 用途 |
 |---|---|---|
-| 加密存储 | Argon2id KDF + XChaCha20-Poly1305 AEAD；原子写 + 3 份备份轮换 | `argon2 0.6` · `chacha20poly1305 0.11` |
-| 密钥安全 | 主密码 `ZeroizeOnDrop` 擦除；常量时间比较 | `zeroize 1.9` · `constant_time_eq 0.4` |
-| 多账户 | Local / Bitwarden / KeePass `.kdbx` 三类账户 + 条目级 `account_id` 合并视图 | — |
-| TOTP | RFC 6238 官方测试向量校验；`otpauth://` URI 解析与生成；6/8 位 + SHA-1/256/512 | `totp-rs 6.0`（`otpauth`） |
-| 生成器 | 强密码（排除易混字符）/ EFF 词表助记词 / PIN / **Ed25519 OpenSSH 密钥对**（真实可导入 `~/.ssh`）/ 邮箱别名；熵值评估 | `passwords 3.1` · `diceware-wordlists 1.2` · `ssh-key 0.7` |
-| 密码强度 | zxcvbn 评分（0..=4）+ 锁定页强度条 | `zxcvbn 3.1.2` |
-| 安全体检 | **8 维扫描**：弱密码 / 重复密码 / 未开 2FA / 不安全 HTTP 链接 / 即将过期 / 重复条目 / 信息不全 / HIBP 式 SHA-1 前缀已泄密检查；总分制报告 | `zxcvbn` · `sha1 0.11` · `url 2.5` |
-| 搜索 | 名称/用户名/URL/标签模糊搜索 + 类型/收藏/回收站/文件夹过滤 + 相关性排序 | — |
-| 导入导出 | JSON 明文导出 / CSV（登录条目）导出 / **KVBAK 加密备份**（导出与导入往返校验）；`.kdbx` **真实解析导入**（KDBX 4，ChaCha20/AES，KeePassXC 生成的文件实测兼容） | `keepass 0.18.9`（`totp`/`serialization`/`save_kdbx4`） |
-| 配置 | TOML 应用配置（主题/强调色/紧凑/自动锁定/剪贴板清空/热键/外部工具/托盘驻留） | `toml 0.8` |
+| `keyvault-app` | 桌面 GUI（cpui 0.4.3，纯 CPU 软件渲染） | 主工作台；亦可作 `keyvaultd` 的薄客户端与 `--prompt` 审批窗 |
+| `keyvaultd` | 无 UI 低内存常驻守护（实测稳态 Pss 3.3 MB） | 关 GUI 后持续服务浏览器插件 / SSH Agent / 定时备份 / 云同步 / LAN 共享 |
+| `keyvault-cli` | 命令行 + MCP stdio server | 脚本化与 Agent 化访问（默认只读安全策略） |
+| `keyvault-browser-host` | 独立 Native Messaging 宿主 | 浏览器扩展 ↔ 桥接的双向泵进程 |
 
-### 桌面端（`crates/app`，`keyvault-app`）
+**功能对标三大上游**（锚点版本与差距跟踪见
+[UPSTREAM_BASELINE.md](UPSTREAM_BASELINE.md)）：
 
-- **现代界面**：明 / 暗双主题（三层表面梯度 `background/surface/muted`）、六套强调色预设、紧凑密度、统一圆角与控件高度节奏；纯 CPU `ui.canvas` 矢量盾牌徽标（零外部 SVG/PNG 资源）。
-- **六页工作台**：密码库（KPI 指标条 + 过滤胶囊 + 虚拟化表格 + 条目详情面板 + **TOTP 实时倒计时**）、生成器（密码 / 助记词 / PIN / SSH 密钥分段页签 + 生成历史）、安全体检（总分 KPI + 8 类风险卡下钻）、安全发送（本地加密分享草稿）、多账户管理、设置（外观 / 安全 / 热键 / 外部工具探测徽章 / 备份导出）。
-- **统一弹窗**：条目编辑（6 类型切换）、添加账户（含 KDBX 导入向导）、确认删除、加密备份口令、快捷键说明——全部收口在 `views/modals.rs`。
-- **桌面原生集成**：
-  - `UiBus` 异步线程桥接（`mpsc` + `cpui::Waker`）——外部工具自动探测等后台任务；
-  - `SingleInstance` 单实例（二次启动自动唤窗，Wayland activation token）；
-  - `Tray` 系统托盘（Wayland `zbus` SNI + DBusMenu，锁定态菜单热更新）+ **close-to-tray 生命周期**（Wayland 正确姿势：`should_quit` + `reopen_main`，不用 `hide_window()`）；
-  - `GlobalShortcuts` 全局热键（Wayland XDG Portal；`Ctrl+Alt+K` 唤窗 / `Ctrl+Alt+F` 快速搜索，用户可自定义，`+`/`-` 格式归一化）；
-  - `cpui-notify` 系统通知；
-  - `arboard`（`wayland-data-control`）剪贴板复制 + **倒计时自动清空**；
-  - 自动锁定（无操作 N 分钟，用户活跃检测）。
-- **浏览器桥接（KeePassXC-Browser 协议兼容，路线 A）**：
-  - 官方开源扩展 **KeePassXC-Browser**（Chrome / Edge / Firefox 商店）**直连，免写免维护自研扩展**；
-  - `crates/browser-bridge`：NaCl `crypto_box`（X25519 + XSalsa20-Poly1305，`crypto_box 0.9`）会话加密 + 8 动作协议状态机（change-public-keys / get-databasehash / associate / test-associate / get-logins / get-totp / generate-password / set-login / lock-database，nonce 小端加一规则）+ 域名匹配（子域 / 回收站过滤）+ 配对存储（JSON 0600）+ Native Messaging 清单（Chrome/Chromium/Edge/Brave/Firefox 一键安装）+ UDS 服务端（16 连接并发上限、1 MiB 帧上限、优雅退出）；
-  - `crates/browser-host`（`keyvault-browser-host` 500KB 独立二进制）：stdin/stdout ↔ UDS 双向泵（半关闭退出语义）+ `--install / --uninstall / --status` CLI；
-  - 桌面端：设置页「浏览器集成」卡片（开关即时启停 + 状态徽章 + 已关联列表撤销 + 清单一键安装）+ 配对审批弹窗；8 条端到端回环测试（真实 UDS + 真实加解密，覆盖锁定错误码 / 未配对拒绝 / 反向用例）；
-  - 安全边界：host 进程永不接触 `.kvlt` 与主密码，配对逐条审批、锁定时返回错误码 1。
-- **离屏视觉验收**：`visual_tests.rs` 用 `cpui::Offscreen` 1280×800 导出全部页面 × 明暗主题 + 锁定页 + 编辑弹窗的 PNG（另附 1280×1800 加长设置页确认浏览器卡完整渲染）到 `target/visual-review/`，并断言像素非空白。
+1. `AChep/keyguard-app`（v3.15.0）——桌面密码管理器功能矩阵与交互范式；
+2. **KeePassXC-Browser 协议**（2.7.0）——浏览器扩展集成协议；
+3. **Bitwarden / Vaultwarden API**——云端同步与 Sends。
 
-## 🔨 构建与运行
+**Clean-Room 声明**：本仓库为净室实现，只对标公开文档描述的功能行为，
+不复制 / 翻译 / 派生任何上游源码（keyguard-app 为 All Rights Reserved）、
+专有图标资源或商标；一切实现均为 Rust + 成熟开源 crate 的独立表达。
+
+**工程红线**（长期不变量）：单 `.rs` 文件 ≤ 800 行（含测试）；
+`cargo clippy -D warnings` 零警告；禁引入 webkit2gtk / gtk / wry / tao /
+dioxus / rfd / notify-rust；禁手写密码学 / 协议栈 / OpenPGP / SSH Agent 帧。
+
+## 2. 全能力矩阵（Wave 0 → 5.6）
+
+### 保险库与 KDF（Wave 0）
+
+- **加密存储**：Argon2id KDF + XChaCha20-Poly1305 AEAD；原子写 + 3 份轮换备份。
+- **密钥安全**：主密码缓冲 `ZeroizeOnDrop` 擦除；常量时间比较。
+- **多账户**：Local / Bitwarden / KeePass `.kdbx` 三类账户 + 条目级
+  `account_id` 合并视图；回收站（软删除 / 恢复 / 永久删除）、收藏、文件夹树、
+  标签；登录 / 卡片 / 身份 / 备注 / SSH 密钥 / 环境变量等多类型条目。
+- **桌面 UI**：明 / 暗双主题 + 六套强调色 + 紧凑密度；六页工作台（密码库 /
+  生成器 / 安全体检 / 安全发送 / 账户 / 设置）+ 统一弹窗收口；纯 CPU
+  矢量徽标（零外部资源）。
+
+### TOTP（Wave 0）
+
+- RFC 6238 官方测试向量校验；6 / 8 位 + SHA-1 / 256 / 512；`otpauth://` URI
+  解析与生成；GUI 实时倒计时；CLI `vault totp`。
+
+### 生成器（Wave 0 / 4）
+
+- 强密码（易混字符排除）/ EFF 词表助记词 / PIN / **Ed25519 SSH 密钥对**
+  （真实可导入 `~/.ssh`）/ 邮箱别名（Wave 4 转发服务）；熵值评估 +
+  zxcvbn 强度评分。
+
+### Watchtower 安全体检（Wave 0 / 1）
+
+- **8 维扫描**：弱密码 / 重复密码 / 未开 2FA / 不安全 HTTP 链接 / 即将过期 /
+  重复条目 / 信息不全 / 已泄密哈希前缀；总分制报告 + 分类下钻。
+- **HIBP k-匿名在线泄露查询**（Wave 1）：仅 SHA-1 **前 5 位**离机，本地比对
+  剩余后缀；手动触发（不后台自动外联）；网络失败优雅降级。
+
+### Bitwarden / Vaultwarden 双向同步（Wave 1）
+
+- `prelogin` 自动识别 KDF 类型与参数；`token` 密码登录（含 2FA 回调接口）；
+  `sync` 拉取解密合并；ciphers 增删改（含软删除回收站）；本地离线缓存。
+- **冲突解决**：本地脏标记 + `revisionDate` 时间戳比对 + 同步冲突弹窗
+  （`modals_sync.rs`）。
+
+### KeePass `.kdbx4` 双向写回（Wave 0 / 1）
+
+- 导入：真实解析 KDBX 4（ChaCha20 / AES，KeePassXC 生成的文件实测兼容）；
+- 写回：文件夹分组树 / 标题 / 用户名 / 密码 / URL / TOTP / 备注 / 自定义字段 /
+  标签完整写回（`export_kdbx` ⇄ `import_kdbx` 往返一致测试）；
+- KVBAK 加密备份格式（导出 / 导入往返校验）。
+
+### 安全发送 Sends（Wave 1）
+
+- Bitwarden Sends 真实 API：创建 / 加密上传 / 列表同步 / 删除 / 分享链接复制；
+- 无 Bitwarden 账户时优雅回退本地加密草稿模式。
+
+### SSH Agent 守护（Wave 2）
+
+- `$XDG_RUNTIME_DIR/keyvault-ssh-agent.sock`（0600）暴露保险库 Ed25519 密钥：
+  `request_identities` / `sign`；
+- **可插拔签名审批 trait**（桌面弹窗确认 / 免确认）；未解锁返回空身份或拒绝；
+- 设置页：开关 / socket 路径 / `export SSH_AUTH_SOCK=...` 一键复制 / 已加载
+  密钥数徽章；
+- `keyvaultd` 托管后**关闭 GUI 也能签名**（`ssh` / `git ssh` 正常工作）。
+
+### 纯 Rust OpenPGP 工具（Wave 2）
+
+- `pgp`（rPGP，零系统 `gpg` / `gpgme` / `libusb` 依赖）：Ed25519 +
+  Curve25519 密钥对生成、ASCII Armor 导入导出、指纹计算、detached
+  签名 / 验签、文本加解密。
+
+### CLI 与 MCP server（Wave 2 / 4）
+
+- 7 大命令组（详见第 4 节）；`--json` 结构化输出；`KEYVAULT_PASSWORD`
+  环境变量。
+- **默认只读安全策略**：`vault get` 密码 / TOTP 密钥遮蔽（`•••`），显式
+  `--allow-secrets` 才放行明文。
+- MCP stdio（行分隔 JSON-RPC 2.0）：`vault_search` / `vault_get_metadata` /
+  `gen_password` / `watchtower_summary`；默认不吐密码明文。
+
+### 加密附件（Wave 3）
+
+- `.kvlt.attachments/` 独立目录 XChaCha20-Poly1305 加密存储（UUID 文件名）；
+- 上传 / 下载导出 / 删除；≤ 256 KiB 文本附件内置只读预览。
+
+### 系统密钥环快捷解锁（Wave 3）
+
+- `keyring`（Linux Secret Service 走纯 Rust zbus / macOS Keychain /
+  Windows Credential Manager）；默认关闭、显式开启；无 Secret Service
+  守护时优雅降级不崩溃。
+
+### YubiKey Challenge-Response（Wave 3）
+
+- 统一 trait + mock 完备单测（硬件适配边界清晰，留待按需接线）。
+
+### Passkeys（Wave 3）
+
+- WebAuthn **ES256 / EdDSA 软件凭据**模型、生成与签名；
+- 浏览器桥接 `passkeys-register` / `passkeys-get` 动作（与硬件 CTAP2
+  清晰边界）。
+
+### 浏览器桥接（Wave 0，KeePassXC-Browser 协议 2.7.0 兼容）
+
+- 官方开源扩展 **KeePassXC-Browser**（Chrome / Edge / Firefox 商店）**直连**，
+  零自研扩展维护成本；
+- NaCl `crypto_box`（X25519 + XSalsa20-Poly1305）会话加密 + nonce 小端加一；
+- 全动作状态机：`change-public-keys` / `get-databasehash` / `associate` /
+  `test-associate` / `get-logins` / `get-totp` / `generate-password` /
+  `set-login` / `lock-database` + passkeys 两个动作；
+- 域名匹配（子域 / 回收站过滤）、配对存储（JSON 0600）、Native Messaging
+  清单一键安装（Chrome / Chromium / Edge / Brave / Firefox）、UDS 服务端
+  （并发上限 + 1 MiB 帧上限 + 优雅退出）；
+- **安全边界**：host 进程永不接触 `.kvlt` 与主密码；锁定时返回错误码；
+  端到端回环测试（真实 UDS + 真实双端加解密）。
+
+### URL 匹配规则（Wave 4）
+
+- 条目级匹配模式：`BaseDomain`（默认）/ `Host` / `Exact` / `StartsWith` /
+  `Regex` / `Never`；
+- **Blocked URIs 黑名单**：命中直接返回空结果，永不自动填充；
+- **URL Overrides**：按模板改写匹配 URL 后再打开（内网端口映射 / 隐私前端）。
+
+### 占位符（Wave 4）
+
+- `{USERNAME}` / `{PASSWORD}` / `{TOTP}` / `{URL}` / `{REF:item_id:field}`
+  交叉引用展开；深度上限防循环；详情复制 / 浏览器填充 / CLI 共用。
+
+### 批量操作（Wave 4）
+
+- 表格多选（全选 / 清空）+ 悬浮批量操作栏：移入文件夹 / 标星取消标星 /
+  移入回收站 / 恢复 / 永久删除 / 导出 JSON。
+
+### Email 转发别名（Wave 4）
+
+- **SimpleLogin / Addy.io (AnonAddy) / Firefox Relay / DuckDuckGo Email
+  Protection** 四家 API 适配器（mock HTTP 完整单测）；API Key 加密保存。
+
+### Quick Search 热键悬浮（Wave 4）
+
+- 全局热键 `Ctrl+Alt+F` 拉起轻量悬浮快速搜索面板：`↑`/`↓` 选条目、
+  `Enter` 复制密码、`Shift+Enter` 复制用户名、`Ctrl+T` 复制 TOTP、`Esc` 关闭，
+  免切主工作台。
+
+### 高级搜索限定语法（Wave 4）
+
+- `user:` / `url:` / `name:` / `note:` / `tag:` / `folder:` / `type:` /
+  `account:` / `has:totp` / `has:attachment` / `has:passkey` / `is:fav` /
+  `is:trash` + 引号含空格值 + AND 混用；主搜索框与 Quick Search 共用。
+
+### 多源导入（Wave 0 / 4）
+
+- CSV / JSON / `.kdbx` 基础上扩展：**Bitwarden JSON、1Password（.1pif /
+  CSV）、Chrome / Firefox 密码 CSV** 导入映射（全部走 `csv` / `serde_json`）。
+
+### 自动备份（Wave 0 / 4 / 5.6）
+
+- 保留份数 / 定期间隔 / 自定义备份目录 / 备份列表**一键恢复**；
+- Wave 5.6 起在设置页可视化管理（`settings_rules.rs`）。
+
+### 环境变量注入（Wave 4）
+
+- Env 条目 + `.env` 导入导出 + `env run -- <cmd>` 注入子进程环境变量
+  （明文仅存内存**不落盘**；stdio 与退出码透传）。
+
+### keyvaultd 低内存守护（Wave 5）
+
+- **实测稳态 Pss 3.3 MB**（`smaps_rollup`；解锁 KDF 峰值约 70 MB 经
+  `malloc_trim(0)` 立即回收）；
+- 托管：浏览器桥接 UDS / SSH Agent UDS / 定期自动备份 / 自动锁定计时 /
+  后台 Bitwarden 同步 / LAN 服务生命周期；
+- 控制 IPC：`$XDG_RUNTIME_DIR/keyvaultd.sock`（**0600 + `SO_PEERCRED`
+  同 UID 校验**）；`keyvault-app --prompt <id>` 审批联动（拉起薄客户端
+  审批窗，UI 不可用时纯协议往返降级）；
+- 部署与模式切换见第 5 节。
+
+### LAN HTTPS 共享（Wave 5）
+
+- `axum` + `tokio-rustls` + `rcgen` 自签 TLS + 内嵌**零 CDN** 原生 Web UI
+  （`include_str!` 打进二进制；统一 `textContent` 防 XSS）；
+- 覆盖：登录配对 / 搜索筛选 / 查看复制账号密码 / TOTP 倒计时 / 强密码生成 /
+  只读与可写权限区分；
+- 同一套 HTTPS + Token API 供局域网其他电脑的 `keyvault-cli` / 轻客户端
+  直接调用；安全模型五条见第 6 节。
+
+### 规则 / 备份可视化管理（Wave 5.6）
+
+- Blocked URIs / URL Overrides / 自动备份策略（保留份数 / 间隔 / 目录 /
+  一键恢复）全部在设置页独立视图（`settings_rules.rs`）可视化增删改。
+
+### 界面与性能打磨（Wave 5.6）
+
+- 密码库筛选补标签 / 账户下拉框 + 高级搜索语法提示气泡；
+- 暗色主题输入框对比度、收藏列表头对齐、空态引导、提示文案优化；
+- SSH Agent 密钥快照监听 `vault_rev` 解锁态自动刷新；
+- 仅主题 / 强调色 / 紧凑模式变化时调用 `ui.set_themes`；热路径减少冗余克隆；
+  1,000+ 条目过滤与渲染基准自测。
+
+### 桌面原生集成（Wave 0）
+
+- Wayland `zbus` SNI 托盘 + close-to-tray 生命周期；XDG Portal 全局热键
+  （`Ctrl+Alt+K` 唤窗，可自定义）；系统通知；剪贴板复制 + 倒计时自动清空；
+  无操作自动锁定；单实例二次启动自动唤窗；
+- **离屏视觉验收**：`visual_tests.rs` 用 `cpui::Offscreen` 1280×800 导出全部
+  页面 × 明 / 暗主题 + 锁定页 + 关键弹窗的 PNG 至 `target/visual-review/`，
+  并断言像素非空白（无头环境可跑，需系统 CJK 字体）。
+
+## 3. Workspace 结构（9 crates）
+
+| crate（包名） | 类型 | 职责 |
+|---|---|---|
+| `crates/core`（`keyvault-core`） | 核心库 | 零 UI 依赖的密码管理引擎：模型 / 加密存储 / TOTP / 生成器 / Watchtower / 搜索与限定语法 / 导入导出 / `.kdbx4` 双向 / Bitwarden 同步 / HIBP / Sends / 附件 / Passkeys / YubiKey trait / URL 规则 / 占位符 / 邮箱别名 / 自动备份 / env |
+| `crates/app`（`keyvault-app`） | GUI bin | cpui 0.4.3 桌面工作台（六页 + 统一弹窗 + 托盘 / 热键 / 通知 / 剪贴板 / 单实例）+ keyvaultd 薄客户端（`daemon_client.rs`、`--prompt` 审批窗） |
+| `crates/browser-bridge`（`keyvault-browser-bridge`） | 协议库 | KeePassXC-Browser 协议 2.7.0 兼容：`crypto_box` 会话加密 / 帧编解码 / 协议状态机 / 配对存储 / 域名匹配 / manifest 安装 / UDS 服务端 |
+| `crates/browser-host`（`keyvault-browser-host`） | 宿主 bin | Native Messaging 宿主：stdin/stdout ↔ UDS 双向泵（半关闭退出语义）+ 清单管理 CLI |
+| `crates/ssh-agent`（`keyvault-ssh-agent`） | 协议库 | SSH Agent 守护核心：0600 UDS、identities / sign、可插拔 `SignApproval` 审批 |
+| `crates/gpg-tools`（`keyvault-gpg-tools`） | 工具库 | 纯 Rust OpenPGP（rPGP）：密钥对生成 / Armor 往返 / 指纹 / 签名验签 / 加解密 |
+| `crates/cli`（`keyvault-cli`） | CLI bin | 全命令面（库目标可测）+ MCP stdio server（默认只读安全策略） |
+| `crates/lan-server`（`keyvault-lan-server`） | 服务库 | LAN HTTPS：自签 TLS / 配对码 / 限速 / 设备管理 / 内嵌 Web UI / 可选 mDNS |
+| `crates/daemon`（`keyvault-daemon` → bin `keyvaultd`） | 守护 bin/库 | 无头低内存常驻：控制 IPC（0600 + `SO_PEERCRED`）、托管桥接 / SSH / 备份 / 自动锁定、`--prompt` 拉起、LAN 生命周期 |
+
+workspace 级约定：`edition 2024`、`publish = false`、全部依赖在根
+`Cargo.toml` `workspace.dependencies` 钉具体版本号 + `Cargo.lock` 锁定
+（升级纪律见 [UPSTREAM_BASELINE.md](UPSTREAM_BASELINE.md) 第 2 节）。
+
+## 4. 构建与运行
+
+### 构建
 
 ```bash
-# 本地构建依赖走 USTC 镜像（~/.cargo/config.toml 已配置）
-cargo build --release --workspace    # 产出 keyvault-app + keyvault-browser-host
+cargo build --release --workspace
+# 产出 4 个二进制：
+#   target/release/{keyvault-app, keyvault-cli, keyvault-browser-host, keyvaultd}
+```
 
-# 运行（首次运行引导创建主密码；锁定页可一键载入演示数据）
-./target/release/keyvault-app
+### keyvault-app（桌面 GUI）
 
-# 全量测试（含离屏 PNG 导出）
+```bash
+./target/release/keyvault-app          # 首次运行引导创建主密码；锁定页可载入演示数据
+./target/release/keyvault-app --prompt <id>   # keyvaultd 拉起的轻量审批窗（独立于主实例）
+```
+
+Wayland 全局热键要求
+`~/.local/share/applications/keyvault.desktop` 存在且文件名与 `APP_ID`
+（`keyvault`）一致（模板见 `crates/app/src/main.rs`）。
+
+### keyvault-cli 子命令概览
+
+```text
+keyvault-cli [全局选项] <COMMAND>
+  --vault <PATH>     保险库路径（默认 $XDG_DATA_HOME/keyvault/vault.kvlt）
+  --password <STR>   主密码（缺省读环境变量 KEYVAULT_PASSWORD；再缺省报错退出）
+
+vault status                                  存在性 / 条目统计 / 账户列表
+vault list [--json]                           全部存活条目
+vault search <QUERY> [--json]                 名称 / 用户名 / URL 模糊匹配
+vault get <ID-OR-NAME> [--allow-secrets]     条目详情（密码 / TOTP 密钥默认遮蔽）
+vault totp <ID-OR-NAME>                       当前 TOTP 验证码
+gen password|passphrase|pin|ssh …             生成器（各子命令 --help 看全部选项）
+watchtower scan [--json]                      8 类发现 + 总分
+kdbx import <FILE> [--kdbx-password <STR>]    导入 .kdbx 条目入本地保险库
+kdbx export <FILE> --account <ID>             指定账户条目导出为 .kdbx4
+browser-host install|uninstall|status         Native Messaging 清单管理
+env list                                      环境变量条目列表
+env export <ID-OR-NAME> [--out <FILE>]        导出 .env 文本
+env run <ID-OR-NAME> -- <CMD> [ARGS…]         注入条目变量运行子进程（明文不落盘）
+mcp serve [--allow-secrets]                   MCP stdio server（默认只读安全策略）
+```
+
+### keyvault-browser-host
+
+```bash
+keyvault-browser-host          # 无参数 = 代理模式（浏览器拉起本进程）
+keyvault-browser-host --install | --uninstall | --status
+```
+
+### keyvaultd
+
+```bash
+keyvaultd [--vault <PATH>] [--config <PATH>] [--socket <PATH>] [--version]
+```
+
+### 数据位置
+
+| 内容 | 路径 |
+|---|---|
+| 保险库 | `$XDG_DATA_HOME/keyvault/vault.kvlt`（默认 `~/.local/share/keyvault/`）+ 3 份轮换备份 |
+| 配置 | `$XDG_CONFIG_HOME/keyvault/config.toml` |
+| 附件 | 保险库同级 `.kvlt.attachments/` |
+| keyvaultd 控制 IPC | `$XDG_RUNTIME_DIR/keyvaultd.sock`（0600 + `SO_PEERCRED`） |
+| SSH Agent socket | `$XDG_RUNTIME_DIR/keyvault-ssh-agent.sock`（0600） |
+
+## 5. keyvaultd 低内存部署
+
+### 实测内存锚点（Wave 5，`smaps_rollup`）
+
+- **稳态 Pss 3.3 MB**（无界面常驻，含 `tokio` current_thread 运行时与全部托管服务）；
+- 解锁 KDF 峰值约 70 MB（Argon2id 临时 arena），KDF 完成后 `drop` 临时缓冲 +
+  `libc::malloc_trim(0)` **立即归还内核**，不虚高 glibc RSS。
+
+低内存的三根支柱：`tokio::runtime::Builder::new_current_thread()`（单事件循环
+线程，不开多线程工作栈）+ 不链接 CPUI / 字体引擎 + KDF 后 `malloc_trim`。
+
+### systemd --user 启用
+
+```bash
+# ① 安装二进制（单元 ExecStart 指向 ~/.local/bin/keyvaultd）
+install -Dm755 target/release/keyvaultd  ~/.local/bin/keyvaultd
+install -Dm755 target/release/keyvault-app ~/.local/bin/keyvault-app   # 薄客户端 / --prompt 拉起需要
+
+# ② 启用单元（模板：crates/daemon/systemd/keyvaultd.service）
+mkdir -p ~/.config/systemd/user
+install -Dm644 crates/daemon/systemd/keyvaultd.service ~/.config/systemd/user/keyvaultd.service
+systemctl --user daemon-reload
+systemctl --user enable --now keyvaultd
+```
+
+### GUI 薄客户端与模式切换
+
+- **服务模式**（默认推荐）：`keyvault-app` 关窗 = UI 进程彻底退出（字体 / 渲染
+  缓冲内存 100% 释放）；重新启动自动连接 `keyvaultd.sock`，服务处于解锁态时
+  **秒开直进密码库，无需重输主密码**；
+- **审批联动**：浏览器配对 / SSH 签名 / 同步冲突到达而 UI 未运行时，
+  `keyvaultd` 发系统通知并 `keyvault-app --prompt <id>` 按需拉起审批窗；
+- **单进程模式**：设置页可切回「单进程模式」（`keyvault-app` 自持一切，
+  不依赖 daemon）。
+
+## 6. LAN HTTPS 共享安全模型（五条）
+
+1. **默认关闭**：仅在设置页显式启用并选定监听网卡 / 端口后启动，杜绝误暴露公网。
+2. **强制 TLS（HTTPS）**：`rcgen` 每次启动生成自签证书，主机 UI 显示 **SHA-256
+   证书指纹** 供用户比对；服务端只讲 TLS，绝无明文 HTTP 端口。
+3. **设备配对 + 短期会话 Token + 防爆破限速**：新设备输入主机端一次性 6 位
+   配对码换取独立会话 Token；失败指数退避限速；闲置自动过期；主机设置页可
+   一键查看 / 撤销已配对设备。
+4. **最小权限**：为设备勾选「只读模式」/「隐藏导出」；所有请求严格 CORS +
+   `Cache-Control: no-store`。
+5. **可选发现**：mDNS 广播 `_keyvault._tcp.local`（默认关闭），或直接访问
+   `https://<lan-ip>:<port>`。
+
+## 7. 全量门禁（与 CI 同源）
+
+每波交付必跑；CI（`.github/workflows/ci.yml` 的 `gate` job）执行同一套：
+
+```bash
+# ① 行数门禁：每个 .rs 文件（含测试文件）≤ 800 行
+find crates -name '*.rs' -exec wc -l {} + | grep -v ' total$' \
+  | awk '$1 > 800 { print "FAIL: " $2 "（" $1 " 行）"; bad = 1 } END { if (bad) exit 1 }'
+
+# ② 全量测试（含离屏 PNG 视觉测试——需系统 CJK 字体，如 Noto Sans CJK；
+#    无头环境已验证可跑）
 cargo test --workspace
 
-# Lint
-cargo clippy --workspace --all-targets
+# ③ clippy 零警告
+cargo clippy --workspace --all-targets -- -D warnings
 
-# 依赖审计（应只见系统基础库）
-ldd target/release/keyvault-app | grep -Ei 'webkit|gtk|gdk|soup' || echo "OK: 无 WebKitGTK/GTK 依赖"
+# ④ Release 构建
+cargo build --release --workspace
+
+# ⑤ ldd 审计：命中即失败（grep 命中退出码 0 → 触发失败分支；
+#    注意方向，别写反成「未命中才失败」）
+for bin in keyvault-app keyvault-cli keyvault-browser-host keyvaultd; do
+  ldd "target/release/$bin" | grep -E 'webkit2gtk|libgtk|libssl|gpgme|libdbus-|libusb-' \
+    && { echo "FAIL: $bin 引入禁用动态库"; exit 1; }
+  echo "OK: $bin"
+done
+echo "ldd 审计通过：4 个二进制零 webkit2gtk / gtk / openssl / gpgme / dbus / usb"
 ```
 
-**Wayland 全局热键**：Portal 要求 `~/.local/share/applications/keyvault.desktop` 存在且文件名与 `APP_ID`（`keyvault`）一致，模板见 `crates/app/src/main.rs::desktop_file_content()`。
+审计理由：TLS 走 rustls（ring）、OpenPGP 走纯 Rust rpgp、D-Bus 走纯 Rust
+zbus、UI 无 GTK——升级依赖时最易「悄悄」引入 C 绑定，ldd 是最后防线。
 
-**数据位置**：
-- 保险库：`$XDG_DATA_HOME/keyvault/vault.kvlt`（默认 `~/.local/share/keyvault/vault.kvlt`）+ 3 份轮换备份 `.bak`
-- 配置：`$XDG_CONFIG_HOME/keyvault/config.toml`
+## 8. 长期维护
 
-## 🏗️ 架构
+- **上游基准与差距跟踪 / 依赖升级清单 / 新功能小模块接入流程**：
+  [UPSTREAM_BASELINE.md](UPSTREAM_BASELINE.md)（对标锚点表 + 每月
+  `cargo update --dry-run` / `cargo audit` 例行 + `cargo update -p` 小步升级
+  流程 + UI 三步挂载 / core 独立模块 / 服务独立 crate 的接入模式）。
+- **CI**：`.github/workflows/ci.yml`——`gate` job（push / PR 自动全量门禁）
+  + `audit` job（每周一 `cargo audit`，允许失败不阻塞）。
+- **波次节奏**：主代理冻结契约（根 `Cargo.toml` + 公共 trait / `lib.rs` 契约
+  注释）→ 2–3 个子代理并行开发互不重叠文件 → 主代理收口接线 → 全量门禁
+  全绿才算完成（各波分工矩阵见 `FULL_PARITY_SPEC.md`）。
 
-```
-crates/
-├── core/                      # keyvault-core：纯 Rust 核心引擎（0 UI 依赖）
-│   └── model.rs crypto.rs store.rs totp.rs generator.rs watchtower.rs
-│       search.rs config.rs export.rs kdbx.rs bitwarden.rs
-├── browser-bridge/            # keyvault-browser-bridge：KeePassXC-Browser 协议库（0 UI 依赖）
-│   └── lib.rs protocol.rs crypto.rs session.rs pairing.rs matcher.rs manifest.rs server.rs
-│       tests/e2e.rs           # 端到端回环（真实 UDS + 真实 crypto_box 双端加解密）
-├── browser-host/              # keyvault-browser-host：独立 Native Messaging 代理二进制
-│   └── main.rs                # stdin/stdout ↔ UDS 双向泵 + --install/--uninstall/--status
-└── app/                       # keyvault-app：CPUI 0.4.3 桌面端
-    ├── main.rs                # 入口：单实例 + 配置加载 + run
-    ├── app.rs app_run.rs      # 状态机 + App trait（主题注入/自动锁定/常驻判定）
-    ├── shell.rs               # 壳层：218px 导航侧栏 + 页头 + 滚动工作区
-    ├── theme.rs               # Design Tokens + 卡片/页头/KPI/空态/徽标组件
-    ├── bus.rs                 # UiBus 异步线程桥接 + 浏览器桥接请求/回复类型
-    ├── browser.rs             # 浏览器集成：UDS 生命周期 + SessionHandler UI 代理 + 配对审批
-    ├── platform.rs            # APP_ID / 托盘 / 热键归一化 / 剪贴板 / 工具探测
-    ├── edit.rs                # 弹窗表单草稿（条目 ⇄ 领域模型双向转换）
-    └── views/                 # 每页一个纯渲染模块 + modals(_browser).rs 统一弹窗收口
-```
+## 许可
 
-- **状态机**：`KeyVaultApp` 一个结构体集中全部状态（配置 / 保险库 / 视图 / 弹窗 / 平台生命周期），视图通过它的字段与方法交互；`App::ui` 每帧注入主题，`App::update` 统一消费托盘 / 热键 / 通知 / 总线事件。
-- **测试纪律**：全部持久化测试走 `tempfile` 隔离目录；密码学路径零 `unwrap()`；TOTP 用 RFC 6238 Appendix B 官方向量。
-
-## 🗺️ 路线图（Clean-Room 边界参考）
-
-参考同类开源密码管理器的模块职责划分（职责边界设计思想，非代码），后续按以下优先级演进：
-
-| 模块 | 边界设计 | 状态 |
-|---|---|---|
-| **CLI**（`keyvault-cli`） | 复用 `keyvault-core`，TTY 密码输入 + `git credential` 集成 | 规划中 |
-| **SSH Agent**（`keyvault-sshd`） | 从保险库条目内嵌签名（ed25519），stdio / socket 双协议 | 规划中 |
-| **GPG Agent** | SSH 密钥与 GPG 私钥统一管理 | 远期 |
-| **Browser Extension** | ~~规划~~ **已交付桥接层**（本仓库 `browser-bridge` + `browser-host`：KeePassXC-Browser 协议兼容直连官方扩展）；后续可选：自定义 TS/Svelte 扩展（独立仓库） | ✅ 桥接完成 |
-| **Passkeys / WebAuthn** | CTAP2 + YubiKey HID，`keyvault-core` 的 `ItemKind` 已预留扩展点 | 远期 |
-| **Bitwarden 云同步** | `bitwarden.rs` 已完成协议模型 + sync 解析框架；接入 `reqwest`（或 0.12）做真实网络层 | 下一版本 |
-| **`.kdbx` 全量写回** | `keepass` crate `save_kdbx4` feature 已启用；条目 → KDBX 双向映射待补 | 下一版本 |
-
-## ⚖️ 许可
-
-本仓库代码为 Clean-Room 净室实现，仅参考公开的功能矩阵与交互范式，不包含任何
-All Rights Reserved 上游代码、图标资源或商标。依赖均为 crates.io 开源库（Apache-2.0 / MIT / BSD 等）。
+本仓库代码为 Clean-Room 净室实现，仅参考公开的功能矩阵与交互范式，不包含
+任何 All Rights Reserved 上游代码、图标资源或商标。依赖均为 crates.io 开源库
+（Apache-2.0 / MIT / BSD 等）。

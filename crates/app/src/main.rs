@@ -20,6 +20,8 @@ mod toast_state;
 mod views;
 #[cfg(test)]
 mod visual_tests;
+#[cfg(test)]
+mod visual_wave5_tests;
 
 use std::path::PathBuf;
 

@@ -47,5 +47,11 @@ aes = { workspace = true }
 cbc = { workspace = true }
 rsa = { workspace = true }
 
+# Wave 5.6：Linux 上 Argon2id 后 `malloc_trim(0)` 归还 glibc 的 64 MiB 临时
+# arena（RSS 虚高治理；见 crypto.rs `derive_key`）。target-scoped：非 Linux
+# 平台不引入任何依赖。libc 本身已是 workspace 依赖（daemon crate 同款用法）。
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }

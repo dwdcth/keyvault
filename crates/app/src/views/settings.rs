@@ -34,6 +34,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     super::settings_security::render(app, ui);
     // 后台服务与局域网共享卡片（Wave 5；独立文件）。
     super::settings_service::render(app, ui);
+    // URL 规则（黑名单 / 覆盖改写）与自动备份策略卡片（Wave 5.6；独立文件）。
+    super::settings_rules::render(app, ui);
 }
 
 /// 三个文件选择器的结果轮询：git-ssh / 浏览器路径 / JSON 导出。

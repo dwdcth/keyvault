@@ -1,0 +1,119 @@
+# KeyVault CI — 全量门禁（与本地门禁 / UPSTREAM_BASELINE.md 2.2 节同源）
+#
+# gate  job：push / PR / 手动触发；任一步骤失败即中断。
+# audit job：每周一 cron + 手动触发；cargo audit 允许失败不阻塞主门禁
+#             （漏洞通报优先于 CI 红灯，处置流程见 UPSTREAM_BASELINE.md 第 2 节）。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # 每周一 03:00 UTC（周末后的低峰时段）
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────
+  # 主门禁：行数 → 测试 → clippy → release 构建 → ldd 审计，按序执行。
+  # ─────────────────────────────────────────────────────────────────────────
+  gate:
+    name: gate（行数 / test / clippy / release / ldd 审计）
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      # 离屏视觉测试（cpui Offscreen 1280×800）渲染中文需要系统 CJK 字体，
+      # 无字体时 PNG 会缺字 / 断言空白失败。
+      - name: 安装 CJK 字体（离屏视觉测试依赖）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+
+      - name: 缓存 cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+
+      # ① 行数门禁：每个 .rs 文件（含测试文件）≤ 800 行。
+      #    wc 多批输出会产生「总计」行（total），先排除再断言；
+      #    awk END 里 bad 未置位时数值为 0（通过），命中超限置 1 → exit 1。
+      - name: 行数门禁（单 .rs 文件 ≤ 800 行）
+        run: |
+          find crates -name '*.rs' -exec wc -l {} + \
+            | grep -v ' total$' \
+            | awk '$1 > 800 { print "::error::超限文件 " $2 "（" $1 " 行 > 800）"; bad = 1 } END { if (bad) exit 1 }'
+          echo "OK：全部 .rs 文件均 ≤ 800 行"
+
+      # ② 全量测试：单元 + 端到端（UDS / 回环 HTTP）+ 离屏 PNG 视觉测试
+      #    （断言像素非空白；PNG 输出至 target/visual-review/）。
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+      # ③ clippy 零警告门禁。
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # ④ Release 构建：产出 4 个二进制（keyvault-app / keyvault-cli /
+      #    keyvault-browser-host / keyvaultd）。
+      - name: cargo build --release --workspace
+        run: cargo build --release --workspace
+
+      # ⑤ ldd 审计：TLS 走 rustls、OpenPGP 走纯 Rust rpgp、UI 无 GTK——
+      #    任何二进制出现下列动态库即为失败（命中即失败）。
+      #    grep 判断方向说明：无命中时 grep 退出码 1（不进 if 分支，通过）；
+      #    命中时退出码 0（进 if 分支 → 打印 + 记失败）。
+      #    先把 ldd 完整输出落盘再判断，避免 `ldd | grep -q` 中 grep 提前
+      #    退出触发 SIGPIPE / pipefail 干扰管道退出码的反直觉方向。
+      #    千万别写成 `grep -q … && exit 0` 一类的反转逻辑——那会把
+      #    「未命中」当成失败面。
+      - name: ldd 审计（零 webkit2gtk / gtk / openssl / gpgme / dbus / usb 动态库）
+        run: |
+          forbidden='webkit2gtk|libgtk|libssl|gpgme|libdbus-|libusb-'
+          status=0
+          for bin in keyvault-app keyvault-cli keyvault-browser-host keyvaultd; do
+            path="target/release/$bin"
+            if [ ! -x "$path" ]; then
+              echo "::error::缺少 Release 二进制 $path"
+              exit 1
+            fi
+            ldd "$path" > "/tmp/ldd-$bin.txt" 2>&1
+            if grep -E "$forbidden" "/tmp/ldd-$bin.txt"; then
+              echo "::error::$bin 命中禁用动态库模式（$forbidden）"
+              status=1
+            else
+              echo "OK：$bin 动态库审计通过"
+            fi
+          done
+          exit "$status"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # 周更漏洞扫描：独立 job + continue-on-error。
+  # 允许失败的理由：audit 红灯只代表「某依赖有已知 RUSTSEC 通告」，正确处置是
+  # 通报 + 按 UPSTREAM_BASELINE.md 第 2 节清单排期升级（跑全量门禁后小步升级），
+  # 而不是让主门禁红灯阻塞所有功能开发——漏洞通报优先于 CI 红灯。
+  # ─────────────────────────────────────────────────────────────────────────
+  audit:
+    name: audit（周更 cargo audit，允许失败）
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 安装 cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: cargo audit（RUSTSEC 通告扫描）
+        run: cargo audit

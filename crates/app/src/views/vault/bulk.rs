@@ -66,6 +66,17 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             sel.retain(|id| existing.contains(id.as_str()));
             sel.clone()
         });
+    // 视觉验收种子（仅测试构建存在；见 `crate::visual_wave5_tests`）：测试侧
+    // 注入批量选中集合，令操作栏与复选框选中态可离屏拍摄；drain 一次即
+    // 清空，不跨用例 / 不跨帧残留。生产构建（cfg(test) 外）零变化。
+    #[cfg(test)]
+    crate::visual_wave5_tests::BULK_SELECTION_SEED.with(|seed| {
+        for id in seed.borrow_mut().drain(..) {
+            if existing.contains(&id) && !selected.contains(&id) {
+                selected.push(id);
+            }
+        }
+    });
     if selected.is_empty() {
         return;
     }

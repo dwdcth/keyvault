@@ -58,8 +58,9 @@ pub struct SshAgentUiState {
     bootstrapped: bool,
     /// 上一帧的锁定态（迁移检测）。
     last_locked: bool,
-    /// 上一帧的 SSH 条目数（变化检测）。
-    last_key_count: usize,
+    /// 上一帧的 SSH 条目内容指纹（变化检测：数量 + 各条 id / 名称 / 注释 /
+    /// 公钥指纹全文与密钥材料**长度**——敏感材料只进长度，不进哈希明文）。
+    key_fp: u64,
 }
 
 /// 桌面审批器：经 UiBus 送 UI 线程弹窗，阻塞等待用户决策（30 秒超时按拒绝）。
@@ -142,18 +143,20 @@ pub fn poll(app: &mut KeyVaultApp) {
     if !app.ssh_agent.bootstrapped {
         app.ssh_agent.bootstrapped = true;
         app.ssh_agent.last_locked = app.locked;
-        app.ssh_agent.last_key_count = ssh_key_count(app);
+        app.ssh_agent.key_fp = ssh_key_fingerprint(app);
         if app.cfg.ssh_agent.enabled {
             start(app);
         }
         return;
     }
-    // ② 锁定↔解锁迁移或 SSH 条目数变化 → 重刷快照（锁定 → 清空为 0 条）。
+    // ② 锁定↔解锁迁移或 SSH 条目内容变化（数量 / 注释 / 密钥材料长度等，
+    //    经轻量指纹检测——原「条目数变化」检测对"数量不变、内容已变"的
+    //    原地编辑不敏感）→ 重刷快照（锁定 → 清空为 0 条）。
     let locked = app.locked;
-    let count = ssh_key_count(app);
-    if locked != app.ssh_agent.last_locked || count != app.ssh_agent.last_key_count {
+    let fp = ssh_key_fingerprint(app);
+    if locked != app.ssh_agent.last_locked || fp != app.ssh_agent.key_fp {
         app.ssh_agent.last_locked = locked;
-        app.ssh_agent.last_key_count = count;
+        app.ssh_agent.key_fp = fp;
         if app.ssh_agent.snapshot.is_some() {
             refresh_snapshot(app);
         }
@@ -199,9 +202,28 @@ pub fn on_event(app: &mut KeyVaultApp, event: crate::bus::SshAgentEvent) {
     }
 }
 
-/// 保险库内（未删除的）SSH 密钥条目数（锁定 / 未解锁 → 0）。
-fn ssh_key_count(app: &KeyVaultApp) -> usize {
-    ssh_key_items(app).len()
+/// 保险库内（未删除的）SSH 密钥条目轻量内容指纹（空集 / 锁定 → 0）。
+fn ssh_key_fingerprint(app: &KeyVaultApp) -> u64 {
+    // 敏感数据纪律：密钥材料（public_key / private_key / key_type）只取
+    // **字节长度**；id / 名称 / 注释取全文（均为 UI 层公开文本），公钥指纹
+    // （SHA256:…）取全文——agent 协议本就公开的标识。DefaultHasher
+    // （SipHash-13，进程内稳定）输出 u64、不可逆推密钥内容。
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    let items = ssh_key_items(app);
+    items.len().hash(&mut hasher);
+    for item in items {
+        let ItemKind::SshKey(data) = &item.kind else {
+            continue;
+        };
+        hasher.write(item.id.as_bytes());
+        hasher.write(item.name.as_bytes());
+        hasher.write(&(data.public_key.len()).to_le_bytes());
+        hasher.write(&(data.private_key.len()).to_le_bytes());
+        hasher.write(data.comment.as_bytes());
+        hasher.write(data.fingerprint.as_bytes());
+    }
+    hasher.finish()
 }
 
 /// 收集 SSH 密钥条目引用（锁定 → 空）。

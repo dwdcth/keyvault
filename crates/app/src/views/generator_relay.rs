@@ -92,7 +92,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // 自定义 API 端点。
-        ui.column().gap(4).children(|ui| {
+        ui.column().w_fill().gap(4).children(|ui| {
             ui.text("API 端点（可选）").text_sm().muted();
             ui.text_input(&mut state.base_url)
                 .placeholder("留空使用官方默认端点")
@@ -104,7 +104,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // API Key（遮蔽输入 + 会话内存说明）。
-        ui.column().gap(4).children(|ui| {
+        ui.column().w_fill().gap(4).children(|ui| {
             ui.text("API Key").text_sm().muted();
             ui.text_input(&mut state.api_key)
                 .placeholder("粘贴服务商 API Key / Token")
@@ -118,7 +118,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // 备注（可选）。
-        ui.column().gap(4).children(|ui| {
+        ui.column().w_fill().gap(4).children(|ui| {
             ui.text("备注（可选）").text_sm().muted();
             ui.text_input(&mut state.label)
                 .placeholder("例如：购物站 / GitHub 专用")

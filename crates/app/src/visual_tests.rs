@@ -68,7 +68,8 @@ pub fn make_demo_app(tab: Tab, dark: bool) -> KeyVaultApp {
 
 /// 把快照写为 PNG：像素 0xAARRGGBB → RGBA8（A 恒取 255，窗口本为不透明）。
 /// 写盘前断言去重颜色数 > 15，防止空白帧（0xRRGGBB 低位字节）。
-fn save_png(snapshot: &cpui::Snapshot, path: &Path) {
+/// （`pub(crate)`：`visual_wave5_tests` 补拍用例复用，不重写本文件逻辑。）
+pub(crate) fn save_png(snapshot: &cpui::Snapshot, path: &Path) {
     let distinct = snapshot
         .pixels
         .iter()
@@ -104,7 +105,8 @@ fn save_png(snapshot: &cpui::Snapshot, path: &Path) {
 }
 
 /// 通用导出：1280×800、scale 1.0，两帧渲染（首帧布局稳定，次帧状态稳定）后存盘。
-fn render_case_png(app: &mut KeyVaultApp, file: &Path, dark: bool) {
+/// （`pub(crate)`：`visual_wave5_tests` 补拍用例复用，不重写本文件逻辑。）
+pub(crate) fn render_case_png(app: &mut KeyVaultApp, file: &Path, dark: bool) {
     let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect(
         "离屏目标创建失败：本机需有可用系统字体（含 CJK，如 Noto Sans CJK）",
     );

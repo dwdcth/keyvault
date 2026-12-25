@@ -3225,6 +3225,7 @@ dependencies = [
  "hkdf",
  "hmac 0.13.0",
  "keepass",
+ "libc",
  "p256 0.14.0",
  "passwords",
  "pbkdf2",
