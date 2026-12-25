@@ -1,7 +1,7 @@
 //! 壳层布局：左侧 218px 导航栏 + 1px 竖分割线 + 右侧主工作区
 //! （`page_header` + `ui.scroll` 滚动卡片区）+ 底部迷你状态卡。
 
-use cpui::{Color, IconName, Style, Ui};
+use cpui::{Color, IconName, Shortcut, Style, Ui};
 
 use crate::app::{KeyVaultApp, Tab};
 use crate::theme::{brand_logo, divider_h, page_header};
@@ -9,6 +9,12 @@ use crate::views;
 
 /// 壳层主渲染（解锁态调用；锁定态走 `views::lock`）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // Ctrl+F / Cmd+F 打开 Quick Search（Wave 8）：置一次性触发器，同帧稍后
+    // 的 `quick_search::render`（app_run 在 shell 之后调用）即消费打开面板。
+    if ui.shortcut_pressed(Shortcut::command('f')) {
+        app.quick_search_trigger = true;
+    }
+
     let t = ui.theme();
     let surface = t.surface;
     let border = t.border;
@@ -50,6 +56,18 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             {
                 app.modal_hotkeys_open = true;
             }
+            // 页头搜索图标（Wave 8）：打开 Quick Search（与 Ctrl+F 同路径）。
+            if ui
+                .button("")
+                .ghost()
+                .small()
+                .icon(IconName::Search)
+                .icon_only()
+                .tooltip("快速搜索（Ctrl+F）")
+                .clicked()
+            {
+                app.quick_search_trigger = true;
+            }
             match app.tab {
                 Tab::Vault => {
                     if ui
@@ -70,10 +88,13 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .icon(IconName::Refresh)
                         .clicked()
                     {
-                        app.refresh_watchtower();
+                        // Wave 8：经 UiBus 后台扫描（zxcvbn 不再卡 UI 线程）。
+                        views::watchtower::spawn_scan(app, ui);
                     }
                 }
                 Tab::Sends => {
+                    // Wave 8：修复失效按钮——置一次性聚焦标志，sends 页的
+                    // 「名称」输入框据此 autofocus（滚动定位到新建表单）。
                     if ui
                         .button("新建发送")
                         .primary()
@@ -81,7 +102,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .icon(IconName::Plus)
                         .clicked()
                     {
-                        app.tab = Tab::Sends;
+                        ui.local_mut("sends_focus_new", || false, |v| *v = true);
                     }
                 }
                 Tab::Accounts => {
@@ -93,6 +114,10 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     }
                 }
                 Tab::Settings => {
+                    // 草稿有未保存改动时显示徽标（Wave 8）。
+                    if views::settings::unsaved_changes(app) {
+                        ui.badge("未保存").warning();
+                    }
                     if ui
                         .button("保存设置")
                         .primary()
@@ -181,43 +206,47 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         } else {
                             Color::hex(0).alpha(0.0)
                         };
-                        ui.container(
-                            Style::row()
-                                .w_fill()
-                                .px(10)
-                                .py(8)
-                                .gap(9)
-                                .items_center()
-                                .justify_between()
-                                .bg(sel_bg)
-                                .rounded(radius3),
-                        )
-                        .children(|ui| {
-                            ui.row().gap(9).items_center().w_fill().children(|ui| {
-                                // 选中项左侧 3×16 强调色指示条。
-                                ui.container(
-                                    Style::row().w(3).h(16).rounded(999).bg(indicator),
-                                )
-                                .children(|_| {});
-                                ui.icon(*icon)
-                                    .size(16)
-                                    .text_color(if sel { accent3 } else { muted_fg3 });
-                                if ui.button(label).ghost().small().clicked() {
-                                    switch = Some(*tab);
+                        // Wave 8：整行可点击（children_with_response 捕获容器
+                        // 点击），不再只有行内 ghost 按钮响应。
+                        let (_, resp) = ui
+                            .container(
+                                Style::row()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(8)
+                                    .gap(9)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(sel_bg)
+                                    .rounded(radius3),
+                            )
+                            .children_with_response(|ui| {
+                                ui.row().gap(9).items_center().w_fill().children(|ui| {
+                                    // 选中项左侧 3×16 强调色指示条。
+                                    ui.container(
+                                        Style::row().w(3).h(16).rounded(999).bg(indicator),
+                                    )
+                                    .children(|_| {});
+                                    ui.icon(*icon)
+                                        .size(16)
+                                        .text_color(if sel { accent3 } else { muted_fg3 });
+                                    ui.text(label).text_sm();
+                                });
+                                if *badge > 0 {
+                                    ui.container(
+                                        Style::row().px(7).py(2).bg(accent3).rounded(999),
+                                    )
+                                    .children(|ui| {
+                                        ui.text(badge.to_string())
+                                            .text_size(11)
+                                            .font_semibold()
+                                            .text_color(accent_fg3);
+                                    });
                                 }
                             });
-                            if *badge > 0 {
-                                ui.container(
-                                    Style::row().px(7).py(2).bg(accent3).rounded(999),
-                                )
-                                .children(|ui| {
-                                    ui.text(badge.to_string())
-                                        .text_size(11)
-                                        .font_semibold()
-                                        .text_color(accent_fg3);
-                                });
-                            }
-                        });
+                        if resp.clicked() {
+                            switch = Some(*tab);
+                        }
                     });
                 }
                 if let Some(tab) = switch {
@@ -298,11 +327,15 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     });
                 });
                 if let Some(dark_next) = toggle_dark {
+                    // Wave 8：侧栏明暗切换立即持久化（此前只改草稿，重启
+                    // 即丢——与设置页「保存设置」草稿流不同，这是显式切换动作）。
                     app.set_theme = if dark_next {
                         keyvault_core::config::ThemeMode::Dark
                     } else {
                         keyvault_core::config::ThemeMode::Light
                     };
+                    app.cfg.theme = app.set_theme;
+                    app.save_cfg();
                 }
                 if quick_lock {
                     app.lock_now();

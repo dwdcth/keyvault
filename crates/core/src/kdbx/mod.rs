@@ -10,6 +10,7 @@
 
 pub mod export;
 pub mod import;
+pub(crate) mod private_io;
 
 pub use export::{export_kdbx, write_back_kdbx};
 pub use import::import_kdbx;

@@ -105,7 +105,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         for source in SOURCES {
             ui.key(source.dialog_key(), |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text(source.name()).text_sm().muted();
+                    // Wave 8：来源名定宽标签列（对齐各行动作按钮，不再随
+                    // 名称长短抖动）。
+                    ui.container(cpui::Style::row().w(110).items_center()).children(|ui| {
+                        ui.text(source.name()).text_sm().muted();
+                    });
                     ui.text(source.hint())
                         .text_sm()
                         .muted()

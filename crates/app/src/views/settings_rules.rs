@@ -12,6 +12,7 @@
 //! - 备份列表读目录（每项一次 stat）按 10 秒节流缓存 + 目录变化即时重列。
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use cpui::{FileDialog, IconName, Style, Ui};
@@ -23,6 +24,20 @@ use crate::theme::{card_style, fmt_bytes, fmt_rel_time};
 
 /// 备份列表重列节流间隔。
 const LIST_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 异步列表回报交接槽（后台 worker → UI 线程下一帧取用）：
+/// `(目录 display 形态, 列表)`。
+static BACKUP_LIST_READY: Mutex<Option<(String, Vec<BackupInfo>)>> = Mutex::new(None);
+
+/// `app_run.rs` 的 `AppMsg::BackupListReady` 臂接线点（唯一消费者是本模块）。
+///
+/// 派发异步扫描时把目标目录记入槽内（见 [`spawn_list_backups`]）；回报
+/// 到达时原目录带出，渲染帧据此决定是否采纳（目录已再变则丢弃重列）。
+pub fn on_backup_list_ready(list: Vec<BackupInfo>) {
+    let mut slot = BACKUP_LIST_READY.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = slot.as_ref().map(|(dir, _)| dir.clone()).unwrap_or_default();
+    *slot = Some((dir, list));
+}
 
 /// 卡片跨帧局部状态（`ui.local_mut` 承载；三卡共用一份）。
 #[derive(Debug, Clone, Default)]
@@ -38,6 +53,11 @@ struct RulesLocal {
     // ===== 备份恢复确认 =====
     /// 待恢复备份（`None` = 无确认弹窗打开）。
     pending_restore: Option<PathBuf>,
+    // ===== 备份目录草稿（失焦 / 回车才提交，见 backup_dir_row）=====
+    /// 备份目录输入草稿（首帧从 cfg 载入）。
+    dir_draft: String,
+    /// 草稿是否已从 cfg 载入（一次性）。
+    dir_loaded: bool,
     // ===== 备份列表缓存 =====
     /// 最近列取的备份列表。
     backups: Vec<BackupInfo>,
@@ -45,6 +65,8 @@ struct RulesLocal {
     backups_dir: String,
     /// 最近列取时刻（None / 超 10s 重列）。
     backups_at: Option<Instant>,
+    /// 异步重列进行中（防逐帧重复派发；回报到达后清除）。
+    backups_listing: bool,
 }
 
 /// 渲染入口（`settings.rs` 挂载；壳层已包 `ui.scroll`）。
@@ -54,14 +76,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.local_mut("settings_rules_local", RulesLocal::default, |s| s.clone());
 
     // ===== 文件对话框轮询（每帧、无条件、任何按钮分支之前）=====
-    // 「浏览」选中的备份目录直写 cfg 并立即持久化 + 失效列表缓存。
+    // 「浏览」选中的备份目录走统一提交路径（写 cfg + 失效缓存 + 异步重列）。
     if let Some(paths) = ui.file_dialog_result("pick_backup_dir")
         && let Some(p) = paths.first()
     {
-        app.cfg.backup.dir = p.to_string_lossy().into_owned();
-        app.save_cfg();
-        local.backups_dir.clear();
-        local.backups_at = None;
+        local.dir_draft = p.to_string_lossy().into_owned();
+        commit_backup_dir(app, &mut local, ui);
     }
 
     // ===== 卡 1：Blocked URIs 黑名单 =====
@@ -312,17 +332,39 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
     let card = card_style(&t);
     let mut open_dir_picker = false;
     let mut snapshot_now = false;
+    let mut commit_dir = false;
     let mut restore_clicked: Option<PathBuf> = None;
 
-    // 目录解析 + 列表缓存重列判定（目录变了或超时节流）。
+    // ===== 备份目录草稿一次性载入（cfg → 草稿）=====
+    if !local.dir_loaded {
+        local.dir_loaded = true;
+        local.dir_draft = app.cfg.backup.dir.clone();
+    }
+
+    // ===== 异步列表回报交接（上一帧之后到达的 BackupListReady）=====
+    let ready = {
+        let mut slot = BACKUP_LIST_READY.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some((dir, list)) = ready {
+        local.backups_listing = false;
+        local.backups_at = Some(Instant::now());
+        // 仅当列表仍属于当前目录时采纳（目录已再变则丢弃，下方会重新派发）。
+        if local.backups_dir == dir {
+            local.backups = list;
+        }
+    }
+
+    // 目录解析 + 过期重列判定（目录变了或超时节流）→ UiBus 异步扫描。
     let backup_dir = resolve_backup_dir(app);
     let dir_disp = backup_dir.display().to_string();
-    if local.backups_dir != dir_disp
-        || local.backups_at.is_none_or(|at| at.elapsed() > LIST_INTERVAL)
+    if (local.backups_dir != dir_disp
+        || local.backups_at.is_none_or(|at| at.elapsed() > LIST_INTERVAL))
+        && !local.backups_listing
     {
-        local.backups = keyvault_core::backup::list_backups(&backup_dir);
         local.backups_dir = dir_disp.clone();
-        local.backups_at = Some(Instant::now());
+        local.backups_listing = true;
+        spawn_list_backups(app, &backup_dir, &dir_disp);
     }
 
     ui.container(card).children(|ui| {
@@ -398,25 +440,31 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
             }
         });
 
-        // 备份目录：直接绑定 cfg 字段，changed 即持久化；「浏览」走目录选择器。
+        // 备份目录：Wave 8 起草稿化——失焦 / 回车才提交（写 cfg + 异步重列），
+        // 停止每键 save_cfg / list_backups（每次按键一次目录扫描 + 落盘）。
+        // 「浏览」选择器结果在 render() 顶部走同一提交路径。
+        let dir_dirty = local.dir_loaded && local.dir_draft != app.cfg.backup.dir;
         form_row(ui, "备份目录", |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                // 配置文件极小且非敏感数据，每键直写无妨（config.rs 契约）。
-                if ui
-                    .text_input(&mut app.cfg.backup.dir)
+                let dir_resp = ui
+                    .text_input(&mut local.dir_draft)
                     .placeholder("空 = 默认位置（保险库同目录 backups/）")
                     .mono()
                     .w_fill()
-                    .response()
-                    .changed()
-                {
-                    app.save_cfg();
+                    .response();
+                if dir_resp.submitted() || dir_resp.lost_focus() {
+                    commit_dir = true;
                 }
                 if ui.button("浏览").outline().small().icon(IconName::FolderOpen).clicked() {
                     open_dir_picker = true;
                 }
             });
         });
+        if dir_dirty && !commit_dir {
+            ui.text("目录已修改，失焦或回车后生效。")
+                .text_sm()
+                .muted();
+        }
         ui.text(format!("当前目录：{dir_disp}"))
             .text_sm()
             .muted()
@@ -479,6 +527,9 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
     if open_dir_picker {
         ui.show_file_dialog("pick_backup_dir", FileDialog::open_folder().title("选择备份目录"));
     }
+    if commit_dir {
+        commit_backup_dir(app, local, ui);
+    }
     if snapshot_now {
         let dir = resolve_backup_dir(app);
         match keyvault_core::backup::snapshot(
@@ -489,9 +540,10 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
         ) {
             Ok(target) => {
                 app.toast_ok("已创建备份", target.display().to_string());
-                // 立即重列（不等节流）。
-                local.backups = keyvault_core::backup::list_backups(&dir);
-                local.backups_at = Some(Instant::now());
+                // 立即异步重列（不等节流；目录扫描移出 UI 线程）。
+                local.backups_dir = dir.display().to_string();
+                local.backups_listing = true;
+                spawn_list_backups(app, &dir, &dir.display().to_string());
             }
             Err(e) => app.toast_err("备份失败", e.to_string()),
         }
@@ -542,10 +594,16 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
         }
         if let Some(path) = path {
             match keyvault_core::backup::restore(&path, &app.vault_path) {
-                Ok(()) => app.toast_ok(
-                    "备份已恢复",
-                    format!("已覆盖 {}；请重新解锁保险库载入恢复的数据", app.vault_path.display()),
-                ),
+                Ok(()) => {
+                    // Wave 8：恢复成功立即锁定——保险库文件已被旧备份原子
+                    // 替换，内存中的明文保险库 / 主密码与磁盘内容不再对应，
+                    // 必须丢弃并要求重新解锁，防止「看着新数据、写回旧状态」。
+                    app.lock_now();
+                    app.toast_ok(
+                        "备份已恢复",
+                        format!("已覆盖 {}；请重新解锁保险库载入恢复的数据", app.vault_path.display()),
+                    );
+                }
                 Err(e) => app.toast_err("恢复失败", e.to_string()),
             }
         }
@@ -564,4 +622,63 @@ fn form_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
         });
         ui.column().w_fill().children(|ui| control(ui));
     });
+}
+
+/// 提交备份目录草稿：无变化时 no-op；有变化时写 cfg + 落盘 + 失效列表
+/// 缓存并派发异步重列（`ui` 参数仅为与 render 闭包签名对齐，便于复用）。
+fn commit_backup_dir(app: &mut KeyVaultApp, local: &mut RulesLocal, _ui: &mut Ui<'_>) {
+    let dir = local.dir_draft.trim().to_owned();
+    if dir == app.cfg.backup.dir.trim() {
+        return;
+    }
+    app.cfg.backup.dir = dir;
+    app.save_cfg();
+    local.backups_dir.clear();
+    local.backups_at = None;
+    local.backups_listing = false;
+}
+
+/// UiBus 后台扫描备份目录（每份备份一次 stat，移出 UI 线程）；
+/// 回报经 `AppMsg::BackupListReady` → [`on_backup_list_ready`] → 下一帧采纳。
+fn spawn_list_backups(app: &KeyVaultApp, dir: &Path, dir_disp: &str) {
+    let Some(bus) = app.bus.clone() else {
+        return;
+    };
+    // 记录本次扫描归属目录（回报到达时带出比对）。
+    {
+        let mut slot = BACKUP_LIST_READY.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some((dir_disp.to_owned(), Vec::new()));
+    }
+    let dir = dir.to_path_buf();
+    bus.spawn(move |bus| {
+        let list = keyvault_core::backup::list_backups(&dir);
+        bus.send(crate::bus::AppMsg::BackupListReady(list));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 交接槽：记录目录 → 回报列表 → 带出同一目录（render 据此采纳）。
+    #[test]
+    fn backup_list_handoff_keeps_dir() {
+        // 模拟 spawn_list_backups 记录目录。
+        {
+            let mut slot = BACKUP_LIST_READY.lock().unwrap();
+            *slot = Some(("/tmp/backups".to_owned(), Vec::new()));
+        }
+        let info = BackupInfo {
+            path: PathBuf::from("/tmp/backups/keyvault-x.kvlt.bak"),
+            size_bytes: 42,
+            at: None,
+        };
+        on_backup_list_ready(vec![info]);
+        let taken = BACKUP_LIST_READY.lock().unwrap().take();
+        let (dir, list) = taken.expect("回报后槽内必须有值");
+        assert_eq!(dir, "/tmp/backups", "回报必须带回派发时的目录");
+        assert_eq!(list.len(), 1);
+        // 取出后槽为空（一次性消费）。
+        assert!(BACKUP_LIST_READY.lock().unwrap().is_none());
+    }
 }

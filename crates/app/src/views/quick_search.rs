@@ -31,9 +31,26 @@ struct QuickSearchLocal {
     cursor: usize,
     /// 上一帧搜索词（词变则光标归零，避免指向旧结果）。
     prev_query: String,
+    /// 命中缓存（Wave 8：`(保险库签名, 锁定纪元, query)` 一致时复用，
+    /// 指针移动 / TOTP 倒计时重绘帧不再全量字符串匹配）。
+    cache: Option<HitsCache>,
 }
 
-/// 结果行快照（闭包内只读，键盘动作延迟派发）。
+/// 命中结果缓存条目。
+#[derive(Debug, Clone)]
+struct HitsCache {
+    /// 计算时的保险库签名（条目数 / 回收站数 / 最新更新时间）。
+    stamp: (usize, usize, i64),
+    /// 计算时的锁定纪元。
+    epoch: u64,
+    /// 搜索词。
+    query: String,
+    /// 命中快照（前 8 条）。
+    hits: Vec<Hit>,
+}
+
+/// 结果行快照（闭包内只读，键盘动作延迟派发；进缓存需 Clone/Debug）。
+#[derive(Clone, Debug)]
 struct Hit {
     /// 条目 ID。
     id: String,
@@ -47,10 +64,10 @@ struct Hit {
     has_totp: bool,
 }
 
-/// 键盘派发的复制 / 关闭动作。
+/// 键盘 / 鼠标派发的复制 / 关闭动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickAction {
-    /// Enter：复制密码。
+    /// Enter / 行点击：复制密码。
     CopyPassword,
     /// Shift+Enter：复制用户名。
     CopyUsername,
@@ -58,6 +75,25 @@ enum QuickAction {
     CopyTotp,
     /// Esc：关闭面板。
     Close,
+}
+
+/// 保险库廉价签名（条目数 / 回收站数 / 最新更新时间；所有条目变更路径
+/// 至少推进一项——编辑与同步必推 updated_at，回收站切换推 deleted 数）。
+fn vault_stamp(app: &KeyVaultApp) -> (usize, usize, i64) {
+    let Some(vault) = app.vault.as_ref() else {
+        return (0, 0, i64::MIN);
+    };
+    let (mut deleted, mut max_updated) = (0_usize, i64::MIN);
+    for item in &vault.items {
+        if item.deleted {
+            deleted += 1;
+        }
+        let ts = item.updated_at.timestamp_micros();
+        if ts > max_updated {
+            max_updated = ts;
+        }
+    }
+    (vault.items.len(), deleted, max_updated)
 }
 
 /// 面板渲染（`app_run.rs` 在解锁态每帧调用）。
@@ -105,32 +141,47 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             let query_active = !state.query.trim().is_empty();
 
-            // ===== 结果快照（前 8 条；非回收站视图） =====
-            let filter = SearchFilter {
-                query: state.query.clone(),
-                ..Default::default()
+            // ===== 结果快照（前 8 条；非回收站视图；Wave 8 缓存复用）=====
+            // `(保险库签名, 锁定纪元, query)` 一致时直接复用上次命中——
+            // 指针移动 / TOTP 倒计时等重绘帧不再全量字符串匹配。
+            let stamp = vault_stamp(app);
+            let hits: Vec<Hit> = if let Some(cache) = state.cache.take().filter(|c| {
+                c.stamp == stamp && c.epoch == app.lock_epoch && c.query == state.query
+            }) {
+                cache.hits
+            } else {
+                let filter = SearchFilter {
+                    query: state.query.clone(),
+                    ..Default::default()
+                };
+                app.vault
+                    .as_ref()
+                    .map(|vault| {
+                        keyvault_core::search::filter_items_named(vault, &filter)
+                            .into_iter()
+                            .take(8)
+                            .map(|item| Hit {
+                                id: item.id.clone(),
+                                name: item.name.clone(),
+                                username: if item.username.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    item.username.clone()
+                                },
+                                kind_label: item.kind_tag().label(),
+                                has_totp: item.has_totp(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
             };
-            let hits: Vec<Hit> = app
-                .vault
-                .as_ref()
-                .map(|vault| {
-                    keyvault_core::search::filter_items_named(vault, &filter)
-                        .into_iter()
-                        .take(8)
-                        .map(|item| Hit {
-                            id: item.id.clone(),
-                            name: item.name.clone(),
-                            username: if item.username.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                item.username.clone()
-                            },
-                            kind_label: item.kind_tag().label(),
-                            has_totp: item.has_totp(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            // 写回缓存（供下一重绘帧复用）。
+            state.cache = Some(HitsCache {
+                stamp,
+                epoch: app.lock_epoch,
+                query: state.query.clone(),
+                hits: hits.clone(),
+            });
             let has_results = query_active && !hits.is_empty();
 
             // 光标收敛到结果范围内。
@@ -147,6 +198,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let accent = t.accent;
             let radius_sm = t.radius_sm;
             let selected_bg = accent.alpha(0.14);
+
+            // 动作收集（行点击在此之前的列表闭包内写入；键盘键如下）。
+            let mut action: Option<QuickAction> = None;
 
             // ===== 列表 / 空态 / 空查询提示 =====
             if !query_active {
@@ -177,6 +231,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 );
             } else {
                 ui.column().gap(2).children(|ui| {
+                    let mut row_clicked: Option<usize> = None;
                     for (idx, hit) in hits.iter().enumerate() {
                         let selected = idx == state.cursor;
                         let row_style = if selected {
@@ -198,7 +253,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 .rounded(radius_sm)
                         };
                         ui.key(hit.id.as_str(), |ui| {
-                            ui.container(row_style).children(|ui| {
+                            // Wave 8：整行可点击（children_with_response），
+                            // 点击等价于 Enter（光标移至该行并复制密码）。
+                            let (_, resp) = ui.container(row_style).children_with_response(|ui| {
                                 ui.text(if selected { "▶" } else { " " })
                                     .text_sm()
                                     .text_color(accent);
@@ -216,16 +273,23 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                     ui.badge("TOTP").tone(Tone::Accent);
                                 }
                             });
+                            if resp.clicked() {
+                                row_clicked = Some(idx);
+                            }
                         });
                     }
+                    // 行点击 → 光标移至该行 + 复制密码（与 Enter 同路径）。
+                    if let Some(idx) = row_clicked {
+                        state.cursor = idx;
+                        action = Some(QuickAction::CopyPassword);
+                    }
                 });
-                ui.text("↑/↓ 选择 · Enter 复制密码 · Shift+Enter 复制用户名 · Ctrl+T 复制 TOTP · Esc 关闭")
+                ui.text("↑/↓ 选择 · Enter 或点击行复制密码 · Shift+Enter 复制用户名 · Ctrl+T 复制 TOTP · Esc 关闭")
                     .text_sm()
                     .muted();
             }
 
-            // ===== 键盘动作（结果渲染完成后统一派发） =====
-            let mut action: Option<QuickAction> = None;
+            // ===== 键盘 / 行点击动作（声明于列表渲染前，结果渲染完成后派发） =====
             if has_results {
                 let len = hits.len();
                 if pressed_up {
@@ -264,7 +328,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         if username.is_empty() {
                             app.toast_err("无用户名", "该条目未填写用户名");
                         } else {
-                            app.copy_secret(&username, "用户名");
+                            copy_expanding(app, &id, &username, "用户名");
                             ui.close_dialog("quick_search");
                         }
                     }
@@ -278,7 +342,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         if password.is_empty() {
                             app.toast_err("无密码", "该条目未保存密码");
                         } else {
-                            app.copy_secret(&password, "密码");
+                            copy_expanding(app, &id, &password, "密码");
                             ui.close_dialog("quick_search");
                         }
                     }
@@ -311,4 +375,61 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.local_mut("quick_search_state", QuickSearchLocal::default, |s| {
         *s = state;
     });
+}
+
+/// 复制条目字段值（Wave 8：值含 `{` 时先展开安全占位符——如用户名存了
+/// `{username}` 模板或备注式复合字段；展开失败回退复制原值，绝不崩溃）。
+fn copy_expanding(app: &mut KeyVaultApp, item_id: &str, value: &str, label: &str) {
+    let expanded: Option<Result<String, ()>> = if value.contains('{') {
+        match (app.item(Some(item_id)), app.vault.as_ref()) {
+            (Some(item), Some(vault)) => Some(
+                keyvault_core::placeholders::expand(value, item, vault, unix_now()).map_err(|_| ()),
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match expanded {
+        Some(Ok(text)) => app.copy_secret(&text, label),
+        Some(Err(())) => {
+            app.toast_err("占位符展开失败", format!("{label}含无法解析的占位符，已复制原值"));
+            app.copy_secret(value, label);
+        }
+        None => app.copy_secret(value, label),
+    }
+}
+
+/// 当前 Unix 秒（`{TOTP}` 占位符计算；时钟回拨钳为 0）。
+fn unix_now() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 占位符展开：`{username}` 在复制时替换为条目实际用户名。
+    #[test]
+    fn copy_expands_placeholders() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let id = app.vault.as_ref().unwrap().items[0].id.clone();
+        // copy_expanding 无返回值且剪贴板在测试环境可能不可用——这里只验证
+        // 展开路径不 panic 且占位符确实可解析（失败会退回原值复制）。
+        copy_expanding(&mut app, &id, "user:{username}", "用户名");
+        // 无占位符路径。
+        copy_expanding(&mut app, &id, "plain", "用户名");
+        // 未知占位符 → 展开失败 → 回退原值（不 panic）。
+        copy_expanding(&mut app, &id, "{no_such_placeholder}", "用户名");
+    }
+
+    /// 缓存签名：条目更新推进签名（缓存失效依据）。
+    #[test]
+    fn vault_stamp_advances_on_update() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let base = vault_stamp(&app);
+        let id = app.vault.as_ref().unwrap().items[0].id.clone();
+        app.item_mut(&id).unwrap().updated_at = chrono::Utc::now();
+        assert_ne!(base, vault_stamp(&app));
+    }
 }

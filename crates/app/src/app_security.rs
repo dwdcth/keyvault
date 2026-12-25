@@ -1,0 +1,208 @@
+//! 锁定与剪贴板安全生命周期（Wave 8 自 `app.rs` 抽出，控其行数红线）。
+//!
+//! - `lock_now`：擦除主密码 / 明文保险库 / 云端会话 / 生成器与弹窗内的
+//!   驻留明文，并递增 `lock_epoch`（供设置页等 UI 局部明文按纪元失效）；
+//! - 剪贴板三件套：复制即启动自动清空倒计时；
+//! - `touch_auto_lock`：用户活跃时推迟自动锁定截止时刻。
+
+use std::time::Instant;
+
+use crate::app::KeyVaultApp;
+use crate::platform;
+
+impl KeyVaultApp {
+    /// 剪贴板清空秒数（设置草稿优先）。
+    pub fn clipboard_secs(&self) -> u64 {
+        self.set_clip_clear.max(1) as u64
+    }
+
+    /// 复制文本到剪贴板并启动自动清空倒计时。
+    pub fn copy_secret(&mut self, text: &str, label: &str) {
+        if platform::copy_text(text) {
+            self.clipboard_deadline =
+                Some(Instant::now() + std::time::Duration::from_secs(self.clipboard_secs()));
+            self.clipboard_label = label.to_owned();
+            self.toast_ok(
+                "已复制",
+                format!("{label} 已进入剪贴板，{} 秒后自动清空", self.clipboard_secs()),
+            );
+        } else {
+            self.toast_err("复制失败", "剪贴板不可用");
+        }
+    }
+
+    /// 立即清空剪贴板。
+    pub fn clear_clipboard_now(&mut self) {
+        platform::clear_clipboard();
+        self.clipboard_deadline = None;
+        self.clipboard_label.clear();
+    }
+
+    /// 触碰自动锁定计时（用户活跃时调用）。
+    pub fn touch_auto_lock(&mut self) {
+        if self.set_auto_lock > 0 {
+            self.auto_lock_deadline = Some(
+                Instant::now() + std::time::Duration::from_secs(self.set_auto_lock as u64 * 60),
+            );
+        } else {
+            self.auto_lock_deadline = None;
+        }
+    }
+
+    /// 立即锁定：擦除主密码、明文保险库与 Bitwarden 云端会话。
+    ///
+    /// Wave 8 P0-9：同步清空生成器 / 编辑弹窗 / 体检 / 云端缓存的全部
+    /// 驻留明文，附件明文预览缓存一并清空；`lock_epoch` 递增使各视图的
+    /// 模块级明文（GPG 口令、中继密钥等）在下一帧按纪元失效；缓存的
+    /// `MasterKey` 与主密码同时丢弃。
+    pub fn lock_now(&mut self) {
+        self.locked = true;
+        self.master_password = None;
+        self.cached_master_key = None;
+        self.vault = None;
+        self.vault_selected = None;
+        self.vault_reveal_pw = false;
+        // 云端会话随锁定一并丢弃（Bearer + 用户密钥不再驻留内存）。
+        self.bw_session = None;
+        self.bw_session_account = None;
+        self.bw_sync_target = None;
+        self.sync_conflicts.clear();
+        self.lock_password.clear();
+        self.lock_confirm.clear();
+        // 生成器驻留明文（当前结果 / SSH 密钥对 / 历史记录）。
+        self.gen_ssh = None;
+        self.gen_result.clear();
+        self.gen_history.clear();
+        // 编辑弹窗草稿（保留 kind_tag 供下次新建沿用类型偏好，其余清空）。
+        self.edit_draft =
+            crate::edit::EditDraft::blank_with(String::new(), self.edit_draft.kind_tag);
+        self.modal_edit_open = false;
+        self.modal_export_open = false;
+        self.modal_export_password.clear();
+        self.modal_add_account = None;
+        self.modal_confirm_delete = None;
+        self.modal_confirm_delete_account = None;
+        // 体检报告（含弱密码命中明细）与 HIBP 命中集。
+        self.wt_report = None;
+        self.wt_hibp_items.clear();
+        // 云端 Sends 缓存与新建 Send 草稿。
+        self.cloud_sends.clear();
+        self.send_draft = Default::default();
+        // 附件明文预览缓存（模块级静态）清空。
+        crate::views::vault::clear_preview();
+        // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。
+        self.lock_epoch += 1;
+        self.clear_clipboard_now();
+        self.refresh_tray();
+    }
+
+    /// 迟到的云端完成消息是否应被忽略（Wave 8 P0-9）。
+    ///
+    /// 后台同步 / 推送线程完成时保险库可能已被锁定——此时到达的
+    /// `BitwardenSyncDone` 等回报若照常处理会把数据写回已清空的内存库
+    /// （或凭空重建会话），必须静默丢弃。
+    pub fn stale_cloud_report_ignored(&self) -> bool {
+        self.locked || self.vault.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{KeyVaultApp, Tab};
+    use crate::visual_tests::make_demo_app;
+    use keyvault_core::config::AppConfig;
+    use keyvault_core::model::SecretString;
+
+    /// 不落盘的内存态应用（tempdir 隔离路径；`AppConfig::default` 同生产默认）。
+    fn fresh_app(vault_path: std::path::PathBuf) -> KeyVaultApp {
+        KeyVaultApp::new(None, AppConfig::default(), vault_path.with_file_name("config.toml"), vault_path)
+    }
+
+    /// P0-9 核心：lock_now 后全部驻留明文清空 + 纪元递增 + MasterKey 丢弃。
+    #[test]
+    fn lock_now_wipes_resident_secrets_and_bumps_epoch() {
+        let mut app = make_demo_app(Tab::Vault, false);
+        let epoch_before = app.lock_epoch;
+        assert!(app.wt_report.is_some(), "演示应用应已有体检报告");
+        // 预置各处秘密。
+        app.master_password = Some(SecretString::new("主密码明文"));
+        app.cached_master_key = Some(keyvault_core::crypto::MasterKey::derive(
+            "主密码明文",
+            &[1_u8; 16],
+            &keyvault_core::crypto::ARGON2_DEFAULT,
+        )
+        .expect("派生"));
+        app.gen_result = "生成密码明文".to_owned();
+        app.gen_ssh = Some(keyvault_core::generator::SshKeyPair {
+            public_key: "ssh-ed25519 AAA".to_owned(),
+            private_key: "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
+            fingerprint: "SHA256:abc".to_owned(),
+            key_type: "ssh-ed25519",
+        });
+        app.gen_history.push(crate::generator_state::GenHistoryEntry {
+            tab: crate::generator_state::GenTab::Password,
+            value: "历史秘密".to_owned(),
+            at: chrono::Utc::now(),
+        });
+        app.edit_draft.password = "草稿密码".to_owned();
+        app.modal_export_password = "备份口令".to_owned();
+        app.wt_hibp_items.insert("hit-1".to_owned());
+        // 云端 Sends 缓存借用演示库中的本地 Send 条目。
+        app.cloud_sends = app.vault.as_ref().map(|v| v.sends.clone()).unwrap_or_default();
+        assert!(!app.cloud_sends.is_empty());
+        app.send_draft.password = "发送口令".to_owned();
+        app.lock_now();
+        // 主密码 / 密钥 / 保险库。
+        assert!(app.locked);
+        assert!(app.master_password.is_none());
+        assert!(app.cached_master_key.is_none());
+        assert!(app.vault.is_none());
+        // 生成器 / 弹窗 / 体检 / 云端驻留明文。
+        assert!(app.gen_ssh.is_none());
+        assert!(app.gen_result.is_empty());
+        assert!(app.gen_history.is_empty());
+        assert!(app.edit_draft.password.is_empty());
+        assert!(app.modal_export_password.is_empty());
+        assert!(app.wt_report.is_none());
+        assert!(app.wt_hibp_items.is_empty());
+        assert!(app.cloud_sends.is_empty());
+        assert!(app.send_draft.password.is_empty());
+        // 纪元递增（视图模块级明文失效依据）。
+        assert_eq!(app.lock_epoch, epoch_before + 1);
+    }
+
+    /// 锁定后到达的云端回报必须被忽略（迟到 Sync 守卫）。
+    #[test]
+    fn stale_cloud_report_ignored_after_lock() {
+        let mut app = make_demo_app(Tab::Vault, false);
+        assert!(!app.stale_cloud_report_ignored());
+        app.lock_now();
+        assert!(app.stale_cloud_report_ignored());
+        // 未解锁（无保险库）同样忽略。
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let bare = fresh_app(dir.path().join("v.kvlt"));
+        assert!(bare.locked);
+        assert!(bare.vault.is_none());
+        assert!(bare.stale_cloud_report_ignored());
+    }
+
+    /// MasterKey 缓存：save_vault 走 relock_with_key（无主密码也可保存），
+    /// lock_now 后缓存清空且 vault_file 缺失时保存报错。
+    #[test]
+    fn save_vault_uses_cached_key_and_errors_without_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut app = fresh_app(dir.path().join("v.kvlt"));
+        app.try_create("主密码").expect("创建");
+        assert!(app.cached_master_key.is_some());
+        // 丢弃主密码：缓存的主密钥足以完成保存（P0 免二次 Argon2id 路径）。
+        app.master_password = None;
+        app.save_vault().expect("缓存主密钥应足以保存");
+        // 锁定后：缓存与主密码均不可用。
+        app.lock_now();
+        assert!(app.save_vault().is_err());
+        // vault_file 缺失（内存态演示库）→ 错误向上传播而非静默成功。
+        let mut demo = make_demo_app(Tab::Vault, false);
+        demo.vault_file = None;
+        assert!(demo.save_vault().is_err());
+    }
+}

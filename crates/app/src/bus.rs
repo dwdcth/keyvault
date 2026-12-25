@@ -2,9 +2,11 @@
 
 use std::sync::mpsc;
 
+use keyvault_core::backup::BackupInfo;
 use keyvault_core::bitwarden::{BitwardenClient, DecryptedSync};
 use keyvault_core::model::SendItem;
 use keyvault_core::sends::SendLink;
+use keyvault_core::watchtower::WatchtowerReport;
 
 /// 后台线程与 UI 主循环之间的消息总线。
 ///
@@ -16,6 +18,10 @@ pub struct UiBus {
 }
 
 /// 后台消息（UI 线程在 `App::update` 中消费）。
+///
+/// 推送确认对类型别名（条目 ID ↔ cipher UUID；`Ok` 全量 / `Err` 携带部分）。
+pub type PushAcks = Vec<(String, String)>;
+
 #[derive(Debug)]
 pub enum AppMsg {
     /// 外部工具自动探测完成：`tool` 为 `"git-ssh"` / `"browser"`，`path` 为找到的可执行文件。
@@ -38,7 +44,10 @@ pub enum AppMsg {
         result: Box<Result<SyncOutcome, String>>,
     },
     /// Bitwarden 推送写回完成（本地条目 ID ↔ cipher UUID 确认对 / 错误文本）。
-    BitwardenPushDone(Result<Vec<(String, String)>, String>),
+    ///
+    /// Wave 8：`Err` 载荷附带**已确认的部分 ack**（逐条推送中途失败时，
+    /// 成功过的条目映射仍需持久化——重推幂等，丢弃会造成映射漂移）。
+    BitwardenPushDone(Result<PushAcks, (PushAcks, String)>),
     /// Bitwarden 云端 Sends 动作完成。
     CloudSendDone(Result<CloudSendOutcome, String>),
     /// SSH Agent 服务事件（服务线程 → UI 线程；Wave 2）。
@@ -54,6 +63,29 @@ pub enum AppMsg {
         /// 验证结果（`Err` 为中文错误提示）。
         result: Result<(), String>,
     },
+    /// keyvaultd 探测完成（`None` = 未运行 / 连接失败）。
+    DaemonProbed(Option<crate::daemon_client::StatusInfo>),
+    /// 中继邮箱（email-relay）创建完成：`Ok` 为使用说明 / 链接文本。
+    RelayCreated(Result<String, String>),
+    /// KDBX 导入 / 导出等重操作完成：`Ok` 为结果反馈文本。
+    KdbxOpDone(Result<String, String>),
+    /// KDBX 后台导入完成（`create_account` 卸载的 `import_kdbx`）：
+    /// `Ok` 为（源库名, 已改挂到目标账户的条目列表）。
+    KdbxImportDone {
+        /// 导入目标账户 ID（条目 `account_id` 已在后台改挂完毕）。
+        account_id: String,
+        /// 源库名与条目列表（或错误文本；装箱控制 `AppMsg` 栈尺寸）。
+        result: Box<Result<(String, Vec<keyvault_core::model::VaultItem>), String>>,
+    },
+    /// 加密备份后台导出完成（`export_encrypted_backup` 卸载）：
+    /// `Ok` 为落盘路径展示文本。
+    BackupExported(Result<String, String>),
+    /// 备份目录列表就绪（`backup::list_backups` 异步回报）。
+    BackupListReady(Vec<BackupInfo>),
+    /// GPG 工具操作（keygen / export 等）完成：`Ok` 为结果反馈文本。
+    GpgOpDone(Result<String, String>),
+    /// 安全体检后台扫描完成（zxcvbn / HIBP 异步回报，UI 线程只做赋值）。
+    WatchtowerDone(WatchtowerReport),
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。

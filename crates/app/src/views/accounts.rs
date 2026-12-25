@@ -168,8 +168,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 /// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
 /// 消费 `bw_sync_target`）；Kdbx 提示写回能力；Local 实时保存无需同步。
+/// Wave 8：云端动作进行中（`cloud_busy`）一律拒绝并提示。
 fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
     for (id, kind) in pending {
+        if app.cloud_busy {
+            app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
+            continue;
+        }
         match kind {
             CardKind::Bitwarden => {
                 // 打开同步口令弹窗（登录 + 拉取云端后建立会话）。
@@ -190,10 +195,14 @@ fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
 }
 
 /// 推送按钮：已有**该账户**的登录会话 → 直接推送；否则打开口令弹窗
-/// （登录并拉取云端后即可推送本地修改）。
+/// （登录并拉取云端后即可推送本地修改）。Wave 8：`cloud_busy` 门控。
 fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
     for (id, kind) in pending {
         if kind != CardKind::Bitwarden {
+            continue;
+        }
+        if app.cloud_busy {
+            app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
             continue;
         }
         let session_ready =
@@ -258,7 +267,9 @@ fn dispatch_lock(app: &mut KeyVaultApp, pending: Vec<String>) {
         });
         if let Some(locked) = next {
             app.refresh_tray();
-            let _ = app.save_vault();
+            if let Err(e) = app.save_vault() {
+                app.toast_err("保存失败", e.to_string());
+            }
             app.toast_ok(
                 if locked { "账户已锁定" } else { "账户已解锁" },
                 if locked {
@@ -271,23 +282,97 @@ fn dispatch_lock(app: &mut KeyVaultApp, pending: Vec<String>) {
     }
 }
 
-/// 删除账户：连同名下条目一并移除，清理悬空选中并落盘。
+/// 删除账户（Wave 8：**只置确认弹窗状态**，真正删除见
+/// [`confirm_delete_account`]——危险操作必须二次确认）。
 fn dispatch_delete(app: &mut KeyVaultApp, pending: Vec<String>) {
     for id in pending {
-        if let Some(vault) = app.vault.as_mut() {
-            vault.items.retain(|item| item.account_id != id);
-            vault.accounts.retain(|a| a.id != id);
+        app.modal_confirm_delete_account = Some(id);
+    }
+}
+
+/// 确认删除账户：连同名下条目一并移除，修剪同步映射与匹配的云端会话，
+/// 清理悬空选中并落盘（`render_delete_confirm` 的确认按钮调用）。
+pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
+    if let Some(vault) = app.vault.as_mut() {
+        let removed: Vec<&keyvault_core::model::VaultItem> = vault
+            .items
+            .iter()
+            .filter(|item| item.account_id == id)
+            .collect();
+        // 修剪同步映射：被删条目的 cipher 映射一并移除（防悬空映射在下次
+        // 同步 / 推送时复活幽灵条目）。
+        vault
+            .sync_state
+            .mappings
+            .retain(|item_id, _| !removed.iter().any(|item| &item.id == item_id));
+        vault.items.retain(|item| item.account_id != id);
+        vault.accounts.retain(|a| a.id != id);
+    }
+    // 匹配的 Bitwarden 会话一并丢弃（该账户的 Bearer / 用户密钥失效）。
+    if app.bw_session_account.as_deref() == Some(id) {
+        app.bw_session = None;
+        app.bw_session_account = None;
+    }
+    // 右侧详情可能正指向被删除的条目 → 清空。
+    if let Some(sel) = app.vault_selected.clone() {
+        let still = app.vault.as_ref().is_some_and(|v| v.item(&sel).is_some());
+        if !still {
+            app.vault_selected = None;
         }
-        // 右侧详情可能正指向被删除的条目 → 清空。
-        if let Some(sel) = app.vault_selected.clone() {
-            let still = app.vault.as_ref().is_some_and(|v| v.item(&sel).is_some());
-            if !still {
-                app.vault_selected = None;
+    }
+    if let Err(e) = app.save_vault() {
+        app.toast_err("保存失败", e.to_string());
+    }
+    app.refresh_watchtower();
+    app.toast_ok("账户已删除", "账户、条目与同步映射已一并移除");
+}
+
+/// 账户删除确认弹窗（key = "confirm_delete_account"；`modals::render_all`
+/// 每帧调用，Wave 8 危险操作统一确认模式）。
+pub fn render_delete_confirm(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // Option 持有型触发器。
+    if app.modal_confirm_delete_account.is_some() && !ui.is_dialog_open("confirm_delete_account")
+    {
+        ui.open_dialog("confirm_delete_account");
+    }
+    let Some(id) = app.modal_confirm_delete_account.clone() else {
+        return;
+    };
+    // 账户快照（名称 + 条目数；账户已被删则收弹窗）。
+    let snapshot = app.vault.as_ref().and_then(|v| {
+        v.accounts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| (a.label.clone(), v.items.iter().filter(|i| i.account_id == id).count()))
+    });
+    let Some((label, count)) = snapshot else {
+        app.modal_confirm_delete_account = None;
+        return;
+    };
+    ui.dialog("confirm_delete_account")
+        .title("删除账户")
+        .children(|ui| {
+            ui.alert(format!(
+                "将删除账户「{label}」及其名下 {count} 条条目与同步映射，此操作不可恢复。"
+            ))
+            .danger();
+            let mut cancel = false;
+            let mut confirmed = false;
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                cancel = ui.button("取消").outline().small().clicked();
+                confirmed = ui.button("删除账户").danger().small().clicked();
+            });
+            if cancel {
+                app.modal_confirm_delete_account = None;
+                ui.close_dialog("confirm_delete_account");
+            } else if confirmed {
+                confirm_delete_account(app, &id);
+                app.modal_confirm_delete_account = None;
+                ui.close_dialog("confirm_delete_account");
             }
-        }
-        let _ = app.save_vault();
-        app.refresh_watchtower();
-        app.toast_ok("账户已删除", "账户及其条目已一并移除");
+        });
+    if ui.dialog_dismissed("confirm_delete_account") {
+        app.modal_confirm_delete_account = None;
     }
 }
 
@@ -466,27 +551,28 @@ fn start_push_worker(
     });
 }
 
-/// 推送 worker 主体：逐条更新 / 创建；任一失败整体报错（已成功的不回滚，
-/// 重推幂等：已建映射的条目走更新路径）。
+/// 推送 worker 主体：逐条更新 / 创建；任一失败**不回滚已成功条目**——
+/// Wave 8：`Err` 载荷携带已确认的部分 ack（UI 层照样 `set_mapping` 落盘，
+/// 重推幂等，丢弃会造成映射漂移），成功则整体 `Ok(acks)`。
 fn push_worker_body(
     client: &BitwardenClient,
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<crate::bus::PushAcks, (crate::bus::PushAcks, String)> {
     let mut acks = Vec::new();
     // 已映射脏条目 → PUT 更新（cipher UUID 已在映射中）。
     for (item, cipher_id) in dirty {
-        client
-            .update_cipher(&cipher_id, &item)
-            .map_err(|e| format!("更新条目「{}」失败: {e}", item.name))?;
+        if let Err(e) = client.update_cipher(&cipher_id, &item) {
+            return Err((acks, format!("更新条目「{}」失败: {e}", item.name)));
+        }
         acks.push((item.id, cipher_id));
     }
     // 未映射条目 → POST 创建（新 cipher UUID 回填映射）。
     for item in unmapped {
-        let cipher_id = client
-            .create_cipher(&item)
-            .map_err(|e| format!("创建条目「{}」失败: {e}", item.name))?;
-        acks.push((item.id, cipher_id));
+        match client.create_cipher(&item) {
+            Ok(cipher_id) => acks.push((item.id, cipher_id)),
+            Err(e) => return Err((acks, format!("创建条目「{}」失败: {e}", item.name))),
+        }
     }
     Ok(acks)
 }

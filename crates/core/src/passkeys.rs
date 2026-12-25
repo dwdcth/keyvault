@@ -113,13 +113,15 @@ pub fn generate(
         }
         PasskeyAlg::EdDsa => {
             // 32 字节随机 seed（rand 0.10 与 ed25519-dalek 的 rand_core 0.6
-            // 不互通，直接取随机字节后 `from_bytes`）。
-            let mut seed = [0_u8; 32];
-            rand::rng().fill_bytes(&mut seed);
+            // 不互通，直接取随机字节后 `from_bytes`）；Wave 8 Perf：seed 以
+            // [`zeroize::Zeroizing`] 包裹，出作用域即擦除（base64 副本由
+            // `SecretString` 自行保护）。
+            let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
+            rand::rng().fill_bytes(&mut *seed);
             let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
             let public = signing_key.verifying_key().to_bytes();
             let cose = cose_key_bytes(alg, &public)?;
-            (SecretString::new(B64.encode(seed)), cose)
+            (SecretString::new(B64.encode(*seed)), cose)
         }
     };
 

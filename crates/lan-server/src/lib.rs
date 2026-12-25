@@ -123,6 +123,15 @@ pub trait VaultBackend: Send + Sync + 'static {
     fn totp(&self, id: &str) -> Option<TotpNow>;
     /// 强密码生成（不落库）。
     fn generate(&self, params: &GenerateParams) -> Result<String, String>;
+    /// 批量导出全部条目详情（Wave 8 P0-12：`GET /api/export` 单次取全，
+    /// 消除「逐条 get」的 N+1 锁往返）。默认实现按 `list + get` 逐条兜底；
+    /// 有单遍数据源的实现方（daemon）应覆盖为一次锁定全量收集。
+    fn export_all(&self) -> Vec<ItemDetail> {
+        self.list("", usize::MAX)
+            .iter()
+            .filter_map(|summary| self.get(&summary.id))
+            .collect()
+    }
 }
 
 /// 列表条目摘要（不含明文密码）。

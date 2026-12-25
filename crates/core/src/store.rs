@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::to_vec;
+use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, ARGON2_DEFAULT};
 use crate::error::CoreError;
@@ -52,7 +53,9 @@ pub fn create(path: &Path, password: &str, vault: &Vault) -> Result<VaultFile, C
     let kdf = ARGON2_DEFAULT;
     let key = crypto::derive_key(password, &salt, &kdf)?;
     let nonce = crypto::random_nonce();
-    let ciphertext = crypto::ciphertext_with_nonce(&key, &nonce, &to_vec(vault)?);
+    // P0-8：明文 JSON 序列化缓冲以 Zeroizing 包裹（Drop 擦除）。
+    let plaintext = Zeroizing::new(to_vec(vault)?);
+    let ciphertext = crypto::ciphertext_with_nonce(&key, &nonce, &plaintext)?;
     atomic_write(path, &file_bytes(&kdf, &salt, &nonce, &ciphertext))?;
     Ok(VaultFile {
         path: path.to_path_buf(),
@@ -152,26 +155,56 @@ impl VaultFile {
     ///
     /// tag 校验失败（口令错误 / 密文损坏）→ [`CoreError::BadPassword`]。
     pub fn unlock(&self, password: &str) -> Result<Vault, CoreError> {
-        let key = crypto::derive_key(password, &self.salt, &self.kdf)?;
-        let plain = crypto::decrypt(&key, &self.nonce, &self.ciphertext)
-            .map_err(|e| match e {
+        let key =
+            crypto::MasterKey::from_array(crypto::derive_key(password, &self.salt, &self.kdf)?);
+        self.unlock_with_key(&key)
+    }
+
+    /// 用已派生的主密钥解密并反序列化（Wave 8 daemon 契约：解锁与缓存
+    /// 同一把密钥，免二次 Argon2id；明文缓冲以 [`zeroize::Zeroizing`]
+    /// 包裹，Drop 擦除）。
+    pub fn unlock_with_key(&self, key: &crypto::MasterKey) -> Result<Vault, CoreError> {
+        let plain = Zeroizing::new(
+            crypto::decrypt(key.as_array(), &self.nonce, &self.ciphertext).map_err(|e| match e {
                 CoreError::Crypto(_) => CoreError::BadPassword,
                 other => other,
-            })?;
+            })?,
+        );
         serde_json::from_slice(&plain).map_err(CoreError::from)
     }
 
     /// 用（可能已修改的）保险库与主密码重新加密写回：
-    /// 先轮换备份（旧主文件降级为 `.1.bak`），再原子写入新主文件。
+    /// 委托 [`VaultFile::relock_with_key`]（先写 `.tmp` 落盘，再轮换备份，最后改名）。
     ///
     /// 注意：本 `VaultFile` 实例的字段（nonce/密文）写回后即过期，
     /// 调用方应重新 [`open`] 获取最新文件句柄。
     pub fn relock(&self, vault: &Vault, password: &str) -> Result<(), CoreError> {
-        self.rotate_backups()?;
-        let key = crypto::derive_key(password, &self.salt, &self.kdf)?;
+        let key = crypto::MasterKey::derive(password, &self.salt, &self.kdf)?;
+        self.relock_with_key(vault, &key)
+    }
+
+    /// 用已派生的主密钥重新加密写回（Wave 8 冻结契约；免二次 Argon2id）：
+    ///
+    /// 1. 加密得到新密文（新随机 nonce，KDF 盐 / 参数不变）；
+    /// 2. 写 `<主文件>.tmp`（Unix `0o600`）并 `sync_all` 落盘；
+    /// 3. **然后**才轮换备份（旧主文件降级 `.1.bak`）；
+    /// 4. 最后 `rename` 覆盖主文件。
+    ///
+    /// 顺序保证：任何一步失败时磁盘上要么是完整旧主文件（备份未动），
+    /// 要么是完整新 `.tmp`（主文件已降级为备份，可恢复），不存在半写状态。
+    pub fn relock_with_key(
+        &self,
+        vault: &Vault,
+        key: &crypto::MasterKey,
+    ) -> Result<(), CoreError> {
         let nonce = crypto::random_nonce();
-        let ciphertext = crypto::ciphertext_with_nonce(&key, &nonce, &to_vec(vault)?);
-        atomic_write(&self.path, &file_bytes(&self.kdf, &self.salt, &nonce, &ciphertext))
+        // P0-8：明文 JSON 序列化缓冲以 Zeroizing 包裹（Drop 擦除）。
+        let plaintext = Zeroizing::new(to_vec(vault)?);
+        let ciphertext = crypto::ciphertext_with_nonce(key.as_array(), &nonce, &plaintext)?;
+        write_tmp_synced(&self.path, &file_bytes(&self.kdf, &self.salt, &nonce, &ciphertext))?;
+        self.rotate_backups()?;
+        fs::rename(tmp_path(&self.path), &self.path)?;
+        Ok(())
     }
 
     /// 备份轮换：`.2.bak`→`.3.bak`、`.1.bak`→`.2.bak`（`<=3` 份），
@@ -240,6 +273,40 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         return Err(CoreError::Io(e));
     }
     if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(e));
+    }
+    Ok(())
+}
+
+/// 持久化写 `<file>.tmp`：Unix 下权限 `0o600`，写完 `sync_all` 落盘
+/// （`relock_with_key` 第 2 步；失败清理残留 `.tmp`）。
+fn write_tmp_synced(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = tmp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(CoreError::Io(e));
     }
@@ -425,6 +492,43 @@ mod tests {
     }
 
     #[test]
+    fn relock_with_key_orders_tmp_rotate_rename() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("vault.kvlt");
+        let vault = test_vault();
+        create(&path, "pw", &vault).expect("创建失败");
+        let file = open(&path).expect("打开失败");
+        let key = crypto::MasterKey::derive("pw", &file.salt, &file.kdf).expect("派生失败");
+
+        // 修改后用缓存密钥 relock（免二次 Argon2id 路径）。
+        let mut modified = vault.clone();
+        modified.items[0].username = "changed".into();
+        file.relock_with_key(&modified, &key).expect("relock_with_key 失败");
+
+        let names = sibling_files(&path);
+        // 成功后：主文件在、旧主文件已降级为 .1.bak、无 .tmp 残留。
+        assert!(names.contains("vault.kvlt"), "主文件缺失: {names:?}");
+        assert!(names.contains("vault.kvlt.1.bak"), "备份未轮换: {names:?}");
+        assert!(
+            !names.iter().any(|n| n.ends_with(".tmp")),
+            "存在 .tmp 残留: {names:?}"
+        );
+        // 主文件 Unix 权限 0o600（umask 无关，显式指定）。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("读取主文件元数据失败").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "主文件权限过宽: {mode:o}");
+        }
+        // 内容与口令可正常解锁。
+        let file2 = open(&path).expect("重新打开失败");
+        assert_eq!(file2.unlock("pw").expect("解锁失败"), modified);
+        // relock(password) 走同一条委托路径。
+        file2.relock(&vault, "pw").expect("relock 失败");
+        assert!(open(&path).unwrap().unlock("pw").is_ok());
+    }
+
+    #[test]
     fn no_tmp_residue_after_writes() {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let path = dir.path().join("vault.kvlt");
@@ -438,6 +542,31 @@ mod tests {
             "存在 .tmp 残留: {names:?}"
         );
         assert!(names.contains("vault.kvlt"));
+    }
+
+    /// 缓存密钥解锁路径（免二次 Argon2id）：与口令解锁同结果；
+    /// 错误密钥同样归一化为 BadPassword。
+    #[test]
+    fn unlock_with_key_matches_password_unlock() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("vault.kvlt");
+        let vault = test_vault();
+        create(&path, "pw", &vault).expect("创建失败");
+        let file = open(&path).expect("打开失败");
+
+        let key = crypto::MasterKey::derive("pw", &file.salt, &file.kdf).expect("派生失败");
+        assert_eq!(file.unlock_with_key(&key).expect("缓存密钥解锁失败"), vault);
+        // 缓存密钥 + relock_with_key 的完整链路（daemon 用法）。
+        file.relock_with_key(&vault, &key).expect("relock_with_key 失败");
+        let file2 = open(&path).expect("重新打开失败");
+        assert_eq!(file2.unlock_with_key(&key).expect("再次解锁失败"), vault);
+
+        // 派生自错误口令的密钥 → BadPassword。
+        let bad = crypto::MasterKey::derive("wrong", &file2.salt, &file2.kdf).expect("派生失败");
+        assert!(matches!(
+            file2.unlock_with_key(&bad).unwrap_err(),
+            CoreError::BadPassword
+        ));
     }
 
     #[test]

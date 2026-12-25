@@ -35,15 +35,19 @@ pub enum BrowserKind {
     Brave,
     /// Firefox（`~/.mozilla/native-messaging-hosts/` 约定）。
     Firefox,
+    /// Vivaldi（Chromium 系；Wave 8 P1-3 目录清单第 6 厂牌，
+    /// 官方 KeePassXC 的 macOS 安装面同样覆盖）。
+    Vivaldi,
 }
 
 /// 全部支持的浏览器（顺序即 manifest 安装面板的展示顺序）。
-pub const ALL_KINDS: [BrowserKind; 5] = [
+pub const ALL_KINDS: [BrowserKind; 6] = [
     BrowserKind::Chrome,
     BrowserKind::Chromium,
     BrowserKind::Edge,
     BrowserKind::Brave,
     BrowserKind::Firefox,
+    BrowserKind::Vivaldi,
 ];
 
 /// Chromium 系清单结构（serde 保持字段名与 Native Messaging 规范一致）。
@@ -71,11 +75,13 @@ struct FirefoxManifest {
 /// 清单文件路径（文件名 Unix 统一 `{HOST_NAME}.json`）。
 ///
 /// Unix（`home_dir` = `$HOME`）：
-/// - Chrome：`~/.config/google-chrome/NativeMessagingHosts/`
-/// - Chromium：`~/.config/chromium/NativeMessagingHosts/`
-/// - Edge：`~/.config/microsoft-edge/NativeMessagingHosts/`
-/// - Brave：`~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/`
-/// - Firefox：`~/.mozilla/native-messaging-hosts/`
+/// - Linux：`~/.config/{google-chrome, chromium, microsoft-edge,
+///   BraveSoftware/Brave-Browser}/NativeMessagingHosts/` 与
+///   `~/.mozilla/native-messaging-hosts/`；
+/// - macOS（`#[cfg(target_os = "macos")]`，Wave 8 P1-3）：
+///   `~/Library/Application Support/{Google/Chrome, Chromium, Mozilla,
+///   BraveSoftware/Brave-Browser, Microsoft Edge}/NativeMessagingHosts/`
+///   （目录表见 [`macos_native_hosts_dir`]，纯函数任意平台可测）。
 ///
 /// Windows（`home_dir` = `%LOCALAPPDATA%`，见 `browser-host::current_home_dir`）：
 /// 转调 [`windows_manifest_path`]（`KeyVault\native-messaging\{slug}.json`）。
@@ -84,7 +90,13 @@ pub fn manifest_path(kind: BrowserKind, home_dir: &Path) -> PathBuf {
     {
         windows_manifest_path(kind, home_dir)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        home_dir
+            .join(macos_native_hosts_dir(kind))
+            .join(format!("{HOST_NAME}.json"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let relative = match kind {
             BrowserKind::Chrome => ".config/google-chrome/NativeMessagingHosts",
@@ -92,8 +104,27 @@ pub fn manifest_path(kind: BrowserKind, home_dir: &Path) -> PathBuf {
             BrowserKind::Edge => ".config/microsoft-edge/NativeMessagingHosts",
             BrowserKind::Brave => ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
             BrowserKind::Firefox => ".mozilla/native-messaging-hosts",
+            BrowserKind::Vivaldi => ".config/vivaldi/NativeMessagingHosts",
         };
         home_dir.join(relative).join(format!("{HOST_NAME}.json"))
+    }
+}
+
+/// macOS 各浏览器的 NativeMessagingHosts 相对目录（Wave 8 P1-3；
+/// 纯字符串函数，Linux 宿主也能跑单测）。
+///
+/// 与官方 KeePassXC 的 macOS 安装面一致（`~/Library/Application Support/`
+/// 下各浏览器厂牌目录，含 Vivaldi）。
+pub fn macos_native_hosts_dir(kind: BrowserKind) -> &'static str {
+    match kind {
+        BrowserKind::Chrome => "Library/Application Support/Google/Chrome/NativeMessagingHosts",
+        BrowserKind::Chromium => "Library/Application Support/Chromium/NativeMessagingHosts",
+        BrowserKind::Edge => "Library/Application Support/Microsoft Edge/NativeMessagingHosts",
+        BrowserKind::Brave => {
+            "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+        }
+        BrowserKind::Firefox => "Library/Application Support/Mozilla/NativeMessagingHosts",
+        BrowserKind::Vivaldi => "Library/Application Support/Vivaldi/NativeMessagingHosts",
     }
 }
 
@@ -108,6 +139,7 @@ pub fn windows_registry_key(kind: BrowserKind) -> &'static str {
         BrowserKind::Edge => r"Software\Microsoft\Edge\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
         BrowserKind::Brave => r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
         BrowserKind::Firefox => r"Software\Mozilla\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
+        BrowserKind::Vivaldi => r"Software\Vivaldi\NativeMessagingHosts\org.keepassxc.keepassxc_browser",
     }
 }
 
@@ -121,6 +153,7 @@ pub fn windows_manifest_path(kind: BrowserKind, local_app_data: &Path) -> PathBu
         BrowserKind::Edge => "edge",
         BrowserKind::Brave => "brave",
         BrowserKind::Firefox => "firefox",
+        BrowserKind::Vivaldi => "vivaldi",
     };
     local_app_data
         .join("KeyVault")
@@ -269,6 +302,7 @@ mod tests {
             BrowserKind::Chromium,
             BrowserKind::Edge,
             BrowserKind::Brave,
+            BrowserKind::Vivaldi,
         ] {
             let json = manifest_json(kind, "/usr/bin/keyvault-browser-host");
             let v: Value = serde_json::from_str(&json).unwrap();
@@ -327,6 +361,40 @@ mod tests {
             manifest_path(BrowserKind::Firefox, home),
             PathBuf::from("/home/tester/.mozilla/native-messaging-hosts/org.keepassxc.keepassxc_browser.json")
         );
+        assert_eq!(
+            manifest_path(BrowserKind::Vivaldi, home),
+            PathBuf::from("/home/tester/.config/vivaldi/NativeMessagingHosts/org.keepassxc.keepassxc_browser.json")
+        );
+    }
+
+    /// macOS 目录表（Wave 8 P1-3）：纯函数形式，Linux 宿主直接跑；
+    /// `manifest_path` 在 macOS 上以 `home + 相对目录 + HOST_NAME.json` 组装。
+    #[test]
+    fn macos_native_hosts_dir_table() {
+        let expected = [
+            (BrowserKind::Chrome, "Library/Application Support/Google/Chrome/NativeMessagingHosts"),
+            (BrowserKind::Chromium, "Library/Application Support/Chromium/NativeMessagingHosts"),
+            (BrowserKind::Edge, "Library/Application Support/Microsoft Edge/NativeMessagingHosts"),
+            (
+                BrowserKind::Brave,
+                "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            ),
+            (BrowserKind::Firefox, "Library/Application Support/Mozilla/NativeMessagingHosts"),
+            (BrowserKind::Vivaldi, "Library/Application Support/Vivaldi/NativeMessagingHosts"),
+        ];
+        // 目录表与 ALL_KINDS 一一对应（无遗漏变体）。
+        assert_eq!(expected.len(), ALL_KINDS.len());
+        for (kind, dir) in expected {
+            assert_eq!(macos_native_hosts_dir(kind), dir);
+            assert!(
+                dir.starts_with("Library/Application Support/"),
+                "macOS 目录应在 Application Support 下: {dir}"
+            );
+            assert!(
+                dir.ends_with("/NativeMessagingHosts"),
+                "macOS 目录应以 NativeMessagingHosts 结尾: {dir}"
+            );
+        }
     }
 
     /// 安装幂等：装两次内容一致；路径返回正确；父目录自动创建。

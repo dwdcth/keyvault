@@ -158,6 +158,7 @@ impl SessionHandler for FakeVault {
                 uuid: it.id.clone(),
                 group: it.folder_id.clone().unwrap_or_default(),
                 string_fields: vec![],
+                expired: None,
             })
             .collect()
     }
@@ -246,15 +247,24 @@ impl TestClient {
         self.read_frame_json()
     }
 
-    /// `change-public-keys`：发本端临时公钥 + clientID，记录服务端公钥。
+    /// `change-public-keys`：发本端临时公钥 + clientID + 24 字节 nonce
+    ///（2.7.10 契约：请求必须带合法 nonce，响应回 nonce+1），记录服务端公钥。
     fn change_public_keys(&mut self, client_id: &str) -> Value {
+        let handshake_nonce = random_nonce();
         let frame = json!({
             "action": "change-public-keys",
             "publicKey": B64.encode(self.secret.public_key().to_bytes()),
             "clientID": client_id,
+            "nonce": B64.encode(handshake_nonce),
         })
         .to_string();
         let resp = self.send_plaintext(&frame);
+        // 响应 nonce = 请求 nonce + 1。
+        assert_eq!(
+            resp["nonce"].as_str().unwrap(),
+            B64.encode(protocol::increment_nonce(&handshake_nonce)),
+            "change-public-keys 响应 nonce 应为请求 nonce+1"
+        );
         // 记录服务端公钥与本会话 clientID（后续加密消息同值携带）。
         let pk = resp["publicKey"].as_str().expect("响应应包含 publicKey");
         self.server_public = B64.decode(pk).unwrap().try_into().unwrap();
@@ -346,7 +356,7 @@ fn full_browser_session_flow() {
     let mut client = TestClient::connect(&socket);
     let resp = client.change_public_keys("test-client");
     assert_eq!(resp["action"], "change-public-keys");
-    assert_eq!(resp["version"], "2.7.0");
+    assert_eq!(resp["version"], keyvault_browser_bridge::PROTOCOL_VERSION);
     assert_eq!(resp["success"], "true");
     // 服务端公钥应为合法 32 字节 base64。
     assert_eq!(B64.decode(resp["publicKey"].as_str().unwrap()).unwrap().len(), 32);

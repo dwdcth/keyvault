@@ -391,7 +391,7 @@ fn browser_host_status_install_uninstall() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().to_path_buf();
     let out = host_cmd::status(&home);
-    for browser in ["Chrome", "Chromium", "Edge", "Brave", "Firefox"] {
+    for browser in ["Chrome", "Chromium", "Edge", "Brave", "Firefox", "Vivaldi"] {
         assert!(out.contains(&format!("{browser}：未安装")), "{out}");
     }
 
@@ -400,17 +400,17 @@ fn browser_host_status_install_uninstall() {
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
     let out = host_cmd::install_at(&home, &exe).unwrap();
-    assert_eq!(out.matches("已安装").count(), 5, "{out}");
+    assert_eq!(out.matches("已安装").count(), 6, "{out}");
     let manifest = home
         .join(".config/google-chrome/NativeMessagingHosts/org.keepassxc.keepassxc_browser.json");
     let content = fs::read_to_string(&manifest).unwrap();
     assert!(content.contains(exe.to_str().unwrap()), "{content}");
-    assert_eq!(host_cmd::status(&home).matches("已安装").count(), 5);
+    assert_eq!(host_cmd::status(&home).matches("已安装").count(), 6);
 
     let out = host_cmd::uninstall(&home).unwrap();
-    assert_eq!(out.matches("已卸载").count(), 5, "{out}");
+    assert_eq!(out.matches("已卸载").count(), 6, "{out}");
     assert!(!manifest.exists());
-    assert_eq!(host_cmd::status(&home).matches("未安装").count(), 5);
+    assert_eq!(host_cmd::status(&home).matches("未安装").count(), 6);
     assert!(host_cmd::uninstall(&home).is_err(), "无清单可删应如实报错");
 }
 

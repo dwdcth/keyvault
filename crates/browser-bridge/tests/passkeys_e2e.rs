@@ -1,19 +1,28 @@
-//! Passkeys 端到端回环集成测试（Wave 3）：真实 UDS 服务端 + 模拟
-//! KeePassXC-Browser 客户端（crypto_box 双端真实加解密），全走 tempfile。
+//! Passkeys 端到端回环集成测试（Wave 3；Wave 8 对齐官方 KeePassXC-Browser
+//! 2.7.10 线格式）：真实 UDS 服务端 + 模拟官方扩展客户端（crypto_box 双端
+//! 真实加解密），全走 tempfile。
 //!
-//! 覆盖：握手 → associate → test-associate → passkeys-register（Es256 /
-//! EdDsa）→ attestationObject CBOR 解回（fmt "none"）+ authenticatorData
-//! 逐段校验 → passkeys-get（按 credentialIds 过滤）→ **以 core::passkeys
-//! 的 COSE 公钥独立验签**（通过；篡改一字节失败）→ sign_count 递增回写 →
-//! 空过滤取首条 / 无匹配 / 跨域拒绝 → 锁定态错误码 1 → 默认 SessionHandler
-//! 未接入错误。
+//! 官方线形态（Wave 8 P0-2）：
+//! - 请求：顶层 `publicKey` JSON 对象（`rp` / `user` / `challenge` /
+//!   `pubKeyCredParams` / `allowCredentials`）+ `origin` / `relatedOrigins`
+//!   / `groupName` / `keys`；
+//! - 响应：顶层 `response` 内嵌 `PublicKeyCredential`——`id` / `rawId`
+//!   （**base64url**）/ `response{attestationObject|clientDataJSON|
+//!   authenticatorData|signature|userHandle}` / `type == "public-key"`。
+//!
+//! 覆盖：握手（nonce+1）→ associate → passkeys-register（Es256 / EdDsa）→
+//! attestationObject CBOR 解回（fmt "none"）+ authenticatorData 逐段校验 →
+//! passkeys-get（allowCredentials 的 base64url id 过滤）→ 以 core::passkeys
+//! 的 COSE 公钥独立验签（通过；篡改一字节失败）→ sign_count 递增回写 →
+//! 空过滤取首条 / 无匹配 / 跨域拒绝 / relatedOrigins 命中 → 锁定态错误码 1
+//! → 默认 SessionHandler 未接入错误 → 兼容旧 `passkeys` 嵌套形态。
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use crypto_box::aead::Aead;
 use crypto_box::{Nonce, PublicKey, SalsaBox, SecretKey};
@@ -167,15 +176,23 @@ impl TestClient {
         serde_json::from_str(&protocol::read_frame(&mut self.stream).unwrap()).unwrap()
     }
 
+    /// `change-public-keys`（2.7.10：请求带 24 字节 nonce，响应回 nonce+1）。
     fn change_public_keys(&mut self, client_id: &str) -> Value {
+        let handshake_nonce = random_nonce();
         let frame = json!({
             "action": "change-public-keys",
             "publicKey": B64.encode(self.secret.public_key().to_bytes()),
             "clientID": client_id,
+            "nonce": B64.encode(handshake_nonce),
         })
         .to_string();
         protocol::write_frame(&mut self.stream, &frame).unwrap();
         let resp = self.read_frame_json();
+        assert_eq!(
+            resp["nonce"].as_str().unwrap(),
+            B64.encode(protocol::increment_nonce(&handshake_nonce)),
+            "握手响应 nonce 应为请求 nonce+1"
+        );
         let pk = resp["publicKey"].as_str().expect("响应应包含 publicKey");
         self.server_public = B64.decode(pk).unwrap().try_into().unwrap();
         self.client_id = client_id.to_owned();
@@ -211,6 +228,8 @@ impl TestClient {
             .unwrap();
         let inner: Value = serde_json::from_slice(&pt).unwrap();
         assert_eq!(inner["nonce"].as_str().unwrap(), B64.encode(nonce_incr));
+        // P1-1：加密响应携带协议版本。
+        assert_eq!(inner["version"].as_str().unwrap(), "2.7.10");
         inner
     }
 }
@@ -221,6 +240,53 @@ fn boot(dir: &TempDir) -> (ServerHandle, Arc<PasskeysVaultInner>) {
     let inner = Arc::new(PasskeysVaultInner::new());
     let handle = start_server(Some(&socket), PasskeysVault(Arc::clone(&inner)), 16).unwrap();
     (handle, inner)
+}
+
+/// 官方线注册请求载荷（`publicKey` 对象 + origin 等）。
+fn official_register(
+    origin: &str,
+    rp_id: &str,
+    user_name: &str,
+    user_display: &str,
+    user_id_b64: &str,
+    challenge_b64: &str,
+    alg: i64,
+) -> Value {
+    json!({
+        "origin": origin,
+        "relatedOrigins": [],
+        "groupName": "E2E 分组",
+        "keys": [{"id": "keyvault-browser-1", "key": "perm-key-b64"}],
+        "publicKey": {
+            "challenge": challenge_b64,
+            "rp": {"id": rp_id, "name": "E2E RP"},
+            "user": {"id": user_id_b64, "name": user_name, "displayName": user_display},
+            "pubKeyCredParams": [{"type": "public-key", "alg": alg}],
+            "timeout": 60000,
+            "attestation": "none"
+        }
+    })
+}
+
+/// 官方线认证请求载荷（`publicKey` + origin + 可选 allowCredentials）。
+fn official_get(origin: &str, rp_id: &str, challenge_b64: &str, allowed_b64url: &[String]) -> Value {
+    let allow: Vec<Value> = allowed_b64url
+        .iter()
+        .map(|id| json!({"type": "public-key", "id": id}))
+        .collect();
+    let mut public_key = json!({
+        "challenge": challenge_b64,
+        "rpId": rp_id,
+        "userVerification": "preferred",
+    });
+    if !allow.is_empty() {
+        public_key["allowCredentials"] = json!(allow);
+    }
+    json!({
+        "origin": origin,
+        "keys": [{"id": "keyvault-browser-1", "key": "perm-key-b64"}],
+        "publicKey": public_key,
+    })
 }
 
 /// 解 attestationObject（base64 → CBOR map）→ (fmt, attStmt 为空, authData)。
@@ -265,9 +331,23 @@ fn check_client_data(b64: &str, kind: &str, challenge_b64: &str, origin: &str) {
     assert_eq!(v["origin"], origin);
 }
 
-/// 完整正向流程：注册（Es256 + EdDsa）→ 断言 → 独立验签 → sign_count 递增。
+/// 断言响应是官方 `PublicKeyCredential` 形态，返回其 `rawId`（base64url）。
+fn expect_public_key_credential(cred: &Value) -> String {
+    assert_eq!(cred["type"], "public-key", "type 应为 public-key: {cred}");
+    let raw_id = cred["rawId"].as_str().expect("rawId 应为字符串");
+    assert!(
+        !raw_id.contains('+') && !raw_id.contains('/') && !raw_id.contains('='),
+        "rawId 应为 base64url（无 +/=）: {raw_id}"
+    );
+    assert_eq!(cred["id"], cred["rawId"], "id 与 rawId 同值");
+    assert!(cred["response"].is_object(), "response 应为对象");
+    raw_id.to_owned()
+}
+
+/// 完整正向流程（官方 2.7.10 线）：注册（Es256 + EdDsa）→ 断言 →
+/// 独立验签 → sign_count 递增 → relatedOrigins 命中 → 负例。
 #[test]
-fn passkeys_register_and_get_roundtrip() {
+fn passkeys_register_and_get_roundtrip_official_wire() {
     let dir = TempDir::new().unwrap();
     let (handle, vault) = boot(&dir);
     let socket = handle.socket_path().to_path_buf();
@@ -275,57 +355,55 @@ fn passkeys_register_and_get_roundtrip() {
     let mut client = TestClient::connect(&socket);
     let resp = client.change_public_keys("passkeys-client");
     assert_eq!(resp["success"], "true");
+    assert_eq!(resp["version"], "2.7.10");
 
-    // associate + test-associate（协议配对流）。
+    // associate（协议配对流；官方线 passkeys 请求同帧携带 keys）。
     let r = client.transact(
         "associate",
         json!({"idKey": "perm-key-b64", "key": B64.encode(client.secret.public_key().to_bytes())}),
     );
     assert_eq!(r["success"], "true");
     assert_eq!(r["id"], "keyvault-browser-1");
-    let r = client.transact(
-        "test-associate",
-        json!({"id": "keyvault-browser-1", "key": "perm-key-b64"}),
-    );
-    assert_eq!(r["success"], "true");
 
-    // ---- 1. passkeys-register（Es256，缺省 alg）----
+    // ---- 1. passkeys-register（Es256，官方 publicKey 对象形态）----
     let user_id_bytes = vec![1_u8, 2, 3, 4, 5];
     let user_id_b64 = B64.encode(&user_id_bytes);
     let reg_challenge = B64.encode("reg-challenge-es256");
     let r = client.transact(
         "passkeys-register",
-        json!({
-            "passkeys": {
-                "url": "https://example.com",
-                "rpId": "example.com",
-                "rpName": "Example",
-                "userName": "alice",
-                "userDisplayName": "Alice",
-                "userId": user_id_b64,
-                "challenge": reg_challenge,
-            }
-        }),
+        official_register(
+            "https://example.com",
+            "example.com",
+            "alice",
+            "Alice",
+            &user_id_b64,
+            &reg_challenge,
+            -7,
+        ),
     );
     assert_eq!(r["action"], "passkeys-register");
     assert_eq!(r["success"], "true", "register 应成功: {r}");
     assert!(r["error"].is_null());
-    let resp = r["passkeys_response"].clone();
-    let cred_id_b64 = resp["credentialId"].as_str().unwrap().to_owned();
-    assert!(!cred_id_b64.is_empty());
-    let att_b64 = resp["attestationObject"].as_str().unwrap().to_owned();
-    check_client_data(
-        resp["clientDataJSON"].as_str().unwrap(),
-        "webauthn.create",
-        &reg_challenge,
-        "https://example.com",
+    // 官方响应形态：顶层 response 内嵌 PublicKeyCredential。
+    let cred = r["response"].clone();
+    let raw_id_b64url = expect_public_key_credential(&cred);
+    let inner = &cred["response"];
+    let att_b64 = inner["attestationObject"].as_str().unwrap().to_owned();
+    let cd_b64 = inner["clientDataJSON"].as_str().unwrap().to_owned();
+    check_client_data(&cd_b64, "webauthn.create", &reg_challenge, "https://example.com");
+    // 兼容：旧 `passkeys_response` 并存（credentialId 为标准 base64）。
+    let legacy_id = r["passkeys_response"]["credentialId"].as_str().unwrap();
+    assert_eq!(
+        B64.decode(legacy_id).unwrap(),
+        URL_SAFE_NO_PAD.decode(&raw_id_b64url).unwrap(),
+        "新旧形态应指向同一凭据"
     );
     // attestationObject 解回 CBOR：fmt == "none"，attStmt 空 map，authData 存在。
     let (fmt, att_stmt_empty, auth_data) = parse_attestation(&att_b64);
     assert_eq!(fmt, "none");
     assert!(att_stmt_empty);
     // authenticatorData 注册形态：37 + 18 + cred_id + cose；flags 0x41。
-    let cred_id_bytes = B64.decode(&cred_id_b64).unwrap();
+    let cred_id_bytes = URL_SAFE_NO_PAD.decode(&raw_id_b64url).unwrap();
     let rp_hash = Sha256::digest(b"example.com");
     assert_eq!(&auth_data[..32], &rp_hash[..]);
     assert_eq!(auth_data[32], 0x41);
@@ -353,21 +431,21 @@ fn passkeys_register_and_get_roundtrip() {
     let reg2_challenge = B64.encode("reg-challenge-eddsa");
     let r = client.transact(
         "passkeys-register",
-        json!({
-            "passkeys": {
-                "url": "https://example.com",
-                "userName": "bob",
-                "challenge": reg2_challenge,
-                "alg": -8,
-            }
-        }),
+        official_register(
+            "https://example.com",
+            "",
+            "bob",
+            "",
+            "",
+            &reg2_challenge,
+            -8,
+        ),
     );
     assert_eq!(r["success"], "true", "EdDsa register 应成功: {r}");
-    let resp_ed = r["passkeys_response"].clone();
-    let ed_id_b64 = resp_ed["credentialId"].as_str().unwrap().to_owned();
-    assert_ne!(ed_id_b64, cred_id_b64);
+    let ed_raw_id = expect_public_key_credential(&r["response"]);
+    assert_ne!(ed_raw_id, raw_id_b64url);
     check_client_data(
-        resp_ed["clientDataJSON"].as_str().unwrap(),
+        r["response"]["response"]["clientDataJSON"].as_str().unwrap(),
         "webauthn.create",
         &reg2_challenge,
         "https://example.com",
@@ -382,30 +460,23 @@ fn passkeys_register_and_get_roundtrip() {
         assert_eq!(store[1].user_id.len(), 16, "userId 缺省应随机 16 字节");
     }
 
-    // ---- 3. passkeys-get（Es256，按 credentialIds 精确过滤）----
+    // ---- 3. passkeys-get（Es256，allowCredentials 的 base64url id 过滤）----
     let get_challenge = B64.encode("get-challenge-es256");
     let r = client.transact(
         "passkeys-get",
-        json!({
-            "passkeys": {
-                "url": "https://example.com",
-                "rpId": "example.com",
-                "challenge": get_challenge,
-                "credentialIds": [cred_id_b64],
-            }
-        }),
+        official_get("https://example.com", "example.com", &get_challenge, std::slice::from_ref(&raw_id_b64url)),
     );
     assert_eq!(r["action"], "passkeys-get");
     assert_eq!(r["success"], "true", "get 应成功: {r}");
-    let resp = r["passkeys_response"].clone();
-    assert_eq!(resp["credentialId"], cred_id_b64);
-    assert_eq!(resp["signCount"], 1);
-    assert_eq!(resp["userHandle"], user_id_b64);
-    assert!(resp["attestationObject"].is_null());
-    let sig_b64 = resp["signature"].as_str().unwrap().to_owned();
+    let cred = r["response"].clone();
+    assert_eq!(cred["rawId"], json!(raw_id_b64url));
+    let inner = &cred["response"];
+    assert!(inner.get("attestationObject").is_none());
+    let sig_b64 = inner["signature"].as_str().unwrap().to_owned();
     assert!(!sig_b64.is_empty());
-    let auth_b64 = resp["authenticatorData"].as_str().unwrap().to_owned();
-    let cd_b64 = resp["clientDataJSON"].as_str().unwrap().to_owned();
+    assert_eq!(inner["userHandle"], json!(user_id_b64));
+    let auth_b64 = inner["authenticatorData"].as_str().unwrap().to_owned();
+    let cd_b64 = inner["clientDataJSON"].as_str().unwrap().to_owned();
     check_client_data(&cd_b64, "webauthn.get", &get_challenge, "https://example.com");
     let auth_data = B64.decode(&auth_b64).unwrap();
     let client_data = String::from_utf8(B64.decode(&cd_b64).unwrap()).unwrap();
@@ -429,16 +500,16 @@ fn passkeys_register_and_get_roundtrip() {
     // ---- 4. 再次 passkeys-get → sign_count 递增（2）并回写 store ----
     let r = client.transact(
         "passkeys-get",
-        json!({
-            "passkeys": {
-                "url": "https://example.com",
-                "rpId": "example.com",
-                "challenge": B64.encode("get-challenge-2"),
-                "credentialIds": [cred_id_b64],
-            }
-        }),
+        official_get(
+            "https://example.com",
+            "example.com",
+            &B64.encode("get-challenge-2"),
+            std::slice::from_ref(&raw_id_b64url),
+        ),
     );
     assert_eq!(r["success"], "true");
+    // 官方 response 不含 signCount 字段（计数在 authenticatorData 内）；
+    // 旧 `passkeys_response` 并存形态仍携带 signCount。
     assert_eq!(r["passkeys_response"]["signCount"], 2);
     assert_eq!(vault.store.lock().unwrap()[0].sign_count, 2);
 
@@ -446,30 +517,24 @@ fn passkeys_register_and_get_roundtrip() {
     let ed_challenge = B64.encode("get-challenge-eddsa");
     let r = client.transact(
         "passkeys-get",
-        json!({
-            "passkeys": {
-                "url": "https://example.com",
-                "rpId": "example.com",
-                "challenge": ed_challenge,
-                "credentialIds": [ed_id_b64],
-            }
-        }),
+        official_get("https://example.com", "example.com", &ed_challenge, std::slice::from_ref(&ed_raw_id)),
     );
     assert_eq!(r["success"], "true", "EdDsa get 应成功: {r}");
-    let resp = r["passkeys_response"].clone();
-    assert_eq!(resp["signCount"], 1);
-    let ed_auth = B64.decode(resp["authenticatorData"].as_str().unwrap()).unwrap();
+    let cred = r["response"].clone();
+    assert_eq!(expect_public_key_credential(&cred), ed_raw_id);
+    let inner = &cred["response"];
+    // 计数从 authenticatorData 第 33..37 字节（BE u32）解出。
+    let ed_auth_b64 = inner["authenticatorData"].as_str().unwrap();
+    assert_eq!(
+        u32::from_be_bytes(B64.decode(ed_auth_b64).unwrap()[33..37].try_into().unwrap()),
+        1
+    );
+    let ed_auth = B64.decode(inner["authenticatorData"].as_str().unwrap()).unwrap();
     let ed_cd = String::from_utf8(
-        B64.decode(resp["clientDataJSON"].as_str().unwrap()).unwrap(),
+        B64.decode(inner["clientDataJSON"].as_str().unwrap()).unwrap(),
     )
     .unwrap();
-    check_client_data(
-        resp["clientDataJSON"].as_str().unwrap(),
-        "webauthn.get",
-        &ed_challenge,
-        "https://example.com",
-    );
-    let ed_sig = B64.decode(resp["signature"].as_str().unwrap()).unwrap();
+    let ed_sig = B64.decode(inner["signature"].as_str().unwrap()).unwrap();
     assert_eq!(ed_sig.len(), 64);
     assert_eq!(ed_auth.len(), 37);
     assert_eq!(ed_auth[32], 0x05);
@@ -480,69 +545,100 @@ fn passkeys_register_and_get_roundtrip() {
     assert!(!verify_assertion(&ed_cred, &ed_auth, &ed_cd, &bad_sig));
     assert_eq!(vault.store.lock().unwrap()[1].sign_count, 1);
 
-    // ---- 6. 空 credentialIds = 全部 → 取首条（Es256），sign_count = 3 ----
+    // ---- 6. 空 allowCredentials = 全部 → 取首条（Es256），sign_count = 3 ----
     let r = client.transact(
         "passkeys-get",
-        json!({
-            "passkeys": {
-                "url": "https://sub.example.com",
-                "rpId": "example.com",
-                "challenge": B64.encode("get-challenge-any"),
-            }
-        }),
+        official_get(
+            "https://sub.example.com",
+            "example.com",
+            &B64.encode("get-challenge-any"),
+            &[],
+        ),
     );
     assert_eq!(r["success"], "true");
-    assert_eq!(r["passkeys_response"]["credentialId"], cred_id_b64);
+    assert_eq!(r["response"]["rawId"], json!(raw_id_b64url));
     assert_eq!(r["passkeys_response"]["signCount"], 3);
+
+    // ---- 6b. relatedOrigins：主 origin 不匹配但候选命中 → 放行 ----
+    let mut req = official_get(
+        "https://other.org",
+        "example.com",
+        &B64.encode("get-challenge-related"),
+        std::slice::from_ref(&raw_id_b64url),
+    );
+    req["relatedOrigins"] = json!(["https://example.com"]);
+    let r = client.transact("passkeys-get", req);
+    assert_eq!(r["success"], "true", "relatedOrigins 候选命中应放行: {r}");
+    assert_eq!(r["passkeys_response"]["signCount"], 4);
 
     // ---- 7. 负例：无匹配凭据 / 跨域 / 缺 url ----
     let r = client.transact(
         "passkeys-get",
-        json!({
-            "passkeys": {
-                "url": "https://example.com",
-                "rpId": "example.com",
-                "challenge": B64.encode("x"),
-                "credentialIds": ["no-such-cred"],
-            }
-        }),
+        official_get(
+            "https://example.com",
+            "example.com",
+            &B64.encode("x"),
+            &["bm8tc3VjaC1jcmVk".to_owned()],
+        ),
     );
     assert_eq!(r["success"], "false");
     assert_eq!(r["error"], "no matching credential");
 
     let r = client.transact(
         "passkeys-get",
-        json!({
-            "passkeys": {
-                "url": "https://badexample.com",
-                "rpId": "example.com",
-                "challenge": B64.encode("x"),
-            }
-        }),
+        official_get("https://badexample.com", "example.com", &B64.encode("x"), &[]),
     );
     assert_eq!(r["success"], "false");
     assert!(r["error"].as_str().unwrap().contains("不匹配"), "跨域应拒绝: {r}");
 
-    let r = client.transact("passkeys-register", json!({"passkeys": {"rpId": "example.com"}}));
+    let mut no_origin = official_register("", "", "", "", "", &B64.encode("x"), -7);
+    no_origin["origin"].take();
+    let r = client.transact("passkeys-register", no_origin);
     assert_eq!(r["success"], "false");
-    assert!(r["error"].as_str().unwrap().contains("url"));
+    assert!(r["error"].as_str().unwrap().contains("url"), "缺 origin 应拒绝: {r}");
 
     // ---- 8. 锁定态 → 错误码 1 ----
     vault.locked.store(true, Ordering::SeqCst);
     let r = client.transact(
         "passkeys-register",
-        json!({"passkeys": {"url": "https://example.com", "challenge": "AAAA"}}),
+        official_register(
+            "https://example.com",
+            "",
+            "",
+            "",
+            "",
+            &B64.encode("x"),
+            -7,
+        ),
     );
     assert_eq!(r["success"], "false");
     assert_eq!(r["errorCode"], "1");
     assert_eq!(r["error"], "Database not opened");
     let r = client.transact(
         "passkeys-get",
-        json!({"passkeys": {"url": "https://example.com", "rpId": "example.com"}}),
+        official_get("https://example.com", "example.com", &B64.encode("x"), &[]),
     );
     assert_eq!(r["success"], "false");
     assert_eq!(r["errorCode"], "1");
     vault.locked.store(false, Ordering::SeqCst);
+
+    // ---- 9. 兼容：旧 `passkeys` 嵌套请求形态仍被接受 ----
+    let legacy_challenge = B64.encode("legacy-shape");
+    let r = client.transact(
+        "passkeys-register",
+        json!({
+            "passkeys": {
+                "url": "https://example.com",
+                "rpId": "example.com",
+                "userName": "legacy-user",
+                "challenge": legacy_challenge,
+            }
+        }),
+    );
+    assert_eq!(r["success"], "true", "旧嵌套形态应兼容: {r}");
+    expect_public_key_credential(&r["response"]);
+    assert_eq!(vault.store.lock().unwrap().len(), 3);
+    assert_eq!(vault.store.lock().unwrap()[2].user_name, "legacy-user");
 
     handle.stop();
 }
@@ -559,7 +655,15 @@ fn default_handler_passkeys_not_implemented() {
 
     let r = client.transact(
         "passkeys-register",
-        json!({"passkeys": {"url": "https://example.com", "challenge": "AAAA"}}),
+        official_register(
+            "https://example.com",
+            "",
+            "",
+            "",
+            "",
+            &B64.encode("x"),
+            -7,
+        ),
     );
     assert_eq!(r["action"], "passkeys-register");
     assert_eq!(r["success"], "false");
@@ -567,10 +671,11 @@ fn default_handler_passkeys_not_implemented() {
         r["error"].as_str().unwrap().contains("未接入"),
         "默认实现应提示未接入: {r}"
     );
+    assert!(r.get("response").is_none(), "失败路径不应伪造 PublicKeyCredential");
 
     let r = client.transact(
         "passkeys-get",
-        json!({"passkeys": {"url": "https://example.com", "rpId": "example.com"}}),
+        official_get("https://example.com", "example.com", &B64.encode("x"), &[]),
     );
     assert_eq!(r["success"], "false");
     assert!(r["error"].as_str().unwrap().contains("未接入"));

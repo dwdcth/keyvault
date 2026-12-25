@@ -403,6 +403,7 @@ mod tests {
             "publicKey": base64::engine::general_purpose::STANDARD
                 .encode([0_u8; 32]),
             "clientID": "test",
+            "nonce": base64::engine::general_purpose::STANDARD.encode([0_u8; 24]),
         })
         .to_string();
         write_frame(&mut stream, &frame).unwrap();
@@ -453,6 +454,7 @@ mod tests {
                 "action": "change-public-keys",
                 "publicKey": base64::engine::general_purpose::STANDARD.encode([0_u8; 32]),
                 "clientID": "x",
+                "nonce": base64::engine::general_purpose::STANDARD.encode([1_u8; 24]),
             })
             .to_string();
             write_frame(stream, &frame).unwrap();
@@ -462,6 +464,7 @@ mod tests {
         // 第三个连接：被拒（读到 EOF——服务端干净关闭；或对端重置 RST——
         // 服务端未读缓冲数据即 drop 流）。两种都是拒收信号。
         let mut c3 = UnixStream::connect(&socket).unwrap();
+        // 2.7.10：拒收路径不依赖 nonce 合法性（帧本身即被拒）。
         let frame = json!({"action": "change-public-keys"}).to_string();
         write_frame(&mut c3, &frame).unwrap();
         let mut buf = [0_u8; 64];
@@ -479,6 +482,7 @@ mod tests {
             "action": "change-public-keys",
             "publicKey": base64::engine::general_purpose::STANDARD.encode([0_u8; 32]),
             "clientID": "y",
+            "nonce": base64::engine::general_purpose::STANDARD.encode([2_u8; 24]),
         })
         .to_string();
         write_frame(&mut c4, &frame).unwrap();
@@ -511,6 +515,7 @@ mod tests {
             "action": "change-public-keys",
             "publicKey": base64::engine::general_purpose::STANDARD.encode([0_u8; 32]),
             "clientID": "z",
+            "nonce": base64::engine::general_purpose::STANDARD.encode([3_u8; 24]),
         })
         .to_string();
         write_frame(&mut ok, &frame).unwrap();

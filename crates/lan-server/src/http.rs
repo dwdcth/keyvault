@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use crate::{ItemDetail, ItemSummary, LanConfig, LanShared, VaultBackend};
+use crate::{ItemSummary, LanConfig, LanShared, VaultBackend};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_CSS: &str = include_str!("../assets/app.css");
@@ -53,6 +53,22 @@ pub(crate) fn base_router() -> Router<ConnState> {
 // 响应助手（统一 no-store，绝不设 CORS 头）
 // ---------------------------------------------------------------------------
 
+/// Wave 8 P0-12 安全响应头（防嗅探 MIME / 点击劫持 / 内容注入）：
+/// `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`、
+/// `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`。
+fn apply_security_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+}
+
 /// JSON 成功响应（no-store）。
 fn api_json<T: Serialize + ?Sized>(status: StatusCode, val: &T) -> Response {
     let mut resp = Response::new(axum::body::Body::from(serde_json::to_vec(val).unwrap_or_default()));
@@ -65,6 +81,7 @@ fn api_json<T: Serialize + ?Sized>(status: StatusCode, val: &T) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    apply_security_headers(&mut resp);
     resp
 }
 
@@ -84,6 +101,7 @@ fn static_resp(body: &'static str, ctype: &'static str) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
+    apply_security_headers(&mut resp);
     resp
 }
 
@@ -277,28 +295,39 @@ async fn item_totp(
     }
 }
 
+/// lan 侧密码生成长度上限（Wave 8 P0-12：比 core 的 1024 更紧——
+/// 局域网共享场景 128 已远超合理密码长度，同时天然限制响应体放大）。
+const MAX_GENERATE_LEN: usize = 128;
+
+/// 生成参数长度校验（`1..=128`；纯函数便于单测）。
+fn validate_generate_length(length: usize) -> Result<(), &'static str> {
+    if length == 0 || length > MAX_GENERATE_LEN {
+        return Err("密码长度必须在 1..=128");
+    }
+    Ok(())
+}
+
 async fn generate(State(st): State<ConnState>, _auth: Authed, body: Bytes) -> Response {
     let params: crate::GenerateParams = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => return api_error(StatusCode::BAD_REQUEST, "请求体格式错误"),
     };
+    if let Err(msg) = validate_generate_length(params.length) {
+        return api_error(StatusCode::BAD_REQUEST, msg);
+    }
     match st.backend.generate(&params) {
         Ok(value) => api_json(StatusCode::OK, &serde_json::json!({ "value": value })),
         Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
     }
 }
 
-/// `GET /api/export`：全量条目 JSON（逐条 `backend.get`）；`read_only` **或**
-/// `hide_export` → 403。
+/// `GET /api/export`：批量 `export_all` 单次取全（Wave 8 P0-12：消除
+/// 「逐条 get」的 N+1 锁往返）；`read_only` **或** `hide_export` → 403。
 async fn export(State(st): State<ConnState>, auth: Authed) -> Response {
     if auth.device.read_only || auth.device.hide_export {
         return api_error(StatusCode::FORBIDDEN, "无导出权限");
     }
-    let summaries = st.backend.list("", usize::MAX);
-    let items: Vec<ItemDetail> = summaries
-        .iter()
-        .filter_map(|s| st.backend.get(&s.id))
-        .collect();
+    let items = st.backend.export_all();
     api_json(StatusCode::OK, &items)
 }
 
@@ -312,5 +341,100 @@ async fn logout(State(st): State<ConnState>, auth: Authed) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
+    apply_security_headers(&mut resp);
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ItemDetail, TotpNow};
+
+    /// P0-12：生成长度上限 1..=128（0 与 129 拒绝；1 与 128 放行）。
+    #[test]
+    fn generate_length_bounds() {
+        assert_eq!(validate_generate_length(0), Err("密码长度必须在 1..=128"));
+        assert_eq!(validate_generate_length(MAX_GENERATE_LEN + 1), Err("密码长度必须在 1..=128"));
+        assert_eq!(validate_generate_length(usize::MAX), Err("密码长度必须在 1..=128"));
+        assert!(validate_generate_length(1).is_ok());
+        assert!(validate_generate_length(64).is_ok());
+        assert!(validate_generate_length(MAX_GENERATE_LEN).is_ok());
+    }
+
+    /// P0-12：JSON 与静态响应都携带三个安全头 + no-store。
+    #[test]
+    fn security_headers_present_on_all_response_kinds() {
+        let required = [
+            ("content-security-policy", "default-src 'none'; frame-ancestors 'none'"),
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+        ];
+        for resp in [
+            api_json(StatusCode::OK, &serde_json::json!({ "value": "x" })),
+            api_error(StatusCode::FORBIDDEN, "无导出权限"),
+            static_resp("<html></html>", "text/html; charset=utf-8"),
+        ] {
+            for (name, expect) in required {
+                let got = resp
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                assert_eq!(got, expect, "响应应带 {name}: {expect}");
+            }
+            assert_eq!(
+                resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        }
+    }
+
+    /// P0-12：`VaultBackend::export_all` 默认实现 = list + get 全量收集
+    ///（覆盖单遍实现的 daemon 走自己的路径，见 daemon 侧测试）。
+    #[test]
+    fn export_all_default_collects_every_item() {
+        struct FakeBackend(Vec<ItemDetail>);
+        impl crate::VaultBackend for FakeBackend {
+            fn list(&self, _query: &str, _limit: usize) -> Vec<ItemSummary> {
+                self.0
+                    .iter()
+                    .map(|d| ItemSummary {
+                        id: d.id.clone(),
+                        name: d.name.clone(),
+                        username: d.username.clone(),
+                        url: d.url.clone(),
+                        has_totp: d.totp_uri.is_some(),
+                        favorite: false,
+                    })
+                    .collect()
+            }
+            fn get(&self, id: &str) -> Option<ItemDetail> {
+                self.0.iter().find(|d| d.id == id).cloned()
+            }
+            fn totp(&self, _id: &str) -> Option<TotpNow> {
+                None
+            }
+            fn generate(&self, _params: &crate::GenerateParams) -> Result<String, String> {
+                Ok("pw".to_owned())
+            }
+        }
+        let details: Vec<ItemDetail> = (0..5)
+            .map(|i| ItemDetail {
+                id: format!("item-{i}"),
+                name: format!("条目{i}"),
+                username: format!("user{i}"),
+                password: format!("pw{i}"),
+                url: Some(format!("https://example.com/{i}")),
+                notes: String::new(),
+                totp_uri: None,
+                tags: vec![],
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            })
+            .collect();
+        let backend = FakeBackend(details);
+        // 单次调用取全（数量与 id 全集一致）。
+        let exported = crate::VaultBackend::export_all(&backend);
+        assert_eq!(exported.len(), 5, "应一次取全 5 条: {exported:?}");
+        assert!(exported.iter().all(|d| d.id.starts_with("item-")));
+    }
 }

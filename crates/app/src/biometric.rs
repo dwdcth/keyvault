@@ -12,7 +12,7 @@
 //! - Windows：`UserConsentVerifier`（Windows Hello），复用 `windows 0.62`；
 //! - Linux：调用 `fprintd-list` / `fprintd-verify` 子进程（零 `libdbus` 动态库依赖）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::app::{KeyVaultApp, ToastTone};
@@ -39,16 +39,28 @@ struct BioState {
     available: Option<bool>,
     /// 系统密钥环是否存有凭据的缓存（按路径记录，避免锁定页每帧读 Keychain）。
     stored_cache: Option<(std::path::PathBuf, bool)>,
+    /// 后台缓存刷新在途的路径（防缓存未命中期间每帧重复开线程）。
+    refresh_pending: Option<PathBuf>,
 }
 
 static STATE: Mutex<BioState> = Mutex::new(BioState {
     busy: false,
     available: None,
     stored_cache: None,
+    refresh_pending: None,
 });
+
+/// 缓存未命中异步刷新用的总线（`set_bus` 在 `App::update` 总线就绪后登记；
+/// `None` 时退化为同步查询——例如无 UI 的测试环境）。
+static BUS: Mutex<Option<UiBus>> = Mutex::new(None);
 
 fn lock_state() -> std::sync::MutexGuard<'static, BioState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 登记消息总线（app_run.rs 在 UiBus 初始化后调用一次）。
+pub fn set_bus(bus: &UiBus) {
+    *BUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(bus.clone());
 }
 
 /// 当前平台的生物识别方式名称（用于 UI 文案与 Toast）。
@@ -100,6 +112,10 @@ pub fn reprobe_availability_async(bus: &UiBus) {
 }
 
 /// 带路径缓存的凭据存在性查询（锁定页避免每帧查询 OS Keychain）。
+///
+/// Wave 8：缓存未命中**立即返回 `false`**（绝不在 UI 线程同步做 D-Bus /
+/// Keychain IO），同时经登记的 UiBus 起后台线程刷新缓存——结果写回
+/// `stored_cache` 后，用户下一次输入 / 交互触发的重绘帧自然看到新值。
 pub fn has_stored_cached(vault_path: &Path) -> bool {
     {
         let st = lock_state();
@@ -109,13 +125,45 @@ pub fn has_stored_cached(vault_path: &Path) -> bool {
             return *stored;
         }
     }
-    refresh_stored_cache(vault_path)
+    // 未命中：异步刷新（在途去重；无总线时退化为同步查询）。
+    let bus = BUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match bus {
+        Some(bus) => {
+            let path = vault_path.to_path_buf();
+            let already = {
+                let mut st = lock_state();
+                if st.refresh_pending.as_ref() == Some(&path) {
+                    true
+                } else {
+                    st.refresh_pending = Some(path.clone());
+                    false
+                }
+            };
+            if !already {
+                bus.spawn(move |_bus| {
+                    let stored = keyring_unlock::has_stored(&path);
+                    let mut st = lock_state();
+                    st.stored_cache = Some((path.clone(), stored));
+                    if st.refresh_pending.as_ref() == Some(&path) {
+                        st.refresh_pending = None;
+                    }
+                });
+            }
+            false
+        }
+        None => refresh_stored_cache(vault_path),
+    }
 }
 
-/// 强制刷新凭据存在性缓存（启用 / 禁用 / 清除 / 切库时调用）。
+/// 强制刷新凭据存在性缓存（启用 / 禁用 / 清除 / 切库时调用；
+/// 顺带清掉同路径的后台刷新在途标志）。
 pub fn refresh_stored_cache(vault_path: &Path) -> bool {
     let stored = keyring_unlock::has_stored(vault_path);
-    lock_state().stored_cache = Some((vault_path.to_path_buf(), stored));
+    let mut st = lock_state();
+    st.stored_cache = Some((vault_path.to_path_buf(), stored));
+    if st.refresh_pending.as_ref().is_some_and(|p| p == vault_path) {
+        st.refresh_pending = None;
+    }
     stored
 }
 
@@ -173,11 +221,14 @@ pub fn on_done(app: &mut KeyVaultApp, purpose: BioPurpose, result: Result<(), St
             app.lock_error = Some(format!("{provider} 验证未通过：{msg}"));
         }
         (BioPurpose::Enable, Ok(())) => {
-            let Some(password) = app.master_password.as_ref().map(|p| p.as_str().to_owned()) else {
+            // 口令经 `SecretString` 承载（ZeroizeOnDrop，等价 `Zeroizing`
+            // 的擦除语义；app crate 不能直接依赖 zeroize，见 Cargo.toml 边界）
+            // ——不再落到裸 `String`。
+            let Some(password) = app.master_password.clone() else {
                 app.toast_err("启用失败", "主密码不可用（请先解锁保险库）");
                 return;
             };
-            match keyring_unlock::store(&app.vault_path, &password) {
+            match keyring_unlock::store(&app.vault_path, password.as_str()) {
                 Ok(()) => {
                     app.cfg.biometric_unlock = true;
                     app.save_cfg();
@@ -266,19 +317,33 @@ mod macos {
     use block2::RcBlock;
     use objc2::msg_send;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::runtime::{AnyObject, Bool};
     use objc2_foundation::{NSError, NSString};
 
     #[link(name = "LocalAuthentication", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        /// `LAContext` 的 Objective-C 类符号（链接器为类对象生成的导出）。
+        ///
+        /// Wave 8 链接修复：**直接引用**该符号（而非空 extern 块 + 运行时
+        /// `AnyClass::get` 查找）——空块没有任何符号引用时，`-Wl,-dead_strip_dylibs`
+        /// 会剔除 `LocalAuthentication.framework` 的 `LC_LOAD_DYLIB` 条目，
+        /// 导致运行时类查找失败、Touch ID 静默不可用。引用 `OBJC_CLASS_$_…`
+        /// 后该 framework 因提供此符号而被保留。
+        ///
+        /// 注：`AnyClass` 为 `#[repr(C)]` 不透明类型，extern static 声明
+        /// 与 `objc` crate 的 `Class` 惯用法同构；本机为 Linux，此代码
+        /// 仅经源码审阅验证（无法本地编译 macOS 目标）。
+        #[link_name = "OBJC_CLASS_$_LAContext"]
+        static LA_CONTEXT_CLASS: objc2::runtime::AnyClass;
+    }
 
     /// `LAPolicyDeviceOwnerAuthenticationWithBiometrics`（仅生物识别）。
     const POLICY_BIOMETRICS: isize = 1;
 
     fn new_la_context() -> Option<Retained<AnyObject>> {
-        let cls = AnyClass::get(c"LAContext")?;
-        // SAFETY: LAContext `+new` returns an owned instance when LocalAuthentication is linked.
-        let ctx: Option<Retained<AnyObject>> = unsafe { msg_send![cls, new] };
+        // SAFETY: LAContext 类符号由已链接的 LocalAuthentication.framework
+        // 直接提供；`+new` 返回持有引用的新实例（失败为 null → None）。
+        let ctx: Option<Retained<AnyObject>> = unsafe { msg_send![&LA_CONTEXT_CLASS, new] };
         ctx
     }
 
@@ -436,7 +501,13 @@ mod linux_impl {
         if user.is_empty() {
             return false;
         }
-        let Ok(out) = Command::new(list_bin).arg(&user).output() else {
+        // LC_ALL=C：输出解析（"Finger" / "no fingers enrolled"）依赖英文
+        // 文案，本地化环境下会误判（Wave 8 P2）。
+        let Ok(out) = Command::new(list_bin)
+            .arg(&user)
+            .env("LC_ALL", "C")
+            .output()
+        else {
             return false;
         };
         if !out.status.success() {
@@ -455,6 +526,7 @@ mod linux_impl {
         }
 
         let mut child = Command::new(verify_bin)
+            .env("LC_ALL", "C")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -525,5 +597,18 @@ mod tests {
         assert_eq!(available_state(), Some(true));
         set_availability(false);
         assert_eq!(available_state(), Some(false));
+    }
+
+    /// 缓存命中路径直接返回缓存值（不触发任何 keyring IO）。
+    #[test]
+    fn stored_cache_hit_returns_cached_value() {
+        let path = std::path::PathBuf::from("/tmp/keyvault-bio-test-cache.kvlt");
+        lock_state().stored_cache = Some((path.clone(), true));
+        assert!(has_stored_cached(&path));
+        lock_state().stored_cache = Some((path.clone(), false));
+        assert!(!has_stored_cached(&path));
+        // 清场，避免污染其它并行测试。
+        lock_state().stored_cache = None;
+        lock_state().refresh_pending = None;
     }
 }

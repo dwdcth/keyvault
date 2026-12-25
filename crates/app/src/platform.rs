@@ -6,6 +6,9 @@
 //! `~/.local/share/applications/keyvault.desktop` 完全一致，否则 Portal 热键注册
 //! 返回 `Rejected`。
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
 use cpui::Bitmap;
 use cpui_desktop::{TrayItem, TrayMenu};
 
@@ -293,44 +296,104 @@ pub fn build_tray_menu(locked: bool, close_to_tray: bool) -> TrayMenu {
         .item(TrayItem::new("quit", "退出 KeyVault"))
 }
 
+/// 剪贴板持久单例（Wave 8）：Wayland data-control 连接只建立一次复用——
+/// 此前每次复制 / 清空都 `Clipboard::new()`，在连接异常的环境里每帧
+/// 构造失败还会反复重建。失败时丢弃实例，下次调用再试。
+static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+/// 取剪贴板单例锁（中毒恢复：剪贴板不值得拖垮调用方）。
+fn lock_clipboard() -> std::sync::MutexGuard<'static, Option<arboard::Clipboard>> {
+    CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 同步写剪贴板文本（Wayland data-control，arboard）。
 pub fn copy_text(text: &str) -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
-        .is_ok()
+    let mut guard = lock_clipboard();
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    match guard.as_mut() {
+        Some(clipboard) => {
+            let ok = clipboard.set_text(text.to_owned()).is_ok();
+            if !ok {
+                *guard = None; // 会话失效：下次调用重建连接。
+            }
+            ok
+        }
+        None => false,
+    }
 }
 
 /// 清空剪贴板（Wayland data-control 下写入空串即清空）。
 pub fn clear_clipboard() {
-    let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(String::new()));
+    let mut guard = lock_clipboard();
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    if let Some(clipboard) = guard.as_mut()
+        && clipboard.set_text(String::new()).is_err() {
+            *guard = None;
+        }
 }
 
-/// 探测外部工具：`PATH` + 常见安装目录中可执行文件的存在性，返回首个命中路径。
+/// 探测外部工具：`PATH`（经 `std::env::split_paths`，平台分隔符正确）+
+/// 常见安装目录中的**可执行文件**，返回首个命中路径。
+///
+/// Wave 8 跨平台修正：家目录优先 `USERPROFILE`（Windows）回退 `HOME`；
+/// Unix 候选必须带任一可执行位（`0o111`），普通文件不再误判为可执行。
 pub fn probe_tool(names: &[&str]) -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let search_dirs = [
-        format!("{home}/.cargo/bin"),
-        format!("{home}/.local/bin"),
-        "/usr/local/bin".to_owned(),
-        "/usr/bin".to_owned(),
-        "/bin".to_owned(),
-        format!("{home}/.nvm/versions/node/current/bin"),
-    ];
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    let mut dirs: Vec<String> = path_var.split(':').map(str::to_owned).collect();
-    dirs.extend(search_dirs);
+    probe_in_dirs(&probe_search_dirs(), names)
+}
+
+/// 组装搜索目录：`PATH` 各项 + 家目录下的常见安装位 + 系统目录。
+fn probe_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        for sub in [".cargo/bin", ".local/bin", ".nvm/versions/node/current/bin"] {
+            dirs.push(home.join(sub));
+        }
+    }
+    for system in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        dirs.push(PathBuf::from(system));
+    }
+    dirs
+}
+
+/// 在给定目录列表中探测可执行文件（纯函数：目录列表显式传入，可单测）。
+fn probe_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<String> {
     for dir in dirs {
-        if dir.is_empty() {
+        if dir.as_os_str().is_empty() {
             continue;
         }
         for name in names {
-            let candidate = std::path::Path::new(&dir).join(name);
-            if candidate.is_file() {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
                 return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
     None
+}
+
+/// Unix：存在且带任一可执行位（owner / group / other 任一 `x`）。
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+/// 非 Unix：可执行性由文件存在性近似（Windows 无 Unix 权限位）。
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// 校验工具路径：存在且为可执行文件。
@@ -348,4 +411,76 @@ pub fn notify(notifications: &cpui_notify::Notifications, title: &str, body: &st
         format!("keyvault-{title}"),
         Notification::new(title).body(body),
     );
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// probe_in_dirs 纯逻辑：可执行文件命中 / 非可执行跳过 / 顺序优先。
+    #[test]
+    fn probe_in_dirs_executable_detection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("mytool");
+        std::fs::write(&tool, b"#!/bin/sh\n").expect("写工具文件");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        // 目录列表显式传入（不碰 PATH，测试可重复）。
+        let dirs = vec![dir.path().to_path_buf()];
+        assert_eq!(
+            probe_in_dirs(&dirs, &["mytool"]),
+            Some(tool.to_string_lossy().into_owned())
+        );
+        // 未列出的名字 → None。
+        assert_eq!(probe_in_dirs(&dirs, &["other-tool"]), None);
+        // 空目录列表 → None。
+        assert_eq!(probe_in_dirs(&[], &["mytool"]), None);
+
+        // Unix：去掉全部可执行位 → 不再命中（普通文件不算可执行）。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            assert_eq!(probe_in_dirs(&dirs, &["mytool"]), None, "无 exec 位不得命中");
+            // 部分可执行位（仅 owner）也命中。
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 700");
+            assert!(probe_in_dirs(&dirs, &["mytool"]).is_some());
+        }
+
+        // 多目录顺序：首目录优先。
+        let dir2 = tempfile::tempdir().expect("tempdir 2");
+        let tool2 = dir2.path().join("mytool");
+        std::fs::write(&tool2, b"#!/bin/sh\n").expect("写工具文件 2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool2, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755 (2)");
+        }
+        assert_eq!(
+            probe_in_dirs(&[dir2.path().to_path_buf(), dir.path().to_path_buf()], &["mytool"])
+                .as_deref(),
+            Some(tool2.to_string_lossy().into_owned().as_str())
+        );
+    }
+
+    /// 搜索目录组装：系统目录必在，家目录附加位在（HOME 存在的平台上）。
+    #[test]
+    fn probe_search_dirs_contains_system_bins() {
+        let dirs = probe_search_dirs();
+        #[cfg(unix)]
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+        #[cfg(unix)]
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(
+                dirs.contains(&PathBuf::from(&home).join(".cargo/bin")),
+                "家目录 .cargo/bin 应在搜索列表"
+            );
+        }
+    }
 }

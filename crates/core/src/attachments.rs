@@ -104,7 +104,7 @@ pub fn upload(
     let dir = attachments_dir(vault_path);
     std::fs::create_dir_all(&dir)?;
     let id = Vault::new_uuid();
-    let sealed = crypto::seal(key, data);
+    let sealed = crypto::seal(key, data)?;
     write_sealed(&dir.join(&id), &sealed)?;
     Ok(AttachmentMeta {
         id,

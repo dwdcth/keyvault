@@ -142,7 +142,7 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 Some(false) => app.toast_ok("已保留本地版本", "该条目无云端映射，纯本地保留"),
                 None => app.toast_err("决策失败", "保险库未解锁"),
             }
-            resolve_front(app);
+            resolve_front(app, ui);
         }
         // 采用远端：本地字段 ← 远端覆盖（保留本地 ID / 创建时间）。
         if take_remote {
@@ -157,7 +157,7 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 None => app.toast_err("决策失败", "保险库未解锁"),
             }
-            resolve_front(app);
+            resolve_front(app, ui);
         }
         // 保留两者：原条目采用远端 + 本地内容另存副本。
         if keep_both {
@@ -175,12 +175,14 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 None => app.toast_err("保留两者失败", "原条目已不存在，无法另存本地副本"),
             }
-            resolve_front(app);
+            resolve_front(app, ui);
         }
     });
     // Esc / 遮罩关闭：延后处理（多条时队首移到队尾；单条时收起弹窗，
-    // 队列保留、下次同步重新提示）。
+    // 队列保留、下次同步重新提示）。Wave 8：advance / dismiss 都复位
+    // `conflict_reveal`——下一条（或下次重新打开）不得带着明文揭示态。
     if ui.dialog_dismissed("sync_conflict") {
+        reset_reveal(ui);
         if app.sync_conflicts.queue.len() > 1 {
             if let Some(deferred) = app.sync_conflicts.queue.pop_front() {
                 app.sync_conflicts.queue.push_back(deferred);
@@ -193,11 +195,19 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
+/// 复位冲突弹窗的密码明文揭示态（决策推进 / 关闭时调用）。
+fn reset_reveal(ui: &mut Ui<'_>) {
+    ui.local_mut("conflict_reveal", || false, |v| *v = false);
+}
+
 /// 解决队首冲突后的收尾：出队 + 落盘 + 体检刷新（队列空则收起弹窗）。
-fn resolve_front(app: &mut KeyVaultApp) {
-    let _ = app.save_vault();
+fn resolve_front(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    if let Err(e) = app.save_vault() {
+        app.toast_err("保存失败", e.to_string());
+    }
     app.refresh_watchtower();
     app.sync_conflicts.queue.pop_front();
+    reset_reveal(ui);
     if app.sync_conflicts.queue.is_empty() {
         // 弹窗下一帧不再声明即自动关闭（与 `modals_browser` 同一模式）。
         app.sync_conflicts.open = false;
@@ -293,16 +303,18 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .w_fill();
             });
             let pw_empty = password.is_empty();
+            // Wave 8：云端动作进行中禁用（cloud_busy 门控，防并发会话）。
+            let busy = app.cloud_busy;
             let mut cancel = false;
             let mut go = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
                 cancel = ui.button("取消").outline().small().clicked();
                 go = ui
-                    .button("开始同步")
+                    .button(if busy { "同步中…" } else { "开始同步" })
                     .primary()
                     .small()
                     .icon(IconName::Refresh)
-                    .disabled(pw_empty)
+                    .disabled(pw_empty || busy)
                     .clicked();
             });
             // 写回局部存储（弹窗生命周期内持久；用后即弃，写回用克隆保留所有权）。

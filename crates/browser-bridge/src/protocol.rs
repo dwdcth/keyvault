@@ -80,8 +80,25 @@ pub struct InnerMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// 服务端临时公钥（`change-public-keys` 响应，base64 32 字节）。
+    ///
+    /// Wave 8（2.7.10 官方线）：passkeys 请求复用同名 `publicKey` 键承载
+    /// PublicKeyCredentialCreationOptions / RequestOptions **JSON 对象**，
+    /// 故内层统一放宽为 [`serde_json::Value`]（字符串形态照常兼容）。
     #[serde(rename = "publicKey", default, skip_serializing_if = "Option::is_none")]
-    pub public_key: Option<String>,
+    pub public_key: Option<serde_json::Value>,
+    /// passkeys 官方线（2.7.10）请求：顶层 `origin`（页面 origin）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// passkeys 官方线：`relatedOrigins`（跨 origin 凭据匹配候选）。
+    #[serde(rename = "relatedOrigins", default, skip_serializing_if = "Option::is_none")]
+    pub related_origins: Option<Vec<String>>,
+    /// passkeys 官方线：`groupName`（条目分组名；仅接受，不参与匹配）。
+    #[serde(rename = "groupName", default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// passkeys 官方线响应：顶层 `response`（内嵌 `PublicKeyCredential`，
+    /// 见 `passkeys::public_key_credential_json`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
     /// `get-logins` 响应：命中条数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
@@ -147,6 +164,9 @@ pub struct LoginEntry {
     /// 自定义字符串字段（KeePassXC 形态：`{"Key": k, "Value": v}` 数组）。
     #[serde(rename = "stringFields", default, skip_serializing_if = "Vec::is_empty")]
     pub string_fields: Vec<StringField>,
+    /// 2.7.10：条目是否已过期（协议原文为字符串 `"true"`；仅过期时序列化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<String>,
 }
 
 /// 自定义字符串字段（协议原文大写键名）。

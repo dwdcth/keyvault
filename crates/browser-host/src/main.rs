@@ -89,8 +89,12 @@ enum Action {
 
 /// 解析命令行参数（不含 argv[0]）为动作；纯函数便于内联测试。
 ///
-/// 规则：从左到右扫描，模式标志**后写覆盖先写**；遇到无法识别的参数
-/// 立即以 [`Action::Unknown`] 返回。
+/// 规则（Wave 8 P1-2，对齐浏览器实际拉起方式）：
+/// - 从左到右扫描，模式标志**后写覆盖先写**；
+/// - **非 flag 位置参数直接忽略**（Chromium 以 `chrome-extension://…/`
+///   作为 origin 参数拉起宿主，Firefox 传扩展 ID 等，均非本程序的输入）；
+/// - 以 `-` 开头的未知 flag 仍按 [`Action::Unknown`] 报错（打错字的
+///   `--instal` 不应静默降级为代理模式）。
 fn parse_args(args: &[String]) -> Action {
     let mut action = Action::Proxy;
     for arg in args {
@@ -99,6 +103,8 @@ fn parse_args(args: &[String]) -> Action {
             "--uninstall" => action = Action::Uninstall,
             "--status" => action = Action::Status,
             "--help" | "-h" => action = Action::Help,
+            // 非 flag（不以 `-` 开头）：浏览器注入的位置参数，忽略。
+            positional if !positional.starts_with('-') => {}
             unknown => return Action::Unknown(unknown.to_string()),
         }
     }
@@ -190,6 +196,7 @@ fn kind_label(kind: BrowserKind) -> &'static str {
         BrowserKind::Edge => "Edge",
         BrowserKind::Brave => "Brave",
         BrowserKind::Firefox => "Firefox",
+        BrowserKind::Vivaldi => "Vivaldi",
     }
 }
 
@@ -435,10 +442,54 @@ mod tests {
             parse_args(&owned(&["--bogus"])),
             Action::Unknown("--bogus".to_string())
         );
-        // 已识别标志后面的多余参数同样按未知处理。
+        // 单横线非 `-h` 的 flag 同样按未知处理。
         assert_eq!(
-            parse_args(&owned(&["--install", "extra"])),
-            Action::Unknown("extra".to_string())
+            parse_args(&owned(&["-x"])),
+            Action::Unknown("-x".to_string())
+        );
+    }
+
+    /// P1-2：浏览器注入的非 flag 位置参数被忽略（Chromium 传
+    /// `chrome-extension://…/` origin；Firefox 传扩展 ID），
+    /// 未知 `--flag` 仍报错。
+    #[test]
+    fn parse_args_ignores_browser_positional_arguments() {
+        // Chromium 形态：chrome-extension:// origin。
+        assert_eq!(
+            parse_args(&owned(&[
+                "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/"
+            ])),
+            Action::Proxy
+        );
+        // Firefox 形态：扩展 ID。
+        assert_eq!(
+            parse_args(&owned(&["keepassxc-browser@keepassxc.org"])),
+            Action::Proxy
+        );
+        // 位置参数与模式标志混合：标志生效，位置参数不干扰。
+        assert_eq!(
+            parse_args(&owned(&[
+                "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/",
+                "--status"
+            ])),
+            Action::Status
+        );
+        assert_eq!(
+            parse_args(&owned(&[
+                "--install",
+                "keepassxc-browser@keepassxc.org"
+            ])),
+            Action::Install
+        );
+        // 多个位置参数全部忽略。
+        assert_eq!(
+            parse_args(&owned(&["chrome-extension://a/", "extra-origin", "third"])),
+            Action::Proxy
+        );
+        // 对照：未知 flag 仍然报错（不因位置参数规则而放宽）。
+        assert_eq!(
+            parse_args(&owned(&["chrome-extension://a/", "--bogus"])),
+            Action::Unknown("--bogus".to_string())
         );
     }
 
@@ -459,9 +510,10 @@ mod tests {
         assert_eq!(kind_label(BrowserKind::Edge), "Edge");
         assert_eq!(kind_label(BrowserKind::Brave), "Brave");
         assert_eq!(kind_label(BrowserKind::Firefox), "Firefox");
+        assert_eq!(kind_label(BrowserKind::Vivaldi), "Vivaldi");
         // 受支持浏览器的标签与契约的 ALL_KINDS 顺序一致。
         let labels: Vec<&str> = ALL_KINDS.iter().map(|k| kind_label(*k)).collect();
-        assert_eq!(labels, ["Chrome", "Chromium", "Edge", "Brave", "Firefox"]);
+        assert_eq!(labels, ["Chrome", "Chromium", "Edge", "Brave", "Firefox", "Vivaldi"]);
     }
 
     // ---- 帧编解码往返（只依赖已冻结的 protocol.rs，可独立运行） ----

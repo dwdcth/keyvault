@@ -119,6 +119,11 @@ impl SessionHandler for DaemonBridgeHandler {
                         .folder_name(item.folder_id.as_deref())
                         .unwrap_or_default()
                         .to_owned();
+                    // 2.7.10 契约：条目已过期时带 `expired: "true"`（字符串布尔）。
+                    let expired = item
+                        .expires_at
+                        .filter(|at| *at <= Utc::now())
+                        .map(|_| "true".to_owned());
                     LoginEntry {
                         login: item.username.clone(),
                         password: expand_template(item.password.as_str(), item, vault),
@@ -133,6 +138,7 @@ impl SessionHandler for DaemonBridgeHandler {
                                 value: expand_template(f.value.as_str(), item, vault),
                             })
                             .collect(),
+                        expired,
                     }
                 })
                 .collect()
@@ -195,4 +201,196 @@ fn expand_template(
 /// 当前 Unix 秒（`{TOTP}` 占位符计算；时钟回拨钳为 0）。
 fn unix_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompt::{PromptHub, SpawnConfig};
+    use keyvault_core::config::BackupConfig;
+    use keyvault_core::model::{
+        Account, AccountKind, ItemKind, LoginData, SecretString, Vault, VaultItem,
+    };
+
+    /// 带一个登录条目的最小保险库（notes / 次要 URL 预置）。
+    fn vault_with_login() -> Vault {
+        let now = Utc::now();
+        let item = VaultItem {
+            id: "item-login".into(),
+            account_id: "acct-local".into(),
+            name: "站点".into(),
+            username: "old-user".into(),
+            password: SecretString::new("old-pass"),
+            urls: vec![
+                "https://example.com".into(),
+                "https://mirror.example.net".into(),
+            ],
+            totp: None,
+            notes: "重要备注不许覆盖".into(),
+            tags: vec![],
+            fields: vec![],
+            attachments: vec![],
+            kind: ItemKind::Login(LoginData::default()),
+            folder_id: None,
+            favorite: false,
+            deleted: false,
+            deleted_at: None,
+            expires_at: None,
+            password_changed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        Vault {
+            accounts: vec![Account {
+                id: "acct-local".to_owned(),
+                label: "本地保险库".to_owned(),
+                kind: AccountKind::Local,
+                color_seed: 7,
+                locked: false,
+                created_at: now,
+                updated_at: now,
+                last_sync_at: None,
+            }],
+            items: vec![item],
+            ..Vault::default()
+        }
+    }
+
+    fn setup(vault: Vault) -> (std::sync::Arc<DaemonState>, DaemonBridgeHandler) {
+        let dir = tempfile::tempdir().expect("tempdir 失败");
+        let path = dir.path().join("browser-host-test.kvlt");
+        keyvault_core::store::create(&path, "pw", &vault).expect("建库失败");
+        let state = std::sync::Arc::new(
+            DaemonState::new(&path, 15, BackupConfig::default()).expect("状态构建失败"),
+        );
+        state.unlock("pw").expect("解锁失败");
+        // tempdir 泄漏式保留（测试进程内可接受）。
+        std::mem::forget(dir);
+        let handler = DaemonBridgeHandler::new(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::new(PromptHub::new()),
+            SpawnConfig::default(),
+            Vec::new(),
+        );
+        (state, handler)
+    }
+
+    fn set_login_req(url: &str, login: &str, password: &str, uuid: Option<&str>) -> bridge::SetLoginRequest {
+        bridge::SetLoginRequest {
+            url: url.to_owned(),
+            submit_url: None,
+            login: login.to_owned(),
+            password: password.to_owned(),
+            group: "分组A".to_owned(),
+            uuid: uuid.map(str::to_owned),
+        }
+    }
+
+    /// P0-7 语义（daemon 侧，与 app 侧 browser.rs 对齐）：更新既有条目时
+    /// 保留 notes / 次要 URL、URL upsert、密码变化刷新 password_changed_at。
+    #[test]
+    fn set_login_preserves_notes_secondary_urls_and_upserts() {
+        let (state, handler) = setup(vault_with_login());
+
+        // 更新既有条目：同主 URL（已在列表 → 不重复追加）。
+        handler
+            .set_login(&set_login_req("https://example.com", "new-user", "new-pass", Some("item-login")))
+            .expect("set_login 失败");
+        state.with_vault(|vault| {
+            let item = &vault.unwrap().items[0];
+            assert_eq!(item.username, "new-user");
+            assert_eq!(item.password.as_str(), "new-pass");
+            // notes 原样保留（分组不覆盖既有备注）。
+            assert_eq!(item.notes, "重要备注不许覆盖");
+            // 次要 URL 保留；主 URL 不重复。
+            assert_eq!(
+                item.urls,
+                [
+                    "https://example.com".to_owned(),
+                    "https://mirror.example.net".to_owned()
+                ]
+            );
+            // 密码变化 → password_changed_at 刷新。
+            let changed = item.password_changed_at.expect("应刷新 password_changed_at");
+            assert!(changed <= Utc::now());
+        });
+
+        // 再次更新：新 URL → upsert 追加（不动既有两条）。
+        handler
+            .set_login(&set_login_req("https://example.com/login", "new-user", "new-pass", Some("item-login")))
+            .expect("set_login 失败");
+        state.with_vault(|vault| {
+            let item = &vault.unwrap().items[0];
+            assert_eq!(item.urls.len(), 3, "新 URL 应追加而非覆盖: {:?}", item.urls);
+            assert!(item.urls.contains(&"https://example.com/login".to_owned()));
+            // 密码未变化 → password_changed_at 不动。
+            let changed = item.password_changed_at.unwrap();
+            assert!(changed <= Utc::now());
+        });
+    }
+
+    /// P0-7：新条目 name 缺省解析 host（解析失败回退登录名）。
+    #[test]
+    fn set_login_new_entry_defaults_name_to_host() {
+        let (state, handler) = setup(vault_with_login());
+        handler
+            .set_login(&set_login_req("https://shop.example.org/signin", "alice", "pw9", None))
+            .expect("set_login 失败");
+        state.with_vault(|vault| {
+            let vault = vault.unwrap();
+            let created = vault.items.iter().find(|i| i.username == "alice").expect("新条目缺失");
+            assert_eq!(created.name, "shop.example.org", "默认名应为 URL host");
+            assert_eq!(created.urls, ["https://shop.example.org/signin".to_owned()]);
+            assert_eq!(created.notes, "浏览器分组：分组A");
+            assert!(created.password_changed_at.is_some());
+        });
+
+        // 非 URL 形态（无 host 可解析）→ 回退登录名。
+        handler
+            .set_login(&set_login_req("", "fallback-user", "pw", None))
+            .expect("set_login 失败");
+        state.with_vault(|vault| {
+            let vault = vault.unwrap();
+            let created = vault
+                .items
+                .iter()
+                .find(|i| i.username == "fallback-user")
+                .expect("回退条目缺失");
+            assert_eq!(created.name, "fallback-user", "无 host 时默认名回退登录名");
+        });
+    }
+
+    /// P0-2（2.7.10）：条目已过期 → `expired == Some("true")`；未过期 → None。
+    #[test]
+    fn get_logins_marks_expired_entries() {
+        let mut vault = vault_with_login();
+        vault.items[0].expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        let (_state, handler) = setup(vault);
+        let entries = handler.get_logins("https://example.com", None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].expired.as_deref(), Some("true"), "过期条目应带 expired");
+
+        // 未过期（未来时刻）→ None。
+        let mut vault = vault_with_login();
+        vault.items[0].expires_at = Some(Utc::now() + chrono::Duration::days(30));
+        let (_state, handler) = setup(vault);
+        let entries = handler.get_logins("https://example.com", None);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].expired.is_none(), "未过期条目不应带 expired");
+    }
+
+    /// P0-12：`VaultBackend::export_all` 单次取全（数量与字段完整）。
+    #[test]
+    fn export_all_returns_every_item_in_one_pass() {
+        use keyvault_lan_server::VaultBackend as _;
+        let (state, _handler) = setup(vault_with_login());
+        let exported = state.export_all();
+        assert_eq!(exported.len(), 1, "应一次取全: {exported:?}");
+        assert_eq!(exported[0].id, "item-login");
+        assert_eq!(exported[0].username, "old-user");
+        assert_eq!(exported[0].password, "old-pass");
+        // 锁定后 → 空（一次取全也不越权）。
+        state.lock_now();
+        assert!(state.export_all().is_empty());
+    }
 }

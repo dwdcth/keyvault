@@ -71,6 +71,10 @@ pub struct PasskeysPayload {
     /// register：期望 COSE alg（-7 ES256 缺省 / -8 EdDSA）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alg: Option<i64>,
+    /// 官方线（2.7.10）：`relatedOrigins`（跨 origin 凭据匹配候选；
+    /// RP 匹配时 origin 与候选任一命中即可）。
+    #[serde(rename = "relatedOrigins", default, skip_serializing_if = "Option::is_none")]
+    pub related_origins: Option<Vec<String>>,
 }
 
 /// Passkeys 响应载荷（base64 字段）。
@@ -111,11 +115,12 @@ pub fn register_into(
     req: &PasskeysPayload,
 ) -> Result<PasskeysResponse, String> {
     let origin = require_origin(req)?;
-    // rp_id：显式值须与 origin 匹配；缺省取 origin host（并做整体有效性校验）。
+    // rp_id：显式值须与 origin（或 relatedOrigins 候选）匹配；缺省取 origin
+    // host（并做整体有效性校验）。
     let rp_id = match non_empty(req.rp_id.as_deref()) {
         Some(rp) => {
             let rp = rp.to_ascii_lowercase();
-            if !rp_id_matches(&rp, origin) {
+            if !rp_matches_any(&rp, req) {
                 return Err(format!("rp_id 与 origin 不匹配: {rp} vs {origin}"));
             }
             rp
@@ -196,7 +201,7 @@ pub fn assert_from(
     let rp_id = non_empty(req.rp_id.as_deref())
         .ok_or_else(|| "缺少 rpId".to_owned())?
         .to_ascii_lowercase();
-    if !rp_id_matches(&rp_id, origin) {
+    if !rp_matches_any(&rp_id, req) {
         return Err(format!("rp_id 与 origin 不匹配: {rp_id} vs {origin}"));
     }
 
@@ -211,7 +216,10 @@ pub fn assert_from(
                 return true;
             }
             let id_b64 = credential_id_b64(cred);
-            allowed.iter().any(|want| want == &id_b64 || want == &cred.id)
+            let id_b64url = credential_id_b64url(cred);
+            allowed
+                .iter()
+                .any(|want| want == &id_b64 || want == &id_b64url || want == &cred.id)
         })
         .ok_or_else(|| "no matching credential".to_owned())?;
 
@@ -250,6 +258,108 @@ pub fn client_data_json_for(kind: &str, challenge_b64: &str, origin: &str) -> St
     .to_string()
 }
 
+/// 从协议内层消息构造 passkeys 请求载荷（Wave 8 官方 2.7.10 线形态优先）。
+///
+/// 官方线：顶层 `publicKey` JSON 对象 + `origin` / `relatedOrigins`；
+/// 字段映射 `publicKey.rp.id|name`、`publicKey.user.name|displayName|id`、
+/// `publicKey.challenge`、`publicKey.pubKeyCredParams[0].alg`、
+/// `publicKey.allowCredentials[].id`。旧 `passkeys` 嵌套形态兜底
+/// （两者并存时官方线优先）。`groupName` 仅接受不参与凭据逻辑。
+pub fn payload_from_message(msg: &crate::protocol::InnerMessage) -> PasskeysPayload {
+    let Some(options) = msg.public_key.as_ref().filter(|v| v.is_object()) else {
+        // 旧形态（Wave 3 嵌套载荷）。
+        let mut legacy = msg.passkeys.clone().unwrap_or_default();
+        if legacy.url.is_none()
+            && let Some(origin) = non_empty(msg.origin.as_deref())
+        {
+            legacy.url = Some(origin.to_owned());
+        }
+        return legacy;
+    };
+    let str_of = |key: &str| {
+        options
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let nested_str_of = |parent: &str, key: &str| {
+        options
+            .get(parent)
+            .and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let credential_ids = options
+        .get("allowCredentials")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|c| {
+                    c.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .collect::<Vec<String>>()
+        })
+        .filter(|list| !list.is_empty());
+    PasskeysPayload {
+        url: non_empty(msg.origin.as_deref()).map(str::to_owned),
+        // rpId：get（RequestOptions）为 `publicKey.rpId` 直属字段；
+        // register（CreationOptions）为 `publicKey.rp.id`——两处都取。
+        rp_id: str_of("rpId").or_else(|| nested_str_of("rp", "id")),
+        rp_name: nested_str_of("rp", "name"),
+        user_name: nested_str_of("user", "name"),
+        user_display_name: nested_str_of("user", "displayName"),
+        user_id: nested_str_of("user", "id"),
+        challenge: str_of("challenge"),
+        credential_ids,
+        alg: options
+            .get("pubKeyCredParams")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|list| {
+                list.iter().find_map(|p| p.get("alg")).and_then(serde_json::Value::as_i64)
+            }),
+        related_origins: msg.related_origins.clone().filter(|v| !v.is_empty()),
+    }
+}
+
+/// 响应 → 官方 2.7.10 线形态的顶层 `response`（内嵌 `PublicKeyCredential`）。
+///
+/// `id` / `rawId` 为凭据 id 字节的 **base64url**（无填充）；`response` 内
+/// 各二进制字段沿用 base64（STANDARD，带填充）字符串；`type` 固定
+/// `"public-key"`（与真实 Chromium 审计观测一致）。
+pub fn public_key_credential_json(resp: &PasskeysResponse) -> serde_json::Value {
+    let raw_id = B64
+        .decode(resp.credential_id.as_bytes())
+        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        .unwrap_or_else(|_| resp.credential_id.clone());
+    let mut inner = serde_json::Map::new();
+    if let Some(att) = resp.attestation_object.as_deref() {
+        inner.insert("attestationObject".to_owned(), serde_json::json!(att));
+    }
+    if let Some(client_data) = resp.client_data_json.as_deref() {
+        inner.insert("clientDataJSON".to_owned(), serde_json::json!(client_data));
+    }
+    if let Some(auth_data) = resp.authenticator_data.as_deref() {
+        inner.insert("authenticatorData".to_owned(), serde_json::json!(auth_data));
+    }
+    if let Some(signature) = resp.signature.as_deref() {
+        inner.insert("signature".to_owned(), serde_json::json!(signature));
+    }
+    if let Some(user_handle) = resp.user_handle.as_deref() {
+        inner.insert("userHandle".to_owned(), serde_json::json!(user_handle));
+    }
+    serde_json::json!({
+        "id": raw_id,
+        "rawId": raw_id,
+        "response": inner,
+        "type": "public-key",
+    })
+}
+
 /// CBOR attestationObject：`{fmt:"none", attStmt:{}, authData}` → base64。
 pub fn attestation_object(auth_data: &[u8]) -> Result<String, String> {
     use keyvault_core::passkeys::ciborium::{self, Value};
@@ -286,10 +396,26 @@ fn origin_host(origin: &str) -> Option<String> {
     url.host_str().map(|h| h.to_ascii_lowercase())
 }
 
+/// rp_id 与 origin / relatedOrigins 任一候选匹配（官方 2.7.10 线：
+/// relatedOrigins 允许跨 origin 使用同域凭据）。
+fn rp_matches_any(rp_id: &str, req: &PasskeysPayload) -> bool {
+    let candidates = std::iter::empty()
+        .chain(req.url.as_deref())
+        .chain(req.related_origins.iter().flatten().map(String::as_str));
+    candidates
+        .filter(|origin| non_empty(Some(origin)).is_some())
+        .any(|origin| rp_id_matches(rp_id, origin))
+}
+
 /// 凭据 id 对外形态：UUID 字符串字节的 base64（与 authenticator_data 里
 /// 的 credential_id 字节一致）。
 fn credential_id_b64(cred: &PasskeyCredential) -> String {
     B64.encode(cred.id.as_bytes())
+}
+
+/// 凭据 id 的 base64url 形态（官方 2.7.10 线 `rawId` / `allowCredentials[].id`）。
+fn credential_id_b64url(cred: &PasskeyCredential) -> String {
+    URL_SAFE_NO_PAD.encode(cred.id.as_bytes())
 }
 
 /// 宽松 base64 解码（容忍无填充 / URL-safe 变体；非法 → Err 文案）。
@@ -497,5 +623,152 @@ mod tests {
         assert_eq!(v["challenge"], "Y2hhbGxlbmdl");
         assert_eq!(v["origin"], "https://example.com");
         assert!(!raw.contains(' '), "应为紧凑 JSON");
+    }
+
+    /// 官方 2.7.10 线请求解析：顶层 `publicKey` 对象 + origin /
+    /// relatedOrigins；旧 `passkeys` 嵌套形态兜底。
+    #[test]
+    fn payload_from_message_prefers_official_shape() {
+        use crate::protocol::InnerMessage;
+        let inner: InnerMessage = serde_json::from_str(
+            r#"{
+                "action": "passkeys-register",
+                "origin": "https://example.com",
+                "relatedOrigins": ["https://sub.example.com"],
+                "groupName": "Example Group",
+                "keys": [{"id": "kvid-1", "key": "perm-key-b64"}],
+                "publicKey": {
+                    "challenge": "Y2hhbGxlbmdl",
+                    "rp": {"id": "example.com", "name": "Example"},
+                    "user": {"id": "dXNlci0x", "name": "alice", "displayName": "Alice"},
+                    "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+                    "allowCredentials": [{"type": "public-key", "id": "cGFzc2tleQ"}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let payload = payload_from_message(&inner);
+        assert_eq!(payload.url.as_deref(), Some("https://example.com"));
+        // rpId 兼取两形态：get 的 `publicKey.rpId` 与 register 的 `publicKey.rp.id`。
+        assert_eq!(payload.rp_id.as_deref(), Some("example.com"));
+        assert_eq!(payload.rp_name.as_deref(), Some("Example"));
+        assert_eq!(payload.user_name.as_deref(), Some("alice"));
+        assert_eq!(payload.user_display_name.as_deref(), Some("Alice"));
+        assert_eq!(payload.user_id.as_deref(), Some("dXNlci0x"));
+        assert_eq!(payload.challenge.as_deref(), Some("Y2hhbGxlbmdl"));
+        assert_eq!(payload.alg, Some(-7));
+        assert_eq!(
+            payload.credential_ids.as_deref(),
+            Some(&["cGFzc2tleQ".to_owned()][..])
+        );
+        assert_eq!(
+            payload.related_origins.as_deref(),
+            Some(&["https://sub.example.com".to_owned()][..])
+        );
+
+        // get（RequestOptions）形态：rpId 为 publicKey 直属字段。
+        let get_shape: InnerMessage = serde_json::from_str(
+            r#"{"action": "passkeys-get", "origin": "https://example.com",
+                "publicKey": {"challenge": "Y2hh", "rpId": "example.com",
+                    "userVerification": "preferred"}}"#,
+        )
+        .unwrap();
+        let payload = payload_from_message(&get_shape);
+        assert_eq!(payload.url.as_deref(), Some("https://example.com"));
+        assert_eq!(payload.rp_id.as_deref(), Some("example.com"));
+        assert_eq!(payload.challenge.as_deref(), Some("Y2hh"));
+        assert!(payload.credential_ids.is_none(), "空 allowCredentials 不构成过滤");
+
+        // 旧嵌套形态兜底（无 publicKey 字段）。
+        let legacy: InnerMessage = serde_json::from_str(
+            r#"{"action": "passkeys-get",
+                "passkeys": {"url": "https://example.com", "rpId": "example.com"}}"#,
+        )
+        .unwrap();
+        let payload = payload_from_message(&legacy);
+        assert_eq!(payload.url.as_deref(), Some("https://example.com"));
+        assert_eq!(payload.rp_id.as_deref(), Some("example.com"));
+
+        // publicKey 非对象（如字符串）→ 视同缺省走旧形态兜底。
+        let bad: InnerMessage =
+            serde_json::from_str(r#"{"action": "passkeys-get", "publicKey": "not-an-object"}"#)
+                .unwrap();
+        assert!(payload_from_message(&bad).url.is_none());
+    }
+
+    /// 响应转换：`id` / `rawId` 为 base64url，`type == "public-key"`，
+    /// 内层 response 按有无携带字段增减。
+    #[test]
+    fn public_key_credential_json_shape() {
+        let mut store = Vec::new();
+        let reg = register_into(&mut store, &payload_register()).unwrap();
+        let cred = public_key_credential_json(&reg);
+        let expected_raw = URL_SAFE_NO_PAD.encode(store[0].id.as_bytes());
+        assert_eq!(cred["id"], serde_json::json!(expected_raw));
+        assert_eq!(cred["rawId"], serde_json::json!(expected_raw));
+        assert_eq!(cred["type"], "public-key");
+        assert!(!expected_raw.contains('+') && !expected_raw.contains('/') && !expected_raw.contains('='));
+        let inner = &cred["response"];
+        assert!(inner["attestationObject"].is_string());
+        assert!(inner["clientDataJSON"].is_string());
+        assert!(inner.get("authenticatorData").is_none());
+        assert!(inner.get("signature").is_none());
+        assert!(inner.get("userHandle").is_none());
+
+        // 认证响应：authenticatorData / signature / userHandle 携带，
+        // attestationObject 缺席。
+        let get_req = PasskeysPayload {
+            url: Some("https://example.com".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            challenge: Some(B64.encode(b"challenge-2")),
+            ..PasskeysPayload::default()
+        };
+        let got = assert_from(&mut store, &get_req).unwrap();
+        let cred = public_key_credential_json(&got);
+        assert_eq!(cred["type"], "public-key");
+        let inner = &cred["response"];
+        assert!(inner["authenticatorData"].is_string());
+        assert!(inner["signature"].is_string());
+        assert!(inner["userHandle"].is_string());
+        assert!(inner.get("attestationObject").is_none());
+    }
+
+    /// relatedOrigins 候选匹配：主 origin 不匹配但候选命中 → 放行。
+    #[test]
+    fn related_origins_enable_cross_origin_assert() {
+        let mut store = Vec::new();
+        register_into(&mut store, &payload_register()).unwrap();
+        // 主 origin 与 rp_id 完全不匹配，但候选 origin 命中 → 放行。
+        let req = PasskeysPayload {
+            url: Some("https://other.org".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            related_origins: Some(vec!["https://example.com".to_owned()]),
+            ..PasskeysPayload::default()
+        };
+        assert!(assert_from(&mut store, &req).is_ok(), "候选 origin 命中应放行");
+        // 无候选时同请求必须拒绝。
+        let req = PasskeysPayload {
+            url: Some("https://other.org".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            ..PasskeysPayload::default()
+        };
+        assert!(assert_from(&mut store, &req).is_err(), "无候选且不匹配应拒绝");
+    }
+
+    /// 官方线 allowCredentials 的 base64url id 也能命中凭据。
+    #[test]
+    fn allow_credentials_base64url_id_matches() {
+        let mut store = Vec::new();
+        let reg = register_into(&mut store, &payload_register()).unwrap();
+        // 标准形态（response.credentialId 是 base64）转 base64url 后过滤。
+        let raw = B64.decode(&reg.credential_id).unwrap();
+        let b64url = URL_SAFE_NO_PAD.encode(raw);
+        let req = PasskeysPayload {
+            url: Some("https://example.com".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            credential_ids: Some(vec![b64url]),
+            ..PasskeysPayload::default()
+        };
+        assert!(assert_from(&mut store, &req).is_ok(), "base64url id 应命中");
     }
 }

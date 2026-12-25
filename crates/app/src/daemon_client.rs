@@ -231,7 +231,6 @@ impl DaemonClient {
         self.next_id += 1;
         exchange(id, &mut self.stream, &body)
     }
-
     /// 状态探测（永远可应答）。
     pub fn status(&mut self) -> Result<StatusInfo, String> {
         from_value(self.request(json!({ "op": "status" }))?)
@@ -308,14 +307,19 @@ impl DaemonClient {
     }
 }
 
-/// 单次请求-响应交换（平台无关核心：`std::io::Read` + `Write` 泛型——
-/// Unix `UnixStream` 与 Windows `win_pipe::PipeStream` 均实现，协议行为
-/// 与原 Unix 版逐行一致：单行写 → 单行读 → 回显序号校验）。
+/// 单次请求-响应交换（平台无关核心：`Read` + `Write` 泛型——Unix
+/// `UnixStream` 与 Windows `win_pipe::PipeStream` 以 `&mut` 形态传入，
+/// 协议行为与原 Unix 版逐行一致：单行写 → 单行读 → 回显序号校验）。
+///
+/// Wave 8 P0-3 加固：读行上限 1 MiB（`Read::take`）——超长响应按协议
+/// 错误处理，恶意 / 异常 daemon 不能用无限行耗尽本进程内存。
 fn exchange<S: std::io::Read + std::io::Write>(
     id: u64,
-    stream: &mut S,
+    mut stream: S,
     body: &Value,
 ) -> Result<Value, String> {
+    /// 单行响应字节上限（1 MiB；`status` / `lan` 等合法载荷远小于此）。
+    const MAX_LINE_BYTES: u64 = 1024 * 1024;
     let mut wire = encode_request(id, body)?;
     wire.push('\n');
     stream
@@ -323,11 +327,16 @@ fn exchange<S: std::io::Read + std::io::Write>(
         .map_err(|e| format!("发送请求失败：{e}"))?;
     stream.flush().map_err(|e| format!("发送请求失败：{e}"))?;
     let mut buf = String::new();
-    let n = BufReader::new(stream)
+    // take 限额后交给 BufReader 读整行（S 为 `&mut` 形态，按值移入本函数，
+    // move 的只是引用本身）；达到限额仍未读到换行 → 按超限报错。
+    let n = BufReader::new(stream.take(MAX_LINE_BYTES))
         .read_line(&mut buf)
         .map_err(|e| format!("读取响应失败：{e}"))?;
     if n == 0 {
         return Err("keyvaultd 关闭了连接".to_owned());
+    }
+    if buf.len() as u64 >= MAX_LINE_BYTES && !buf.ends_with('\n') {
+        return Err(format!("响应行超过 {} 字节上限，已拒绝", MAX_LINE_BYTES));
     }
     let resp: WireResponse = serde_json::from_str(buf.trim_end())
         .map_err(|e| format!("解析响应失败：{e}"))?;
@@ -355,7 +364,9 @@ pub fn probe_default() -> Option<StatusInfo> {
 }
 
 /// 纯协议版审批流（无 UI）：`get` 校验存在 → `respond(true)` 批准。
-/// 供无显示环境的回退与协议单测使用。
+/// 仅供协议往返测试与诊断脚本使用——**绝不**作为审批窗的失败兜底
+/// （UI 失败一律拒绝，见 [`decision_on_ui_failure`]）。
+#[cfg(test)]
 pub fn prompt_flow(path: &Path, id: &str) -> Result<bool, String> {
     let mut client = DaemonClient::connect(path)?;
     client.prompt_get(id)?;
@@ -466,9 +477,19 @@ impl App for PromptDialogApp {
     }
 }
 
+/// UI 失败（无法起窗 / 无显示环境）时的审批兜底决策：**一律拒绝**
+/// （fail-closed）。
+///
+/// Wave 8 P0-3 纯函数锚点：此前 `run_prompt_dialog` 的 UI 失败兜底走
+/// `prompt_flow`（**自动批准**），任何显示层故障都会演变为对未知请求的
+/// 静默放行——这是审批通道的严重安全缺陷。零参纯函数，供单测钉死语义。
+const fn decision_on_ui_failure() -> bool {
+    false
+}
+
 /// `--prompt <id>` 薄客户端审批窗：get 详情（不存在 → 报错返回）→ 迷你
 /// cpui 窗口（批准 / 拒绝）→ 应答后退出；未决策关窗 → 回绝；UI 不可用
-/// （无显示环境）→ [`prompt_flow`] 纯协议回退。
+/// （无显示环境）→ **回绝**（`decision_on_ui_failure`，绝不自动批准）。
 pub fn run_prompt_dialog(id: &str) -> Result<(), String> {
     let socket = default_socket_path();
     let socket_fallback = socket.clone();
@@ -495,8 +516,12 @@ pub fn run_prompt_dialog(id: &str) -> Result<(), String> {
                     .and_then(|mut c| c.prompt_respond(id, false))
             }
         }
-        // UI 不可用（如无显示环境的测试）→ 纯协议回退。
-        Err(_) => prompt_flow(&socket_fallback, id).map(|_| ()),
+        // UI 不可用（如无显示环境的测试）→ 兜底决策 = 拒绝（fail-closed）。
+        Err(_) => {
+            let approved = decision_on_ui_failure();
+            DaemonClient::connect(&socket_fallback)
+                .and_then(|mut c| c.prompt_respond(id, approved))
+        }
     }
 }
 
@@ -583,6 +608,15 @@ mod tests {
         }))
         .expect("PromptSummary 解析");
         assert_eq!(prompt.kind, "ssh_sign");
+    }
+
+    /// P0-3 安全锚点：UI 失败的兜底决策必须是**拒绝**（fail-closed）。
+    #[test]
+    fn ui_failure_fallback_decision_is_reject() {
+        assert!(
+            !decision_on_ui_failure(),
+            "UI 失败兜底绝不能演变为自动批准"
+        );
     }
 }
 
@@ -712,6 +746,27 @@ mod tests_unix {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("nope.sock");
         assert_eq!(probe(&missing), None);
+    }
+
+    /// P0-3 加固：超过 1 MiB 的单行响应被拒绝（防异常 daemon 无限行耗尽内存）。
+    #[test]
+    fn oversized_response_line_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 1 MiB + 64 字节的超长行（fake_daemon 会追加 '\n'，读端在限额处
+        // 被截断且读不到换行 → 超限错误）。
+        let huge = "x".repeat(1024 * 1024 + 64);
+        let (path, handle) = fake_daemon(
+            dir.path(),
+            "huge.sock",
+            vec![(
+                json!({ "id": 1, "op": "status" }),
+                format!(r#"{{"id":1,"ok":true,"result":"{huge}"}}"#),
+            )],
+        );
+        let mut client = DaemonClient::connect(&path).expect("连接伪 daemon");
+        let err = client.status().expect_err("超长行应报错");
+        assert!(err.contains("上限"), "应为超限错误，实际：{err}");
+        handle.join().expect("伪 daemon 线程");
     }
 
     /// id 自增：连续请求 id 递增且响应回显校验生效。

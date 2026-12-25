@@ -30,19 +30,77 @@ const CHECKS: [Check; 8] = [
     Check::Compromised,
 ];
 
+/// 后台体检是否进行中（`ui.local_mut` 局部标志，防重入派发）。
+fn scanning(ui: &mut Ui<'_>) -> bool {
+    ui.local_mut("wt_scanning", || false, |v| *v)
+}
+
+/// 派发后台体检（Wave 8：zxcvbn 全量扫描移出 UI 线程）。
+///
+/// worker 持一次性条目快照运行 `watchtower::scan`，经 `AppMsg::WatchtowerDone`
+/// 整体替换 `wt_report`。core 的 `scan` 是整体式 API（无按检查项拆分的
+/// 入口），worker 需完整条目克隆（与既有 HIBP worker 同一快照模式）；
+/// 「只拿 (id, password)」的细粒度 API 属 Track A 后续项（见报告）。
+pub fn spawn_scan(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    if scanning(ui) {
+        return;
+    }
+    let Some(bus) = app.bus.clone() else {
+        // 总线未就绪（极早期帧）：退回同步扫描，保证首屏有报告。
+        app.refresh_watchtower();
+        return;
+    };
+    let items: Vec<VaultItem> = app
+        .vault
+        .as_ref()
+        .map(|v| v.items.iter().filter(|item| !item.deleted).cloned().collect())
+        .unwrap_or_default();
+    let opts = keyvault_core::watchtower::WatchtowerOptions {
+        weak_score_max: app.wt_weak_score_max,
+        expiring_days: app.wt_expiring_days,
+        compromised_prefixes: Default::default(),
+        compromised_items: app.wt_hibp_items.clone(),
+    };
+    ui.local_mut("wt_scanning", || false, |v| *v = true);
+    bus.spawn(move |bus| {
+        let report = keyvault_core::watchtower::scan(&items, &opts);
+        bus.send(AppMsg::WatchtowerDone(report));
+    });
+}
+
 /// 安全体检页渲染。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // 懒刷新：首次进入本页补跑一次体检。
-    if app.wt_report.is_none() {
-        app.refresh_watchtower();
+    // 报告已就绪 → 清除后台扫描标志（WatchtowerDone 由 app_run 写入报告，
+    // 本视图无从挂钩其时机，以「有报告」为完成信号）。
+    if app.wt_report.is_some() {
+        ui.local_mut("wt_scanning", || false, |v| *v = false);
     }
+    // 懒刷新：首次进入本页补跑一次体检（Wave 8 起为后台异步）。
+    if app.wt_report.is_none() {
+        spawn_scan(app, ui);
+    }
+    // 后台扫描回报由 `AppMsg::WatchtowerDone` 写入 `wt_report`；此处读取。
     let Some(report) = app.wt_report.as_ref() else {
+        // 尚无报告（首扫进行中）：给出进行中提示。
+        empty_state(
+            ui,
+            IconName::Shield,
+            "正在体检…",
+            "后台扫描弱密码与 8 类风险，完成后自动展示",
+        );
+        ui.spinner();
+        ui.request_repaint_after(std::time::Duration::from_millis(200));
         return;
     };
 
     // ===== 数据快照（report / app 只读借用，交互全部延迟派发） =====
     let score = report.score;
     let findings_total = report.findings.len();
+    // Wave 8：体检通过（零发现）时清掉过期的下钻焦点，防下次进入页面
+    // 仍残留旧类目的下钻表。
+    if findings_total == 0 && app.wt_focus.is_some() {
+        app.wt_focus = None;
+    }
     let counts: Vec<(Check, usize)> = CHECKS.iter().map(|&c| (c, report.count(c))).collect();
     // 受影响条目去重数。
     let mut affected_all: Vec<String> = report.findings.iter().map(|f| f.item_id.clone()).collect();
@@ -123,11 +181,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if start_hibp
         && let Some(bus) = app.bus.clone()
     {
-        // 快照在闭包外取：非回收站条目（HIBP 侧再过滤空密码并按唯一前缀合并）。
+        // Wave 8：后台线程只拿 (id, password)（含 deleted 标记）——
+        // `compromised_item_ids` 只读这三个字段，缩减快照最小化 worker
+        // 上的明文暴露面（名称 / URL / 备注等不进后台线程）。
         let items: Vec<VaultItem> = app
             .vault
             .as_ref()
-            .map(|v| v.items.iter().filter(|item| !item.deleted).cloned().collect())
+            .map(|v| {
+                v.items
+                    .iter()
+                    .filter(|item| !item.deleted)
+                    .map(reduced_for_hibp)
+                    .collect()
+            })
             .unwrap_or_default();
         app.cloud_busy = true;
         bus.spawn(move |bus| {
@@ -176,27 +242,30 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 };
                 let surface = t.surface;
                 let radius_lg = t.radius_lg;
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .p(14)
-                        .gap(6)
-                        .bg(surface)
-                        .border(1, border)
-                        .rounded(radius_lg),
-                )
-                .children(|ui| {
-                    // 整卡可点：ghost 按钮铺满标题区（无风险卡也允许固定下钻）。
-                    if ui.button(check.label()).ghost().small().w_fill().clicked() {
-                        pending_focus = Some(check);
-                    }
-                    ui.text(count.to_string())
-                        .text_size(18)
-                        .font_bold()
-                        .mono()
-                        .text_color(count_color);
-                    ui.text(check_desc(check)).text_sm().muted().line_clamp(2);
-                });
+                // Wave 8：整卡可点击（children_with_response），标题不再是
+                // 卡内局部按钮——点卡片任意处即可下钻。
+                let (_, resp) = ui
+                    .container(
+                        Style::column()
+                            .w_fill()
+                            .p(14)
+                            .gap(6)
+                            .bg(surface)
+                            .border(1, border)
+                            .rounded(radius_lg),
+                    )
+                    .children_with_response(|ui| {
+                        ui.text(check.label()).text_sm().font_semibold();
+                        ui.text(count.to_string())
+                            .text_size(18)
+                            .font_bold()
+                            .mono()
+                            .text_color(count_color);
+                        ui.text(check_desc(check)).text_sm().muted().line_clamp(2);
+                    });
+                if resp.clicked() {
+                    pending_focus = Some(check);
+                }
             });
         }
     });
@@ -356,4 +425,56 @@ fn check_desc(check: Check) -> &'static str {
 /// 高危类：弱密码 / 已泄露（计数与边框着色更重）。
 fn is_critical(check: Check) -> bool {
     matches!(check, Check::WeakPassword | Check::Compromised)
+}
+
+/// HIBP worker 的缩减条目快照：仅保留 (id, password, deleted)。
+///
+/// `HibpClient::compromised_item_ids` 只读这三个字段；其余字段置空默认，
+/// 最小化后台线程上的明文暴露面（名称 / URL / 备注不进 worker）。
+fn reduced_for_hibp(item: &VaultItem) -> VaultItem {
+    VaultItem {
+        id: item.id.clone(),
+        account_id: String::new(),
+        name: String::new(),
+        username: String::new(),
+        password: item.password.clone(),
+        urls: Vec::new(),
+        totp: None,
+        notes: String::new(),
+        tags: Vec::new(),
+        fields: Vec::new(),
+        attachments: Vec::new(),
+        kind: keyvault_core::model::ItemKind::Note,
+        folder_id: None,
+        favorite: false,
+        deleted: item.deleted,
+        deleted_at: None,
+        expires_at: None,
+        password_changed_at: None,
+        created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HIBP 缩减快照保留 (id, password, deleted)，其余字段为空。
+    #[test]
+    fn hibp_snapshot_keeps_only_id_password_deleted() {
+        let mut item = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false)
+            .vault
+            .unwrap()
+            .items
+            .remove(0);
+        item.name = "敏感名称".to_owned();
+        item.notes = "敏感备注".to_owned();
+        item.urls = vec!["https://secret.example".to_owned()];
+        let reduced = reduced_for_hibp(&item);
+        assert_eq!(reduced.id, item.id);
+        assert_eq!(reduced.password.as_str(), item.password.as_str());
+        assert_eq!(reduced.deleted, item.deleted);
+        assert!(reduced.name.is_empty() && reduced.notes.is_empty() && reduced.urls.is_empty());
+    }
 }

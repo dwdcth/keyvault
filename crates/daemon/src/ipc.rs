@@ -10,7 +10,9 @@
 //!   泛型，两平台连接任务共用）；
 //! - 单行上限 1 MiB（超限断开连接）；
 //! - dispatch 在 `spawn_blocking` 中执行（Argon2id 解锁不卡心跳任务）；
-//! - 任何请求都刷新 `ui_present` 与自动锁定计时（`attach` 语义即在于此）。
+//! - 活动语义（Wave 8 P0-6）：`hub.touch()` 仅 `Op::Attach`；
+//!   `refresh_activity()` 仅用户库操作（Unlock / List / Get / Totp /
+//!   BackupNow），`Status` / `Attach` / `Prompt::List` 等轮询类不刷新。
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -220,11 +222,24 @@ fn ok_or_err<T: Serialize>(id: u64, value: Result<T, String>) -> Response {
     }
 }
 
-/// 全 op 分发（阻塞线程执行；任何请求刷新 UI 在场与自动锁定计时）。
+/// 全 op 分发（阻塞线程执行）。
+///
+/// Wave 8 P0-6 活动语义：
+/// - `ctx.hub.touch()` **仅** `Op::Attach`（UI 在场心跳；普通请求不再
+///   续命 120 秒 spawn 抑制窗口）；
+/// - `refresh_activity()` 仅用户库操作（`Unlock` / `List` / `Get` / `Totp`
+///   / `BackupNow`）；`Status` / `Attach` / `Quit` / `Prompt::List` /
+///   `Generate` / `Lan` 不刷新自动锁定计时（轮询类请求不得把保险库
+///   永远保持在解锁态）。
 fn dispatch(ctx: &IpcContext, req: Request) -> Response {
-    ctx.hub.touch();
-    ctx.state.refresh_activity();
     let id = req.id;
+    let user_vault_op = matches!(
+        req.op,
+        Op::Unlock { .. } | Op::List { .. } | Op::Get { .. } | Op::Totp { .. } | Op::BackupNow
+    );
+    if user_vault_op {
+        ctx.state.refresh_activity();
+    }
     match req.op {
         Op::Status => Response::ok(id, status_result(ctx)),
         Op::Unlock { password } => {
@@ -265,6 +280,7 @@ fn dispatch(ctx: &IpcContext, req: Request) -> Response {
                 .map(|path| proto::BackupInfo { path: path.display().to_string() }),
         ),
         Op::Attach => {
+            // UI 在场心跳：唯一 touch 点。
             ctx.hub.touch();
             Response::ok(id, serde_json::json!({}))
         }
@@ -353,5 +369,95 @@ fn prompt_op(ctx: &IpcContext, id: u64, action: PromptAction) -> Response {
                 Response::err(id, format!("提示不存在或已超时：{prompt}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::auto_lock_deadline_of;
+    use chrono::Utc;
+    use keyvault_core::config::BackupConfig;
+    use keyvault_core::model::{Account, AccountKind, Vault};
+
+    /// 最小可解锁保险库（一个本地账户，零条目）。
+    fn minimal_vault() -> Vault {
+        let now = Utc::now();
+        Vault {
+            accounts: vec![Account {
+                id: "acct-local".to_owned(),
+                label: "本地保险库".to_owned(),
+                kind: AccountKind::Local,
+                color_seed: 7,
+                locked: false,
+                created_at: now,
+                updated_at: now,
+                last_sync_at: None,
+            }],
+            ..Vault::default()
+        }
+    }
+
+    /// 测试上下文（临时保险库 + 已解锁 + 自动锁定 5 分钟）。
+    fn test_ctx(minutes: u32) -> (Arc<IpcContext>, Arc<DaemonState>) {
+        let dir = tempfile::tempdir().expect("tempdir 失败");
+        let path = dir.path().join("ipc-test.kvlt");
+        keyvault_core::store::create(&path, "pw", &minimal_vault()).expect("建库失败");
+        let state = Arc::new(
+            DaemonState::new(&path, minutes, BackupConfig::default()).expect("状态构建失败"),
+        );
+        state.unlock("pw").expect("解锁失败");
+        let (quit_tx, _quit_rx) = watch::channel(false);
+        let ctx = Arc::new(IpcContext {
+            state: Arc::clone(&state),
+            hub: Arc::new(PromptHub::new()),
+            quit: quit_tx,
+        });
+        // tempdir 生命周期交给泄漏式保留（测试进程内可接受）。
+        std::mem::forget(dir);
+        (ctx, state)
+    }
+
+    fn request(op: Op) -> Request {
+        Request { id: 1, op }
+    }
+
+    /// P0-6：Status / Attach / Prompt::List 不刷新自动锁定计时；
+    /// List（用户库操作）刷新。
+    #[test]
+    fn dispatch_refreshes_activity_only_on_user_vault_ops() {
+        let (ctx, state) = test_ctx(5);
+        let baseline = auto_lock_deadline_of(&state).expect("解锁后应有截止时刻");
+        // 等 10ms 保证 Instant 前进可分辨。
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // Status：不刷新。
+        let _ = dispatch(&ctx, request(Op::Status));
+        assert_eq!(auto_lock_deadline_of(&state), Some(baseline), "Status 不应刷新计时");
+
+        // Prompt::List：不刷新。
+        let _ = dispatch(&ctx, request(Op::Prompt { action: PromptAction::List }));
+        assert_eq!(auto_lock_deadline_of(&state), Some(baseline), "Prompt::List 不应刷新计时");
+
+        // Attach：不刷新活动计时（只 touch UI 在场）。
+        let _ = dispatch(&ctx, request(Op::Attach));
+        assert_eq!(auto_lock_deadline_of(&state), Some(baseline), "Attach 不应刷新计时");
+
+        // List：用户库操作 → 刷新（截止时刻后移）。
+        let _ = dispatch(&ctx, request(Op::List { query: String::new(), limit: 10 }));
+        let refreshed = auto_lock_deadline_of(&state).expect("List 后应有截止时刻");
+        assert!(refreshed > baseline, "List 应刷新自动锁定计时: {refreshed:?} <= {baseline:?}");
+    }
+
+    /// P0-6：`hub.touch()` 仅 `Op::Attach`——Status / List 不改变 UI 在场态。
+    #[test]
+    fn dispatch_touches_hub_only_on_attach() {
+        let (ctx, _state) = test_ctx(0);
+        assert!(!ctx.hub.ui_present(), "从未 attach 应不在场");
+        let _ = dispatch(&ctx, request(Op::Status));
+        let _ = dispatch(&ctx, request(Op::List { query: String::new(), limit: 5 }));
+        assert!(!ctx.hub.ui_present(), "普通请求不应制造 UI 在场");
+        let _ = dispatch(&ctx, request(Op::Attach));
+        assert!(ctx.hub.ui_present(), "Attach 应 touch UI 在场");
     }
 }

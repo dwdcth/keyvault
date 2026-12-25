@@ -317,7 +317,15 @@ fn poll_push(app: &mut KeyVaultApp) {
         app.ssh_agent.status = shared.status.clone();
         return;
     }
-    let fp = push_fingerprint(app.ssh_agent.key_fp, &socket);
+    let fp = {
+        // Wave 8 P0-5：Push 分支**每帧重算**内容指纹（锁定 → 0）——此前沿用
+        // 仅在首帧 bootstrap / Listen 分支更新的 `key_fp`，解锁、编辑、锁定
+        // 三态迁移后指纹永不变化，推送只发生一次即失效。重算后：
+        // 解锁（0 → 非 0）推送、编辑（内容变）同步、锁定（→ 0）移除。
+        let entries_fp = ssh_key_fingerprint(app);
+        app.ssh_agent.key_fp = entries_fp;
+        push_fingerprint(entries_fp, &socket)
+    };
     let force = PUSH_FORCE.swap(false, Ordering::AcqRel);
     let need = {
         let mut shared = lock_push();
@@ -418,15 +426,20 @@ pub fn on_event(app: &mut KeyVaultApp, event: crate::bus::SshAgentEvent) {
     }
 }
 
-/// 保险库内（未删除的）SSH 密钥条目轻量内容指纹（空集 / 锁定 → 0）。
+/// 保险库内（未删除的）SSH 密钥条目轻量内容指纹（**空集 / 锁定 → 0**，
+/// 与 doc 契约一致——Wave 8 P0-5 修复：此前空集哈希出非零常量，导致锁定
+/// 态与空库态不可区分，Push 模式无法感知「锁定 → 全移除」迁移）。
 fn ssh_key_fingerprint(app: &KeyVaultApp) -> u64 {
     // 敏感数据纪律：密钥材料（public_key / private_key / key_type）只取
     // **字节长度**；id / 名称 / 注释取全文（均为 UI 层公开文本），公钥指纹
     // （SHA256:…）取全文——agent 协议本就公开的标识。DefaultHasher
     // （SipHash-13，进程内稳定）输出 u64、不可逆推密钥内容。
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
     let items = ssh_key_items(app);
+    if items.is_empty() {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
     items.len().hash(&mut hasher);
     for item in items {
         let ItemKind::SshKey(data) = &item.kind else {
@@ -493,4 +506,56 @@ fn refresh_snapshot(app: &mut KeyVaultApp) {
         *guard = entries;
     }
     app.ssh_agent.loaded_keys = count;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Tab;
+    use crate::visual_tests::make_demo_app;
+
+    /// 三态转换核心语义（P0-5）：解锁 → 非零指纹（驱动推送）；锁定 → 0
+    /// （驱动全移除）；原地编辑（注释变化，条目数不变）→ 指纹变化（驱动同步）。
+    #[test]
+    fn push_fingerprint_tracks_lock_unlock_edit_transitions() {
+        let mut app = make_demo_app(Tab::Vault, false);
+        // 解锁态：演示库含 1 条 SSH 密钥条目 → 非零。
+        let unlocked_fp = ssh_key_fingerprint(&app);
+        assert_ne!(unlocked_fp, 0, "解锁且有 SSH 条目 → 指纹非零（触发推送）");
+        // 锁定 → 0（触发移除）。解锁前备份同一 vault（demo_vault 每次生成
+        // 新 UUID，重新构造会让「恢复后指纹稳定」比较失效）。
+        let vault_backup = app.vault.clone();
+        app.lock_now();
+        assert_eq!(ssh_key_fingerprint(&app), 0, "锁定 → 指纹归零（触发移除）");
+        // 恢复同一 vault → 指纹回到解锁值（同内容跨锁定周期稳定）。
+        app.vault = vault_backup;
+        app.locked = false;
+        assert_eq!(ssh_key_fingerprint(&app), unlocked_fp);
+        // 原地编辑：注释变化（条目数不变）→ 指纹变化（触发同步）。
+        let vault = app.vault.as_mut().unwrap();
+        let ssh_id = vault
+            .items
+            .iter()
+            .find(|i| matches!(i.kind, ItemKind::SshKey(_)))
+            .map(|i| i.id.clone())
+            .expect("演示库应有 SSH 条目");
+        if let Some(item) = vault.item_mut(&ssh_id)
+            && let ItemKind::SshKey(data) = &mut item.kind {
+                data.comment = "edited-comment".to_owned();
+            }
+        let edited_fp = ssh_key_fingerprint(&app);
+        assert_ne!(edited_fp, unlocked_fp, "内容变化 → 指纹变化（触发同步）");
+        assert_ne!(edited_fp, 0);
+    }
+
+    /// 目标 socket 参与指纹：换目标（如用户改配置）必须重新同步。
+    #[test]
+    fn push_fingerprint_combines_socket() {
+        let a = push_fingerprint(42, std::path::Path::new("/run/agent-a.sock"));
+        let b = push_fingerprint(42, std::path::Path::new("/run/agent-b.sock"));
+        assert_ne!(a, b);
+        assert_eq!(a, push_fingerprint(42, std::path::Path::new("/run/agent-a.sock")));
+        // 空条目指纹（0）变化同样驱动差异（锁定 → 解锁的底层依据）。
+        assert_ne!(push_fingerprint(0, std::path::Path::new("/s")), a);
+    }
 }

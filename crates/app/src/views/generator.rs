@@ -229,6 +229,17 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     app.copy_secret(&fingerprint, "SSH 指纹");
                 }
             });
+            // 保存为条目（Wave 8）：以 SshKey 类型打开新建弹窗并预填密钥对。
+            if ui
+                .button("保存为条目")
+                .primary()
+                .small()
+                .icon(IconName::Save)
+                .clicked()
+            {
+                save_ssh_as_item(app, &public_key, &private_key, &fingerprint);
+            }
+
             // 私钥（遮蔽 + 显隐切换 + 复制）。
             let revealed: bool = ui.local_mut("gen_reveal_priv", || false, |v| *v);
             let shown = if revealed {
@@ -244,7 +255,11 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut want_toggle = false;
             ui.row().w_fill().gap(10).items_center().children(|ui| {
                 ui.text("私钥").text_sm().muted().w(LABEL_W);
-                ui.text(&shown).text_sm().mono().w_fill().line_clamp(4);
+                if revealed {
+                    ui.text("明文显示中（下方可滚动）").text_sm().muted().w_fill();
+                } else {
+                    ui.text(&shown).text_sm().mono().w_fill().line_clamp(4);
+                }
                 if ui
                     .button("")
                     .ghost()
@@ -272,6 +287,22 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     app.copy_secret(&private_key, "SSH 私钥");
                 }
             });
+            // Wave 8：已显露私钥改可滚动等宽区（多行 PEM 不再被 4 行钳制）。
+            if revealed {
+                let t2 = ui.theme();
+                let box_style = cpui::Style::column()
+                    .w_fill()
+                    .p(10)
+                    .bg(t2.muted)
+                    .border(1, t2.border)
+                    .rounded(t2.radius_sm);
+                let h = (private_key.lines().count() as f32 * 18.0).clamp(72.0, 220.0);
+                ui.container(box_style).children(|ui| {
+                    ui.scroll().w_fill().h(h).children(|ui| {
+                        ui.text(&private_key).text_sm().mono().w_fill().selectable();
+                    });
+                });
+            }
             // 显隐切换在本行之后落盘（点击触发重绘，下一帧生效）。
             if want_toggle {
                 ui.local_mut("gen_reveal_priv", || false, |v| *v = !*v);
@@ -354,7 +385,9 @@ fn passphrase_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) 
             if ui.slider(&mut app.gen_pp_words, 3..=12).w(200).changed() {
                 *dirty = true;
             }
-            ui.text("3-12 个词 · EFF 词表").text_sm().mono();
+            ui.text(format_args!("当前 {} 个词 · EFF 词表", app.gen_pp_words))
+                .text_sm()
+                .mono();
         });
 
         // 分隔符 + 首字母大写。
@@ -474,8 +507,8 @@ fn history_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         ui.heading("最近生成");
         ui.column().gap(2).children(|ui| {
-            for (value, tab_label, rel, ts) in history {
-                ui.key(ts, |ui| {
+            for (idx, (value, tab_label, rel, ts)) in history.into_iter().enumerate() {
+                ui.key(("gen_history", idx, ts), |ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.badge(tab_label).tone(Tone::Neutral);
                         ui.text(&value).mono().text_sm().truncate().w_fill();
@@ -500,4 +533,39 @@ fn history_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if let Some((value, label)) = pending_copy {
         app.copy_secret(&value, &label);
     }
+}
+
+/// 把当前生成的 SSH 密钥对填入新建条目弹窗（SshKey 类型；Wave 8）。
+fn save_ssh_as_item(app: &mut KeyVaultApp, public_key: &str, private_key: &str, fingerprint: &str) {
+    let account_id = app
+        .vault
+        .as_ref()
+        .and_then(|vault| vault.primary_account())
+        .map(|account| account.id.clone())
+        .unwrap_or_default();
+    let comment = app.gen_ssh_comment.trim().to_owned();
+    let name = if comment.is_empty() {
+        "SSH 密钥".to_owned()
+    } else {
+        format!("SSH 密钥（{comment}）")
+    };
+    let mut draft = crate::edit::EditDraft::blank_with(account_id, keyvault_core::model::ItemKindTag::SshKey);
+    draft.name = name;
+    draft.notes = format!("指纹 {fingerprint}");
+    if let crate::edit::KindDraft::SshKey {
+        public_key: pk,
+        private_key: sk,
+        key_type,
+        fingerprint: fp,
+        comment: cm,
+    } = &mut draft.kind_draft
+    {
+        *pk = public_key.to_owned();
+        *sk = private_key.to_owned();
+        *key_type = "ssh-ed25519".to_owned();
+        *fp = fingerprint.to_owned();
+        *cm = comment;
+    }
+    app.edit_draft = draft;
+    app.modal_edit_open = true;
 }

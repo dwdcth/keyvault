@@ -1,0 +1,267 @@
+//! 设置页「浏览器集成」卡片（Wave 8 自 `settings.rs` 拆出，防撑爆原文件）：
+//! 启用开关（即时生效）/ 监听状态 / 已关联浏览器 / Native Messaging 清单
+//! 安装与卸载。
+//!
+//! 纪律（与 `settings.rs` 一致）：
+//! - 启用开关 changed 即启停桥接并立即持久化（不走「保存设置」草稿流，
+//!   因监听的生命周期必须与开关一致而非等到页头保存）；
+//! - 清单安装 / 卸载与配对撤销经局部标志收集，在卡片外统一派发
+//!   （避免与 pairings 列表循环的不可变借用交叉）。
+
+use cpui::{IconName, Tone, Ui};
+
+use crate::app::KeyVaultApp;
+use crate::theme::{card_style, fmt_rel_time};
+
+/// 浏览器集成卡片渲染（settings.rs 的「集成与服务」子页挂载）。
+pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let card = card_style(&t);
+    // 循环外派发的操作（pairings 列表循环内只做收集，避免借用交叉）。
+    let mut pending_revoke: Option<String> = None;
+    let mut install_clicked = false;
+    let mut uninstall_clicked = false;
+    ui.container(card).children(|ui| {
+        ui.heading("浏览器集成");
+        ui.text("KeePassXC-Browser 协议兼容（路线 A）：官方扩展直连，无需自研插件。")
+            .text_sm()
+            .muted();
+
+        // 启用开关：changed 即启停桥接并立即持久化（不走「保存设置」草稿流，
+        // 因监听的生命周期必须与开关一致而非等到页头保存）。
+        form_row(ui, "浏览器桥接", |ui| {
+            if ui.switch(&mut app.cfg.browser.enabled, "启用浏览器集成").changed() {
+                if app.cfg.browser.enabled {
+                    crate::browser::start_bridge(app);
+                } else {
+                    crate::browser::stop_bridge(app);
+                }
+                app.save_cfg();
+            }
+        });
+
+        // 监听状态：徽章（监听中 / 已停止 / 异常详情）+ socket 路径。
+        // 未监听时展示「将使用」的路径预览（仅解析显示，不启动监听）。
+        let socket_disp: String = if app.browser.socket_path.is_empty() {
+            crate::browser::resolve_socket_path(&app.cfg.browser.socket_path)
+                .display()
+                .to_string()
+        } else {
+            app.browser.socket_path.clone()
+        };
+        form_row(ui, "监听状态", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                match app.browser.status.as_deref() {
+                    Some("监听中") => {
+                        ui.badge("监听中").success();
+                    }
+                    Some("已停止") => {
+                        ui.badge("已停止").tone(Tone::Neutral);
+                    }
+                    // 启动失败等异常详情（如「启动失败：…」）。
+                    Some(detail) => {
+                        ui.badge(detail).danger();
+                    }
+                    None => {
+                        ui.badge("未启动").tone(Tone::Neutral);
+                    }
+                }
+                ui.text(&socket_disp).text_sm().mono().truncate().w_fill();
+            });
+        });
+
+        // 已关联浏览器列表：关联 ID + 识别公钥截断 + 关联时间 + 撤销。
+        if !app.browser.pairings.is_empty() {
+            ui.text("已关联浏览器").text_sm().muted();
+            for pairing in &app.browser.pairings {
+                let mut revoke = false;
+                ui.key(&pairing.id, |ui| {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        ui.text(&pairing.id).text_sm().mono();
+                        ui.text(&pairing.id_key)
+                            .text_sm()
+                            .muted()
+                            .truncate()
+                            .w_fill();
+                        ui.text(fmt_rel_time(pairing.paired_at)).text_sm().muted();
+                        if ui
+                            .button("")
+                            .danger()
+                            .small()
+                            .icon(IconName::Trash)
+                            .icon_only()
+                            .tooltip("撤销关联")
+                            .clicked()
+                        {
+                            revoke = true;
+                        }
+                    });
+                });
+                if revoke {
+                    pending_revoke = Some(pairing.id.clone());
+                }
+            }
+        }
+
+        // Native Messaging 清单：一键安装 / 卸载（host 与本应用同目录约定）。
+        form_row(ui, "清单安装", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text("向 Chrome / Chromium / Edge / Brave / Firefox 的用户配置目录写入 Native Messaging 清单。")
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w_fill();
+                if ui.button("安装浏览器清单")
+                    .outline()
+                    .small()
+                    .icon(IconName::Download)
+                    .clicked()
+                {
+                    install_clicked = true;
+                }
+            });
+        });
+        form_row(ui, "清单卸载", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text("删除各浏览器配置目录中已安装的 Native Messaging 清单文件。")
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w_fill();
+                if ui.button("卸载浏览器清单")
+                    .danger()
+                    .small()
+                    .icon(IconName::Trash)
+                    .clicked()
+                {
+                    uninstall_clicked = true;
+                }
+            });
+        });
+
+        ui.text("安装官方 KeePassXC-Browser 扩展（Chrome/Edge/Firefox 商店）后即可直连。")
+            .text_sm()
+            .muted();
+    });
+
+    // ===== 循环外统一派发（此处才可变借用 app）=====
+    if let Some(id) = pending_revoke {
+        crate::browser::revoke_pairing(app, &id);
+    }
+    if install_clicked {
+        install_manifests(app);
+    }
+    if uninstall_clicked {
+        uninstall_manifests(app);
+    }
+}
+
+/// 一键安装 Native Messaging 清单：全部受支持浏览器逐个写入
+/// （`install_manifest` 幂等覆盖写），host 二进制取与本应用同目录的
+/// `keyvault-browser-host`（Windows 为 `.exe`，见 `host_binary_name`）。
+fn install_manifests(app: &mut KeyVaultApp) {
+    // Host 二进制路径：与当前可执行文件同目录。
+    let host = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(host_binary_name())));
+    let Some(exe) = host.filter(|h| h.is_file()) else {
+        app.toast_err(
+            "找不到宿主二进制",
+            format!(
+                "{} 需与本应用同目录（先构建 keyvault-browser-host）",
+                host_binary_name()
+            ),
+        );
+        return;
+    };
+    // home 目录（浏览器配置目录的基，见 `home_dir`）。
+    let home = home_dir();
+    let mut installed = Vec::new();
+    for kind in keyvault_browser_bridge::manifest::ALL_KINDS {
+        if let Ok(path) = keyvault_browser_bridge::manifest::install_manifest(
+            kind,
+            &home,
+            &exe.to_string_lossy(),
+        ) {
+            installed.push(path);
+        }
+    }
+    if installed.is_empty() {
+        app.toast_err("清单安装失败", "所有浏览器目录的清单写入均失败，请检查主目录权限");
+    } else {
+        app.toast_ok(
+            "清单已安装",
+            format!("{} 处 Native Messaging 清单已写入", installed.len()),
+        );
+    }
+}
+
+/// 一键卸载 Native Messaging 清单：统计实际删除数（`Ok(false)` = 本就
+/// 不存在，不算删除）；无清单可删时如实提示而非报成功。
+fn uninstall_manifests(app: &mut KeyVaultApp) {
+    let home = home_dir();
+    let (mut removed, mut errors) = (0_usize, 0_usize);
+    for kind in keyvault_browser_bridge::manifest::ALL_KINDS {
+        match keyvault_browser_bridge::manifest::uninstall_manifest(kind, &home) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(_) => errors += 1,
+        }
+    }
+    if removed > 0 {
+        app.toast_ok(
+            "清单已卸载",
+            format!("已卸载 {removed} 处 Native Messaging 清单"),
+        );
+    } else if errors > 0 {
+        app.toast_err("卸载失败", "删除清单文件时出错，请检查浏览器配置目录权限");
+    } else {
+        app.toast_ok("没有可卸载的清单", "未发现已安装的 Native Messaging 清单");
+    }
+}
+
+/// home 目录（浏览器 Native Messaging 清单所在配置目录的基）：
+/// Unix 读 `$HOME`（缺失回退 `.`）；Windows 读 `%LOCALAPPDATA%`（空 /
+/// 缺失回退 `%USERPROFILE%`，再缺失回退 `.`，与 `manifest::windows_manifest_path`
+/// 的 `local_app_data` 语义一致），保证路径永远可计算（禁 unwrap）。
+#[cfg(not(windows))]
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Windows home 目录：`LOCALAPPDATA` → `USERPROFILE` → `.`（空串视为缺失）。
+#[cfg(windows)]
+fn home_dir() -> std::path::PathBuf {
+    let pick = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    pick("LOCALAPPDATA")
+        .or_else(|| pick("USERPROFILE"))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// 宿主二进制文件名（Windows 带 `.exe` 后缀）。
+fn host_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "keyvault-browser-host.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "keyvault-browser-host"
+    }
+}
+
+/// 表单行：固定宽 156 标签列 + 填充控件区（与 settings.rs 同款布局约定）。
+fn form_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.container(cpui::Style::row().w(156).items_center()).children(|ui| {
+            ui.text(label).text_sm().muted();
+        });
+        ui.column().w_fill().children(|ui| control(ui));
+    });
+}

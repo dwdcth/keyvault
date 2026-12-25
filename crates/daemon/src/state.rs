@@ -39,7 +39,10 @@ struct Inner {
     vault_path: PathBuf,
     vault_file: store::VaultFile,
     vault: Option<Vault>,
-    master_password: Option<SecretString>,
+    /// 缓存的主密钥（Wave 8 P0-7：`MasterKey` Clone + ZeroizeOnDrop，
+    /// Debug 遮蔽；解锁时派生一次，写回走 `relock_with_key` 免二次 Argon2id，
+    /// 锁定时随 Drop 擦除）。
+    master_key: Option<keyvault_core::crypto::MasterKey>,
     auto_lock_minutes: u32,
     auto_lock_deadline: Option<Instant>,
     backup: BackupConfig,
@@ -62,7 +65,7 @@ impl DaemonState {
                 vault_path: vault_path.to_path_buf(),
                 vault_file,
                 vault: None,
-                master_password: None,
+                master_key: None,
                 auto_lock_minutes,
                 auto_lock_deadline: None,
                 backup,
@@ -94,16 +97,24 @@ impl DaemonState {
         lock(&self.inner).auto_lock_minutes
     }
 
-    /// 以主密码解锁（Argon2id KDF 后 `trim_heap`；错误密码透传 `BadPassword` 文案）。
+    /// 以主密码解锁（Argon2id KDF 只跑一次：派生 `MasterKey` →
+    /// `unlock_with_key` 解密 → 缓存密钥供后续 `relock_with_key` 写回；
+    /// KDF 后 `trim_heap`；错误密码透传 `BadPassword` 文案）。
     pub fn unlock(&self, password: &str) -> Result<(), String> {
         {
             let mut guard = lock(&self.inner);
             if guard.vault.is_some() {
                 return Err("保险库已解锁".to_owned());
             }
-            let vault = guard.vault_file.unlock(password).map_err(|e| e.to_string())?;
+            let key = keyvault_core::crypto::MasterKey::derive(
+                password,
+                &guard.vault_file.salt,
+                &guard.vault_file.kdf,
+            )
+            .map_err(|e| e.to_string())?;
+            let vault = guard.vault_file.unlock_with_key(&key).map_err(|e| e.to_string())?;
             guard.vault = Some(vault);
-            guard.master_password = Some(SecretString::new(password));
+            guard.master_key = Some(key);
         }
         self.refresh_ssh_snapshot();
         self.refresh_activity();
@@ -111,12 +122,12 @@ impl DaemonState {
         Ok(())
     }
 
-    /// 立即锁定：丢弃明文保险库与主密码（`SecretString` Drop 自动 zeroize）。
+    /// 立即锁定：丢弃明文保险库与缓存主密钥（`MasterKey` Drop 自动 zeroize）。
     pub fn lock_now(&self) {
         {
             let mut guard = lock(&self.inner);
             guard.vault = None;
-            guard.master_password = None;
+            guard.master_key = None;
             guard.auto_lock_deadline = None;
         }
         self.refresh_ssh_snapshot();
@@ -142,15 +153,16 @@ impl DaemonState {
         }
     }
 
-    /// 重新加密写回保险库（KDF 后 `trim_heap`；写回后重开文件句柄）。
+    /// 重新加密写回保险库（Wave 8 P0-7：走缓存的 `MasterKey` +
+    /// `relock_with_key`，免二次 Argon2id；写回后重开文件句柄）。
     pub fn save_vault(&self) -> Result<(), String> {
         {
             let mut guard = lock(&self.inner);
             let vault = guard.vault.as_ref().ok_or("保险库未解锁")?;
-            let password = guard.master_password.as_ref().ok_or("缺少主密码，无法保存")?;
+            let key = guard.master_key.as_ref().ok_or("缺少缓存主密钥，无法保存")?;
             guard
                 .vault_file
-                .relock(vault, password.as_str())
+                .relock_with_key(vault, key)
                 .map_err(|e| format!("保险库保存失败：{e}"))?;
             guard.vault_file = store::open(&guard.vault_path)
                 .map_err(|e| format!("保险库保存后重开失败：{e}"))?;
@@ -229,7 +241,14 @@ impl DaemonState {
             .unwrap_or_default()
     }
 
-    /// 浏览器保存 / 更新登录条目（改 vault + `mark_dirty` + `save_vault`）。
+    /// 浏览器保存 / 更新登录条目（Wave 8 P0-7 语义）：
+    ///
+    /// - **更新既有条目**：改 username / password；URL **upsert**（`req.url`
+    ///   不在既有 URL 列表才追加，次要 URL 全保留）；**notes 原样保留**；
+    ///   密码变化时刷新 `password_changed_at` + `updated_at`，并 `mark_dirty`；
+    /// - **新建条目**：`name` 缺省取 URL 解析出的 host（回退登录名）；
+    ///   非空分组写入 notes；URL 非空才建列表；`password_changed_at` 置 now；
+    /// - 最后 `save_vault` 持久化。
     pub fn set_login(&self, req: &keyvault_browser_bridge::SetLoginRequest) -> Result<(), String> {
         {
             let mut guard = lock(&self.inner);
@@ -238,19 +257,23 @@ impl DaemonState {
                 .primary_account()
                 .map(|a| a.id.clone())
                 .ok_or("缺少本地账户，无法保存浏览器凭据")?;
-            let urls = if req.url.is_empty() { Vec::new() } else { vec![req.url.clone()] };
             let dirty_target: Option<String> = match &req.uuid {
                 Some(uuid) => {
                     let Some(item) = vault.item_mut(uuid) else {
                         return Err(format!("条目不存在：{uuid}"));
                     };
+                    let now = Utc::now();
                     item.username = req.login.clone();
-                    item.password = SecretString::new(&req.password);
-                    item.urls = urls;
-                    if !req.group.is_empty() {
-                        item.notes = format!("浏览器分组：{}", req.group);
+                    if item.password.as_str() != req.password {
+                        item.password = SecretString::new(&req.password);
+                        item.password_changed_at = Some(now);
                     }
-                    item.updated_at = Utc::now();
+                    // URL upsert：主 URL 已在列表则不动，否则追加；
+                    // 既有次要 URL 与 notes 原样保留。
+                    if !req.url.is_empty() && !item.urls.iter().any(|u| u == &req.url) {
+                        item.urls.push(req.url.clone());
+                    }
+                    item.updated_at = now;
                     Some(uuid.clone())
                 }
                 None => {
@@ -260,10 +283,12 @@ impl DaemonState {
                     } else {
                         format!("浏览器分组：{}", req.group)
                     };
+                    let urls = if req.url.is_empty() { Vec::new() } else { vec![req.url.clone()] };
                     vault.items.push(VaultItem {
                         id: Vault::new_uuid(),
                         account_id,
-                        name: req.login.clone(),
+                        // 新条目默认名：URL host（解析失败回退登录名）。
+                        name: host_of_url(&req.url).unwrap_or_else(|| req.login.clone()),
                         username: req.login.clone(),
                         password: SecretString::new(&req.password),
                         urls,
@@ -504,6 +529,32 @@ impl VaultBackend for DaemonState {
     fn generate(&self, params: &GenerateParams) -> Result<String, String> {
         DaemonState::generate(self, params)
     }
+
+    /// P0-12：批量导出覆盖——**单次**锁定全量收集（复用 `list` 的摘要 →
+    /// 同一把锁内逐条映射详情），消除默认实现「list 一次锁 + 每条 get
+    /// 一次锁」的 N+1 锁往返。
+    fn export_all(&self) -> Vec<ItemDetail> {
+        let guard = lock(&self.inner);
+        let Some(vault) = guard.vault.as_ref() else {
+            return Vec::new();
+        };
+        vault
+            .items
+            .iter()
+            .filter(|item| !item.deleted)
+            .map(|item| ItemDetail {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                username: item.username.clone(),
+                password: item.password.as_str().to_owned(),
+                url: item.primary_url().map(str::to_owned),
+                notes: item.notes.clone(),
+                totp_uri: item.totp.as_ref().map(totp::to_otpauth_url),
+                tags: item.tags.clone(),
+                updated_at: item.updated_at.to_rfc3339(),
+            })
+            .collect()
+    }
 }
 
 /// IPC `get` 载荷映射。
@@ -537,6 +588,23 @@ fn backup_dir(cfg: &BackupConfig, vault_path: &Path) -> PathBuf {
 /// 当前 Unix 秒（TOTP 计算；时钟回拨钳为 0）。
 fn unix_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// 从站点 URL 解析 host（`set_login` 新条目默认名）。
+///
+/// 轻量手写解析（daemon 不直依赖 `url` crate）：`scheme://` 之后到首个
+/// `/ ? # :` 之前；非标准形态 / 空 host → `None`（调用方回退登录名）。
+fn host_of_url(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let end = rest.find(['/', '?', '#', ':'])?;
+    let host = &rest[..end];
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// 自动锁定截止时刻快照（仅测试：ipc 层断言「哪些 op 刷新活动」用）。
+#[cfg(test)]
+pub(crate) fn auto_lock_deadline_of(state: &DaemonState) -> Option<Instant> {
+    lock(&state.inner).auto_lock_deadline
 }
 
 /// 断言保存失败的 sign_count 回滚：按请求 rp_id + 新计数定位首条命中凭据 -1。

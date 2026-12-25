@@ -16,6 +16,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams};
 use crate::error::CoreError;
@@ -72,6 +73,14 @@ pub fn export_json(vault: &Vault) -> Result<String, CoreError> {
         vault,
     };
     Ok(serde_json::to_string_pretty(&envelope)?)
+}
+
+/// 条目切片导出为明文 JSON 数组文本（Wave 8 冻结契约）。
+///
+/// 与 [`export_json`] 的信封格式不同：直接序列化 `[&VaultItem]` 数组，
+/// 避免为部分导出克隆整个 [`Vault`]（回收站条目是否包含由调用方过滤）。
+pub fn export_items_json(items: &[&VaultItem]) -> Result<String, CoreError> {
+    Ok(serde_json::to_string_pretty(items)?)
 }
 
 /// 解析 JSON 信封为保险库。
@@ -160,8 +169,9 @@ pub fn export_encrypted_backup(vault: &Vault, password: &str) -> Result<String, 
     let salt = crypto::random_salt();
     let nonce = crypto::random_nonce();
     let key = crypto::derive_key(password, &salt, &KdfParams::default())?;
-    let ciphertext =
-        crypto::ciphertext_with_nonce(&key, &nonce, &serde_json::to_vec(vault)?);
+    // P0-8：明文 JSON 序列化缓冲以 Zeroizing 包裹（Drop 擦除）。
+    let plaintext = Zeroizing::new(serde_json::to_vec(vault)?);
+    let ciphertext = crypto::ciphertext_with_nonce(&key, &nonce, &plaintext)?;
     let mut out = Vec::with_capacity(OFF_CT + ciphertext.len());
     out.extend_from_slice(&BACKUP_MAGIC);
     out.push(BACKUP_VERSION);
@@ -208,11 +218,14 @@ pub fn import_backup(data: &str, password: &str) -> Result<Vault, CoreError> {
         .try_into()
         .map_err(|_| CoreError::Format("备份 nonce 长度异常".into()))?;
     let key = crypto::derive_key(password, &salt, &KdfParams::default())?;
-    let plaintext = crypto::decrypt(&key, &nonce, &raw[OFF_CT..]).map_err(|e| match e {
-        // 口令错误 / 篡改 → BadPassword（不区分具体原因）。
-        CoreError::Crypto(_) => CoreError::BadPassword,
-        other => other,
-    })?;
+    // P0-8：解密出的明文缓冲以 Zeroizing 包裹（Drop 擦除）。
+    let plaintext = Zeroizing::new(
+        crypto::decrypt(&key, &nonce, &raw[OFF_CT..]).map_err(|e| match e {
+            // 口令错误 / 篡改 → BadPassword（不区分具体原因）。
+            CoreError::Crypto(_) => CoreError::BadPassword,
+            other => other,
+        })?,
+    );
     serde_json::from_slice(&plaintext).map_err(CoreError::from)
 }
 
@@ -380,6 +393,18 @@ mod tests {
         // 往返后除 exported_at（在信封层）外完全相等。
         let imported = import_json(&text).expect("导入失败");
         assert_eq!(imported, vault);
+    }
+
+    #[test]
+    fn export_items_json_serializes_slice_array() {
+        let vault = test_vault();
+        let refs: Vec<&VaultItem> = vault.items.iter().collect();
+        let text = export_items_json(&refs).expect("切片导出失败");
+        // 直接数组形态（非信封），顺序与切片一致。
+        let parsed: Vec<VaultItem> = serde_json::from_str(&text).expect("回读失败");
+        assert_eq!(parsed, vault.items);
+        // 空切片 → 空数组文本。
+        assert_eq!(export_items_json(&[]).expect("空切片失败"), "[]");
     }
 
     #[test]

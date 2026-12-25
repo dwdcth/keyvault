@@ -12,23 +12,15 @@ use std::time::{Duration, Instant};
 use cpui::{Align, FileDialog, IconName, Style, Ui};
 
 use crate::app::KeyVaultApp;
-use crate::daemon_client::{self, DaemonClient, StatusInfo};
+use crate::bus::AppMsg;
+use crate::daemon_client::{self, DaemonClient};
 use crate::theme::brand_logo;
 
 /// 居中主卡片宽度。
 const CARD_W: f32 = 420.0;
 
-/// 锁定页 keyvaultd 探测节流间隔（probe 是 socket 连接，严禁每帧探测）。
+/// 锁定页 keyvaultd 探测发起节流间隔（探测在后台线程，此处只控发起频率）。
 const DAEMON_PROBE_INTERVAL: Duration = Duration::from_secs(10);
-
-/// 锁定页 keyvaultd 探测缓存（`ui.local_mut` 承载，跨帧持久）。
-#[derive(Debug, Clone, Default)]
-struct DaemonProbe {
-    /// 最近一次探测结果（`None` = 服务未运行 / 连接失败）。
-    status: Option<StatusInfo>,
-    /// 最近探测时刻（`None` = 尚未探测 → 首帧探测一次）。
-    at: Option<Instant>,
-}
 
 /// zxcvbn 等级词（score 0..=4 依次对应）。
 const STRENGTH_WORDS: [&str; 5] = ["弱", "一般", "良好", "很强", "极佳"];
@@ -111,32 +103,35 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.heading("创建主密码");
 
-    // 主密码（输入变化即清除旧错误）。
+    // 主密码（输入变化即清除旧错误；回车直接提交创建）。
+    let mut submit = false;
     ui.column().gap(4).w_fill().children(|ui| {
         ui.text("主密码").text_sm().muted();
-        if ui
+        let input = ui
             .text_input(&mut app.lock_password)
             .password()
             .revealable()
             .w_fill()
-            .changed()
-        {
+            .response();
+        if input.changed() {
             app.lock_error = None;
         }
+        submit |= input.submitted();
     });
 
-    // 确认密码。
+    // 确认密码（回车同样提交）。
     ui.column().gap(4).w_fill().children(|ui| {
         ui.text("确认密码").text_sm().muted();
-        if ui
+        let input = ui
             .text_input(&mut app.lock_confirm)
             .password()
             .revealable()
             .w_fill()
-            .changed()
-        {
+            .response();
+        if input.changed() {
             app.lock_error = None;
         }
+        submit |= input.submitted();
     });
 
     // 密码强度条 + 等级词。
@@ -159,6 +154,9 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .disabled(!can_create)
         .clicked()
     {
+        submit = true;
+    }
+    if submit && can_create {
         match app.try_create(&password) {
             Ok(()) => {
                 app.lock_error = None;
@@ -173,7 +171,7 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 次按钮：浏览已有保险库文件。
     browse_button(ui);
 
-    // 演示数据（任何时候可用）。
+    // 演示数据（仅首次创建页提供——已有保险库时绝不提供静默覆盖入口）。
     demo_button(app, ui);
 
     // 错误条。
@@ -184,18 +182,20 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.heading("解锁保险库");
 
-    // 主密码（输入变化即清除旧错误）。
+    // 主密码（输入变化即清除旧错误；回车直接提交解锁）。
+    let mut submit = false;
     ui.column().gap(4).w_fill().children(|ui| {
         ui.text("主密码").text_sm().muted();
-        if ui
+        let input = ui
             .text_input(&mut app.lock_password)
             .password()
             .revealable()
             .w_fill()
-            .changed()
-        {
+            .response();
+        if input.changed() {
             app.lock_error = None;
         }
+        submit |= input.submitted();
     });
 
     // 保险库文件路径（只读展示）。
@@ -220,6 +220,9 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .disabled(pw_empty)
         .clicked()
     {
+        submit = true;
+    }
+    if submit && !pw_empty {
         match app.try_unlock(&password) {
             Ok(()) => {
                 app.lock_error = None;
@@ -261,9 +264,6 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 次按钮：浏览其他保险库文件。
     browse_button(ui);
 
-    // 演示数据（任何时候可用）。
-    demo_button(app, ui);
-
     // 错误条。
     error_bar(app, ui);
 
@@ -273,24 +273,35 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 /// 锁定页底部服务模式入口：keyvaultd 在跑且已锁定时，输入主密码
 /// `client.unlock` 成功后直接 `daemon_vault::activate` 进入轻量代理视图
-/// （本进程零解密副本）。探测经 `ui.local_mut` 缓存 10s 节流，严禁每帧
-/// socket 连接。
+/// （本进程零解密副本）。Wave 8：探测卸载到 UiBus 后台线程（经
+/// `AppMsg::DaemonProbed` 回写 `app.daemon_status`），本函数只做 10 秒
+/// 节流的**发起**与结果消费——UI 线程不再有 socket 往返。
 fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // 探测节流：未探测过或距上次 >10s 才真正 connect（~500ms 预算）。
-    let mut probe: DaemonProbe =
-        ui.local_mut("lock_daemon_probe", DaemonProbe::default, |s| s.clone());
-    if probe.at.is_none_or(|t| t.elapsed() > DAEMON_PROBE_INTERVAL) {
-        probe.status = daemon_client::probe_default();
-        probe.at = Some(Instant::now());
-        ui.local_mut("lock_daemon_probe", DaemonProbe::default, |s| *s = probe.clone());
+    // 节流：未探测过或距上次发起 >10s 才起后台探测线程。
+    let last: Option<Instant> = ui.local_mut("lock_daemon_probe_at", || None, |s| *s);
+    if last.is_none_or(|t| t.elapsed() > DAEMON_PROBE_INTERVAL) {
+        ui.local_mut("lock_daemon_probe_at", || None, |s| {
+            *s = Some(Instant::now())
+        });
+        if let Some(bus) = app.bus.clone() {
+            bus.spawn(|bus| {
+                bus.send(AppMsg::DaemonProbed(daemon_client::probe_default()));
+            });
+        }
     }
     // 仅「运行中且已锁定」展示入口（已解锁的接管由启动流程负责）。
-    if !matches!(&probe.status, Some(status) if status.locked) {
+    if !matches!(&app.daemon_status, Some(status) if status.locked) {
         return;
     }
 
     let border = ui.theme().border;
-    let mut pw: String = ui.local_mut("lock_daemon_pw", String::new, |s| s.clone());
+    // 服务模式密码（弹窗局部）：跟随 lock_epoch 失效——`lock_now` 纪元递增
+    // 后残留的已输入明文在下一帧自我清空（Wave 8 P0-9 UI 局部明文纪律）。
+    let (mut pw, seen_epoch): (String, u64) =
+        ui.local_mut("lock_daemon_pw", || (String::new(), 0), |s| s.clone());
+    if seen_epoch != app.lock_epoch {
+        pw.clear();
+    }
     let mut want_unlock = false;
     ui.container(Style::column().w_fill().gap(8).pt(6)).children(|ui| {
         // 1px 分割线。
@@ -319,7 +330,9 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
     });
     let password = pw.clone();
-    ui.local_mut("lock_daemon_pw", String::new, |s| *s = pw);
+    ui.local_mut("lock_daemon_pw", || (String::new(), 0), |s| {
+        *s = (pw, app.lock_epoch)
+    });
     if !want_unlock {
         return;
     }
@@ -330,7 +343,7 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     {
         Ok(status) => {
             crate::views::daemon_vault::activate(status);
-            ui.local_mut("lock_daemon_pw", String::new, |s| s.clear());
+            ui.local_mut("lock_daemon_pw", || (String::new(), 0), |s| s.0.clear());
             app.toast_ok(
                 "已进入服务代理模式",
                 "本窗口未解密本地库；全部数据经 keyvaultd 现取",
@@ -406,8 +419,13 @@ fn browse_button(ui: &mut Ui<'_>) {
     }
 }
 
-/// 「载入演示数据」ghost 按钮（任何时候可见）。
+/// 「载入演示数据」ghost 按钮（**仅首次创建页**显示——Wave 8 P0-1：
+/// 已有保险库的解锁页绝不提供该入口，`seed_demo` 会静默覆盖既有
+/// `vault.kvlt`，对存量用户是数据破坏路径）。
 fn demo_button(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    if !app.first_run {
+        return;
+    }
     if ui
         .button("载入演示数据")
         .ghost()

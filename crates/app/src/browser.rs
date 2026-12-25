@@ -265,7 +265,7 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             let _ = reply.send(BrowserReply::Password(pw));
         }
         BrowserRequestKind::SetLogin { request } => {
-            let outcome = set_login_item(app, &request);
+            let outcome = browser_set_login::set_login_item(app, &request);
             let answer = match outcome {
                 Ok(()) => BrowserReply::SetLoginOk,
                 Err(err) => BrowserReply::SetLoginErr(err),
@@ -385,6 +385,12 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
                         value: expand_template(f.value.as_str(), item, vault),
                     })
                     .collect(),
+                // Wave 8 P2-2：条目已过期（expires_at 早于当前时刻）时标注，
+                // 浏览器扩展据此前置「已过期」提示而非继续无感填充。
+                expired: item
+                    .expires_at
+                    .is_some_and(|t| t < chrono::Utc::now())
+                    .then(|| "true".to_owned()),
             }
         })
         .collect()
@@ -491,67 +497,6 @@ fn rollback_sign_count(
     }
 }
 
-/// `set-login`：按 uuid 更新或新建条目并保存保险库。
-fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Result<(), String> {
-    let vault = app
-        .vault
-        .as_mut()
-        .ok_or_else(|| "保险库未解锁".to_owned())?;
-    let account_id = vault
-        .primary_account()
-        .map(|a| a.id.clone())
-        .ok_or_else(|| "缺少本地账户".to_owned())?;
-    let urls = if req.url.is_empty() {
-        Vec::new()
-    } else {
-        vec![req.url.clone()]
-    };
-    match &req.uuid {
-        Some(uuid) => {
-            let Some(item) = vault.item_mut(uuid) else {
-                return Err(format!("条目不存在：{uuid}"));
-            };
-            item.username = req.login.clone();
-            item.password = keyvault_core::model::SecretString::new(&req.password);
-            item.urls = urls;
-            if !req.group.is_empty() {
-                item.notes = format!("浏览器分组：{}", req.group);
-            }
-            item.updated_at = chrono::Utc::now();
-        }
-        None => {
-            let notes = if req.group.is_empty() {
-                String::new()
-            } else {
-                format!("浏览器分组：{}", req.group)
-            };
-            let now = chrono::Utc::now();
-            vault.items.push(keyvault_core::model::VaultItem {
-                id: keyvault_core::model::Vault::new_uuid(),
-                account_id,
-                name: req.login.clone(),
-                username: req.login.clone(),
-                password: keyvault_core::model::SecretString::new(&req.password),
-                urls,
-                totp: None,
-                notes,
-                tags: vec!["浏览器".to_owned()],
-                fields: Vec::new(),
-                attachments: Vec::new(),
-                kind: keyvault_core::model::ItemKind::Login(Default::default()),
-                folder_id: None,
-                favorite: false,
-                deleted: false,
-                deleted_at: None,
-                expires_at: None,
-                password_changed_at: Some(now),
-                created_at: now,
-                updated_at: now,
-            });
-        }
-    }
-    app.save_vault().map_err(|e| e.to_string())
-}
 
 /// 当前 Unix 秒（TOTP 计算）。
 fn unix_now() -> u64 {
@@ -566,3 +511,7 @@ pub fn resolve_socket_path(configured: &str) -> PathBuf {
         PathBuf::from(configured.trim())
     }
 }
+
+/// `set-login` 合并 / 保留语义（Wave 8 拆出，控本文件行数红线）。
+#[path = "browser_set_login.rs"]
+mod browser_set_login;

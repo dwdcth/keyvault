@@ -76,10 +76,19 @@ impl App for KeyVaultApp {
         }
         ui.set_toast_position(cpui::ToastPosition::BottomRight);
 
-        // 用户活跃（按下 / 按键 / 移动指针）→ 刷新自动锁定计时。
-        let busy = ui.input().pressed
-            || !ui.input().keys.is_empty()
-            || ui.input().pointer.is_some();
+        // 用户真实交互（点击 / 任意按键 / 滚轮）→ 刷新自动锁定计时。
+        // Wave 8 P0：`pointer.is_some()` 仅表示指针位于窗口内——鼠标悬停
+        // 不动也恒为真，叠加每秒 TOTP 重绘帧会**永久**重置截止时刻。
+        // 悬停（含空闲重绘）不算活动；按下 / 按键 / 滚动才触碰计时。
+        let busy = {
+            let input = ui.input();
+            input.pressed
+                || input.secondary
+                || input.middle_pressed
+                || !input.keys.is_empty()
+                || input.scroll != 0.0
+                || input.scroll_x != 0.0
+        };
         if busy && !self.locked {
             self.touch_auto_lock();
         }
@@ -133,41 +142,25 @@ impl App for KeyVaultApp {
             }
             // Wave 7.5 Track C：服务模式无感探测——`cfg.daemon.enabled` 且
             // keyvaultd 已解锁时直接 activate 接管主界面，跳过输主密码
-            // （本进程零解密副本）。**先于**本地密钥环快捷解锁执行，避免
-            // 服务模式下产生无谓的本地解密副本。
-            let mut daemon_took_over = false;
-            if let Some(status) = crate::daemon_client::probe_default() {
-                if self.cfg.daemon.enabled && !status.locked {
-                    daemon_took_over = true;
-                    crate::views::daemon_vault::activate(status);
-                    self.push_toast(
-                        ToastTone::Info,
-                        "已进入服务代理模式",
-                        "keyvaultd 已在后台解锁，本窗口未解密本地保险库",
-                    );
-                } else {
-                    // Wave 5：仅提示，不改变本进程行为。
-                    let state = if status.locked {
-                        "已锁定".to_owned()
-                    } else {
-                        format!("已解锁 · {} 条条目", status.item_count)
-                    };
-                    self.push_toast(
-                        ToastTone::Info,
-                        "检测到后台服务 keyvaultd",
-                        format!("服务模式运行中（{state}）；设置 → 后台服务可管理"),
-                    );
-                }
+            // （本进程零解密副本）。Wave 8：探测卸载到后台线程（socket
+            // 连接 + 状态往返不再阻塞首帧），结果经 `DaemonProbed` 回来后
+            // 在消息臂内做一次性接管判断（`daemon_takeover_checked` 防重）。
+            if let Some(bus) = self.bus.as_ref() {
+                bus.spawn(|bus| {
+                    bus.send(AppMsg::DaemonProbed(crate::daemon_client::probe_default()));
+                });
             }
-            // 系统指纹 / 生物识别可用性后台探测（不阻塞首帧）。
+            // 系统指纹 / 生物识别可用性后台探测（不阻塞首帧）+ 总线登记
+            //（`has_stored_cached` 缓存未命中时的异步刷新也走它）。
             if let Some(bus) = self.bus.as_ref() {
                 crate::biometric::probe_availability_async(bus);
+                crate::biometric::set_bus(bus);
             }
             // Wave 3：启动一次性尝试系统密钥环快捷解锁（未启用 / 未存凭据为
             // no-op；服务模式已接管或已启用指纹解锁时跳过——后者必须先过指纹验证）。
             if self.locked
                 && !self.first_run
-                && !daemon_took_over
+                && !crate::views::daemon_vault::is_active()
                 && !self.cfg.biometric_unlock
             {
                 crate::keyring_unlock::try_auto_unlock(self);
@@ -212,9 +205,12 @@ impl App for KeyVaultApp {
 
         // ===== keyvaultd 心跳（Wave 7 Track C）：服务模式启用时每 30 秒后台
         // `attach()` 声明 UI 在场（抑制 daemon 重复拉起 `--prompt`）+
-        // `prompt_list()` 轮询待决审批。节流用模块级 static（不往 app.rs
-        // 加字段）；服务不在场时 connect 快速失败 → 静默返回不发消息。
-        if self.cfg.daemon.enabled {
+        // `prompt_list()` 轮询待决审批。Wave 8：本地锁定且未进入服务代理
+        // 模式时跳过（无会话可声明，纯空转连接）。节流用模块级 static
+        // （不往 app.rs 加字段）；服务不在场时 connect 快速失败 → 静默返回。
+        if self.cfg.daemon.enabled
+            && (!self.locked || crate::views::daemon_vault::is_active())
+        {
             let due = {
                 let mut last =
                     LAST_HEARTBEAT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -346,8 +342,14 @@ impl App for KeyVaultApp {
                     }
                 }
                 // ===== Bitwarden 拉取同步完成：会话常驻 + 合并 + 冲突入队 =====
+                // Wave 8 P0-9：锁定 / 无保险库期间到达的迟到回报**整体忽略**
+                // （只复位 busy 门控）——照常处理会把数据写回已清空的内存
+                // 库或凭空重建云端会话。
                 AppMsg::BitwardenSyncDone { account_id, result } => {
                     self.cloud_busy = false;
+                    if self.stale_cloud_report_ignored() {
+                        continue;
+                    }
                     match *result {
                         Ok(SyncOutcome { client, sync }) => {
                             // 登录会话常驻（推送 / Sends 复用）+ 合并远端载荷。
@@ -380,7 +382,7 @@ impl App for KeyVaultApp {
                                     account.last_sync_at = Some(chrono::Utc::now());
                                     account.updated_at = chrono::Utc::now();
                                 }
-                                let _ = self.save_vault();
+                                let _ = self.save_vault(); // 同步合并尽力落盘：失败不掩盖同步结果 Toast。
                                 self.refresh_watchtower();
                                 self.toast_ok(
                                     "Bitwarden 同步完成",
@@ -392,22 +394,32 @@ impl App for KeyVaultApp {
                     }
                 }
                 // ===== 推送写回完成：映射推进（cipher UUID 确认）+ 落盘 =====
+                // Wave 8：`Err` 携带**已确认的部分 ack**——逐条推送中途失败时，
+                // 成功过的条目映射照样持久化（重推幂等，丢弃会映射漂移）。
                 AppMsg::BitwardenPushDone(result) => {
                     self.cloud_busy = false;
-                    match result {
-                        Ok(acks) => {
-                            let count = acks.len();
-                            if let Some(vault) = self.vault.as_mut() {
-                                for (item_id, cipher_id) in acks {
-                                    set_mapping(vault, &item_id, &cipher_id, chrono::Utc::now());
-                                }
-                            }
-                            let _ = self.save_vault();
-                            self.refresh_watchtower();
-                            self.toast_ok("推送完成", format!("已推送 {count} 条本地修改到 Bitwarden"));
+                    let (acks, failure) = match result {
+                        Ok(acks) => (acks, None),
+                        Err((acks, text)) => (acks, Some(text)),
+                    };
+                    let count = acks.len();
+                    if let Some(vault) = self.vault.as_mut() {
+                        for (item_id, cipher_id) in acks {
+                            set_mapping(vault, &item_id, &cipher_id, chrono::Utc::now());
                         }
-                        Err(text) => self.toast_err("Bitwarden 推送失败", text),
                     }
+                    if let Some(text) = failure {
+                        self.toast_err(
+                            "Bitwarden 推送失败",
+                            format!("已确认 {count} 条后中断：{text}（已完成的映射已保存，可重推）"),
+                        );
+                    } else {
+                        self.toast_ok("推送完成", format!("已推送 {count} 条本地修改到 Bitwarden"));
+                    }
+                    if let Err(e) = self.save_vault() {
+                        self.toast_err("保存失败", e.to_string());
+                    }
+                    self.refresh_watchtower();
                 }
                 // ===== 云端 Sends 动作完成：列表缓存 / 链接剪贴板 / 删除 =====
                 AppMsg::CloudSendDone(result) => {
@@ -465,6 +477,102 @@ impl App for KeyVaultApp {
                 }
                 AppMsg::BiometricDone { purpose, result } => {
                     crate::biometric::on_done(self, purpose, result);
+                }
+                // ===== Wave 8 冻结契约新增变体接线 =====
+                // keyvaultd 异步探测完成：回写状态（锁定页入口消费）+ 首次
+                // 到达时做一次服务模式接管判断（`daemon_takeover_checked`
+                // 防轮询探测重复触发接管 Toast）。
+                AppMsg::DaemonProbed(status) => {
+                    let takeover_now = !self.daemon_takeover_checked && status.is_some();
+                    self.daemon_status = status;
+                    // 接管判断仅首次到达时做一次（防锁定页轮询探测重复触发）。
+                    if !takeover_now {
+                        continue;
+                    }
+                    self.daemon_takeover_checked = true;
+                    let Some(status) = self.daemon_status.clone() else {
+                        continue;
+                    };
+                    if self.cfg.daemon.enabled
+                        && !status.locked
+                        && self.locked
+                        && !self.first_run
+                        && !crate::views::daemon_vault::is_active()
+                    {
+                        crate::views::daemon_vault::activate(status);
+                        self.push_toast(
+                            ToastTone::Info,
+                            "已进入服务代理模式",
+                            "keyvaultd 已在后台解锁，本窗口未解密本地保险库",
+                        );
+                    } else {
+                        // Wave 5：仅提示，不改变本进程行为。
+                        let state = if status.locked {
+                            "已锁定".to_owned()
+                        } else {
+                            format!("已解锁 · {} 条条目", status.item_count)
+                        };
+                        self.push_toast(
+                            ToastTone::Info,
+                            "检测到后台服务 keyvaultd",
+                            format!("服务模式运行中（{state}）；设置 → 后台服务可管理"),
+                        );
+                    }
+                }
+                // Track B（email-relay 创建）与 KDBX 重操作：Toast 反馈。
+                AppMsg::RelayCreated(result) => match result {
+                    Ok(text) => self.toast_ok("中继邮箱就绪", text),
+                    Err(text) => self.toast_err("中继邮箱失败", text),
+                },
+                AppMsg::KdbxOpDone(result) => {
+                    // KDBX 导出弹窗的 busy 门控复位（导出完成 / 失败均可再操作）。
+                    crate::views::modals_kdbx::on_kdbx_op_done();
+                    match result {
+                        Ok(text) => self.toast_ok("KDBX 操作完成", text),
+                        Err(text) => self.toast_err("KDBX 操作失败", text),
+                    }
+                }
+                // KDBX 后台导入完成：条目并入保险库 + 落盘（Wave 8 异步卸载）。
+                AppMsg::KdbxImportDone { account_id, result } => {
+                    match *result {
+                        Ok((label, mut items)) => {
+                            for item in &mut items {
+                                item.account_id = account_id.clone();
+                            }
+                            let count = items.len();
+                            if let Some(vault) = self.vault.as_mut() {
+                                vault.items.extend(items);
+                            }
+                            if let Err(e) = self.save_vault() {
+                                self.toast_err("保存失败", e.to_string());
+                            }
+                            self.refresh_watchtower();
+                            self.toast_ok("KDBX 已导入", format!("「{label}」共 {count} 条"));
+                        }
+                        Err(text) => self.toast_err("KDBX 导入失败", text),
+                    }
+                }
+                // 加密备份后台导出完成（Wave 8 异步卸载 Argon2id 派生）。
+                AppMsg::BackupExported(result) => {
+                    crate::views::modals_kdbx::on_backup_op_done();
+                    match result {
+                        Ok(text) => self.toast_ok("备份已创建", text),
+                        Err(text) => self.toast_err("备份失败", text),
+                    }
+                }
+                // Track C（settings_rules 备份目录异步刷新）：交接给视图模块
+                // 静态槽，下一帧渲染时采纳（Wake 已由 bus.send 触发重绘）。
+                AppMsg::BackupListReady(list) => {
+                    crate::views::settings_rules::on_backup_list_ready(list);
+                }
+                // Track C（settings_gpg 异步操作反馈）。
+                AppMsg::GpgOpDone(result) => match result {
+                    Ok(text) => self.toast_ok("GPG 操作完成", text),
+                    Err(text) => self.toast_err("GPG 操作失败", text),
+                },
+                // Track C（watchtower 异步扫描回报）：直接替换报告。
+                AppMsg::WatchtowerDone(report) => {
+                    self.wt_report = Some(report);
                 }
             }
         }

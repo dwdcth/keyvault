@@ -5,6 +5,7 @@
 
 mod app;
 mod app_run;
+mod app_security;
 mod biometric;
 mod browser;
 mod bus;
@@ -24,6 +25,10 @@ mod views;
 mod visual_tests;
 #[cfg(test)]
 mod visual_wave5_tests;
+#[cfg(test)]
+mod visual_wave8_track_b;
+#[cfg(test)]
+mod visual_wave8_track_c;
 
 use cpui_desktop::{Acquired, SingleInstance};
 use keyvault_core::config;

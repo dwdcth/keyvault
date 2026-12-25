@@ -41,11 +41,20 @@ impl Default for PasswordOptions {
     }
 }
 
+/// 随机密码长度上限（DoS / 内存防护；lan-server 侧另有更紧的 128 上限）。
+pub const MAX_PASSWORD_LEN: usize = 1024;
+
 /// 生成随机密码：`passwords` crate 的 strict 模式保证每个启用的字符类都出现；
-/// 四类全关（字符池为空）返回 [`CoreError::Other`]。
+/// 四类全关（字符池为空）或长度越界（`1..=1024`）返回 [`CoreError::Other`]。
 pub fn generate_password(opts: &PasswordOptions) -> Result<String, CoreError> {
     if !opts.upper && !opts.lower && !opts.digits && !opts.symbols {
         return Err(CoreError::other("密码字符集为空"));
+    }
+    if opts.length == 0 || opts.length > MAX_PASSWORD_LEN {
+        return Err(CoreError::other(format!(
+            "密码长度必须在 1..={MAX_PASSWORD_LEN}（当前 {}）",
+            opts.length
+        )));
     }
     let generator = passwords::PasswordGenerator::new()
         .length(opts.length)
@@ -233,6 +242,17 @@ mod tests {
 
     /// 易混字符全集（passwords crate 的 exclude_similar 集合）。
     const AMBIGUOUS: [char; 9] = ['0', 'O', '1', 'l', 'I', '|', '"', '\'', '`'];
+
+    #[test]
+    fn password_length_bounds_are_enforced() {
+        let mut opts = PasswordOptions { length: 0, ..Default::default() };
+        assert!(generate_password(&opts).is_err(), "长度 0 必须拒绝");
+        opts.length = MAX_PASSWORD_LEN + 1;
+        assert!(generate_password(&opts).is_err(), "超上限必须拒绝");
+        opts.length = MAX_PASSWORD_LEN;
+        let password = generate_password(&opts).expect("上限内应成功");
+        assert_eq!(password.chars().count(), MAX_PASSWORD_LEN);
+    }
 
     #[test]
     fn password_contains_each_enabled_class() {

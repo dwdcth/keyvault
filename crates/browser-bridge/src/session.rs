@@ -142,16 +142,29 @@ impl BrowserSession {
             .unwrap_or_else(|_| error_frame(&envelope.action, "decrypt failed", ERR_DECRYPT_FAILED))
     }
 
-    /// `change-public-keys` 明文处理：记录客户端公钥 + clientID，
-    /// 返回服务端公钥 + 协议版本 + success。
+    /// `change-public-keys` 明文处理：校验请求 envelope 的 `nonce`（24 字节
+    /// base64；空 / 非法 / 长度错 → 错误码 3），记录客户端公钥 + clientID，
+    /// 返回服务端公钥 + 协议版本 + `nonce = B64(increment_nonce(&n))`
+    /// （官方 2.7.10 线：握手即建立 nonce 递增链）。
     fn change_public_keys(&mut self, envelope: &Envelope) -> String {
         let public_key = envelope.public_key.as_deref().unwrap_or_default();
         let client_id = envelope.client_id.as_deref().unwrap_or_default();
         let valid = matches!(B64.decode(public_key), Ok(bytes) if bytes.len() == PUBLIC_KEY_LEN);
+        // nonce：24 字节 base64（空 / 非法 / 长度错一律拒绝）。
+        let handshake_nonce = match decode_nonce(&envelope.nonce) {
+            Some(n) => n,
+            None => {
+                return error_frame(
+                    "change-public-keys",
+                    "invalid publicKey, clientID or nonce",
+                    ERR_INVALID_ACTION,
+                );
+            }
+        };
         if !valid || client_id.is_empty() {
             return error_frame(
                 "change-public-keys",
-                "invalid publicKey or clientID",
+                "invalid publicKey, clientID or nonce",
                 ERR_INVALID_ACTION,
             );
         }
@@ -162,7 +175,7 @@ impl BrowserSession {
             "action": "change-public-keys",
             "version": PROTOCOL_VERSION,
             "success": "true",
-            "nonce": "",
+            "nonce": B64.encode(increment_nonce(&handshake_nonce)),
             "publicKey": self.keys.public_b64(),
         })
         .to_string()
@@ -184,9 +197,11 @@ fn dispatch(
     nonce_incr_b64: &str,
     handler: &dyn SessionHandler,
 ) -> Option<InnerMessage> {
+    // P1-1：每条加密响应都回填协议版本（官方 2.7.10 客户端据此判别能力）。
     let mut resp = InnerMessage {
         action: action.to_owned(),
         nonce: nonce_incr_b64.to_owned(),
+        version: Some(PROTOCOL_VERSION.to_owned()),
         ..InnerMessage::default()
     };
     match action {
@@ -297,15 +312,18 @@ fn dispatch(
             }
         }
 
-        // Passkey 注册（Wave 3）：锁定 → 错误码 1；凭据逻辑在实现方
-        // （`SessionHandler::passkeys_register`，默认未实现 → 错误响应）。
+        // Passkey 注册（Wave 3；Wave 8 官方 2.7.10 线形态）：锁定 → 错误码 1；
+        // 请求载荷由 `payload_from_message` 解析（顶层 `publicKey` 优先，
+        // 旧 `passkeys` 嵌套兜底）；响应同时回填官方 `response`
+        // （PublicKeyCredential）与旧 `passkeys_response`（兼容内部消费方）。
         "passkeys-register" => {
             if handler.locked() {
                 return Some(locked_error(action, nonce_incr_b64));
             }
-            let req = inner.passkeys.clone().unwrap_or_default();
+            let req = crate::passkeys::payload_from_message(inner);
             match handler.passkeys_register(&req) {
                 Ok(payload) => {
+                    resp.response = Some(crate::passkeys::public_key_credential_json(&payload));
                     resp.passkeys_response = Some(payload);
                     resp.success = Some("true".to_owned());
                 }
@@ -316,14 +334,15 @@ fn dispatch(
             }
         }
 
-        // Passkey 认证断言（Wave 3）：同上，逻辑在实现方。
+        // Passkey 认证断言（同上，逻辑在实现方）。
         "passkeys-get" => {
             if handler.locked() {
                 return Some(locked_error(action, nonce_incr_b64));
             }
-            let req = inner.passkeys.clone().unwrap_or_default();
+            let req = crate::passkeys::payload_from_message(inner);
             match handler.passkeys_get(&req) {
                 Ok(payload) => {
+                    resp.response = Some(crate::passkeys::public_key_credential_json(&payload));
                     resp.passkeys_response = Some(payload);
                     resp.success = Some("true".to_owned());
                 }
@@ -345,11 +364,12 @@ fn dispatch(
     Some(resp)
 }
 
-/// 「数据库未解锁」错误内层（错误码 1；仍以加密回包）。
+/// 「数据库未解锁」错误内层（错误码 1；仍以加密回包并携带版本）。
 fn locked_error(action: &str, nonce_incr_b64: &str) -> InnerMessage {
     InnerMessage {
         action: action.to_owned(),
         nonce: nonce_incr_b64.to_owned(),
+        version: Some(PROTOCOL_VERSION.to_owned()),
         error: Some("Database not opened".to_owned()),
         error_code: Some(ERR_DATABASE_NOT_OPEN.to_owned()),
         success: Some("false".to_owned()),
@@ -379,396 +399,9 @@ fn decode_nonce(b64: &str) -> Option<[u8; NONCE_LEN]> {
     bytes.try_into().ok()
 }
 
+// 内联测试整体拆分至独立文件（Wave 8 行数红线；`mod tests` 语义不变，
+// `use super::*` 照常可达本模块全部条目）。
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::random_nonce;
-    use crate::protocol::LoginEntry;
-    use serde_json::{Value, json};
+#[path = "session_tests.rs"]
+mod tests;
 
-    /// 极简假保险库（session 单测用；e2e 用更完整的 FakeVault）。
-    struct FakeHandler {
-        locked: bool,
-    }
-
-    impl SessionHandler for FakeHandler {
-        fn locked(&self) -> bool {
-            self.locked
-        }
-        fn database_hash(&self) -> String {
-            "a1b2c3d4".repeat(8)
-        }
-        fn approve_associate(&self, _id_key: &str, _key: &str) -> Option<String> {
-            Some("keyvault-browser-7".to_owned())
-        }
-        fn is_associated(&self, id: &str, key: &str) -> bool {
-            id == "client-1" && key == "perm-key-b64"
-        }
-        fn get_logins(&self, _url: &str, _submit_url: Option<&str>) -> Vec<LoginEntry> {
-            vec![LoginEntry {
-                login: "user".to_owned(),
-                password: "pass".to_owned(),
-                name: "name".to_owned(),
-                uuid: "uuid".to_owned(),
-                group: "g".to_owned(),
-                string_fields: vec![],
-            }]
-        }
-        fn get_totp(&self, uuid: &str) -> Option<String> {
-            (uuid == "totp-uuid").then(|| "654321".to_owned())
-        }
-        fn generate_password(&self) -> String {
-            "GEN-PASSWORD".to_owned()
-        }
-        fn set_login(&self, _req: &SetLoginRequest) -> Result<(), String> {
-            Ok(())
-        }
-        fn lock(&self) {}
-    }
-
-    /// 双端测试台：服务端会话 + 模拟客户端密钥（真实加解密）。
-    struct TestRig {
-        session: BrowserSession,
-        client: SessionKeys,
-        server_public_b64: String,
-        handler: FakeHandler,
-    }
-
-    impl TestRig {
-        fn new() -> TestRig {
-            let mut rig = TestRig {
-                session: BrowserSession::new(),
-                client: SessionKeys::generate(),
-                server_public_b64: String::new(),
-                handler: FakeHandler { locked: false },
-            };
-            // change-public-keys 明文往返。
-            let frame = json!({
-                "action": "change-public-keys",
-                "publicKey": rig.client.public_b64(),
-                "clientID": "test-client",
-            })
-            .to_string();
-            let resp = rig.send_raw(&frame);
-            assert_eq!(resp["action"], "change-public-keys");
-            assert_eq!(resp["version"], PROTOCOL_VERSION);
-            assert_eq!(resp["success"], "true");
-            rig.server_public_b64 = resp["publicKey"].as_str().unwrap().to_owned();
-            // 32 字节公钥。
-            assert_eq!(B64.decode(&rig.server_public_b64).unwrap().len(), PUBLIC_KEY_LEN);
-            assert!(rig.session.keys_exchanged());
-            rig
-        }
-
-        /// 发一帧明文，解析响应为 Value。
-        fn send_raw(&mut self, frame: &str) -> Value {
-            serde_json::from_str(&self.session.handle_frame(frame, &self.handler)).unwrap()
-        }
-
-        /// 客户端加密一条 inner 并发送。
-        fn encrypt_frame(&self, action: &str, mut inner: Value, nonce: [u8; NONCE_LEN]) -> String {
-            let nonce_b64 = B64.encode(nonce);
-            inner["action"] = json!(action);
-            inner["nonce"] = json!(nonce_b64);
-            let inner_json = serde_json::to_string(&inner).unwrap();
-            let ct = self
-                .client
-                .seal(&self.server_public_b64, &nonce, inner_json.as_bytes())
-                .unwrap();
-            json!({
-                "action": action,
-                "nonce": nonce_b64,
-                "clientID": "test-client",
-                "message": B64.encode(ct),
-            })
-            .to_string()
-        }
-
-        /// 加密往返（随机 nonce），返回解密后的响应 inner。
-        fn call(&mut self, action: &str, inner: Value) -> Value {
-            self.call_with_nonce(action, inner, random_nonce())
-        }
-
-        /// 加密往返（指定 nonce）。
-        fn call_with_nonce(&mut self, action: &str, inner: Value, nonce: [u8; NONCE_LEN]) -> Value {
-            let frame = self.encrypt_frame(action, inner, nonce);
-            let resp = self.send_raw(&frame);
-            self.decrypt_response(resp, nonce)
-        }
-
-        /// 解密加密响应：校验外层 nonce 并解出内层。
-        fn decrypt_response(&self, resp: Value, nonce: [u8; NONCE_LEN]) -> Value {
-            let nonce_incr = increment_nonce(&nonce);
-            let msg = resp["message"].as_str().expect("加密响应应包含 message");
-            let ct = B64.decode(msg).unwrap();
-            let pt = self
-                .client
-                .open(&self.server_public_b64, &nonce_incr, &ct)
-                .unwrap();
-            // 外层 nonce = 请求 nonce + 1。
-            assert_eq!(resp["nonce"].as_str().unwrap(), B64.encode(nonce_incr));
-            serde_json::from_slice(&pt).unwrap()
-        }
-    }
-
-    /// nonce 递增进位：低位 0xFF 归零并向高位进位；0xFE → 0xFF；全 0xFF → 全 0。
-    #[test]
-    fn increment_nonce_carries() {
-        let mut n = [0_u8; NONCE_LEN];
-        n[0] = 0xFF;
-        n[1] = 0xFE;
-        let mut expect = n;
-        expect[0] = 0;
-        expect[1] = 0xFF;
-        assert_eq!(increment_nonce(&n), expect);
-
-        let mut n2 = [0_u8; NONCE_LEN];
-        n2[0] = 1;
-        let mut expect2 = n2;
-        expect2[0] = 2;
-        assert_eq!(increment_nonce(&n2), expect2);
-
-        assert_eq!(increment_nonce(&[0xFF; NONCE_LEN]), [0; NONCE_LEN]);
-    }
-
-    /// change-public-keys 明文往返（TestRig::new 已覆盖）+ 非法公钥被拒。
-    #[test]
-    fn change_public_keys_rejects_bad_key() {
-        let mut session = BrowserSession::new();
-        let handler = FakeHandler { locked: false };
-        let frame = json!({
-            "action": "change-public-keys",
-            "publicKey": "!!!not-base64!!!",
-            "clientID": "c",
-        })
-        .to_string();
-        let resp: Value = serde_json::from_str(&session.handle_frame(&frame, &handler)).unwrap();
-        assert_eq!(resp["errorCode"], "3");
-        assert!(!session.keys_exchanged());
-        // 缺 clientID 同样拒绝。
-        let frame2 = json!({
-            "action": "change-public-keys",
-            "publicKey": B64.encode([0_u8; 32]),
-        })
-        .to_string();
-        let resp2: Value = serde_json::from_str(&session.handle_frame(&frame2, &handler)).unwrap();
-        assert_eq!(resp2["errorCode"], "3");
-    }
-
-    /// 加密往返：get-databasehash（未锁）→ hash + nonce 递增。
-    #[test]
-    fn encrypted_get_databasehash() {
-        let mut rig = TestRig::new();
-        let r = rig.call("get-databasehash", json!({}));
-        assert_eq!(r["action"], "get-databasehash");
-        assert_eq!(r["success"], "true");
-        assert_eq!(r["hash"], "a1b2c3d4".repeat(8));
-    }
-
-    /// 锁定：get-databasehash → 加密回包的错误码 1；generate-password /
-    /// test-associate 不受影响。
-    #[test]
-    fn locked_databasehash_returns_error_1() {
-        let mut rig = TestRig::new();
-        rig.handler.locked = true;
-        let r = rig.call("get-databasehash", json!({}));
-        assert_eq!(r["success"], "false");
-        assert_eq!(r["errorCode"], ERR_DATABASE_NOT_OPEN);
-        assert_eq!(r["error"], "Database not opened");
-        // 不查锁定的动作。
-        let r = rig.call("generate-password", json!({}));
-        assert_eq!(r["success"], "true");
-        assert_eq!(r["password"], "GEN-PASSWORD");
-        let r = rig.call("test-associate", json!({"id": "client-1", "key": "perm-key-b64"}));
-        assert_eq!(r["success"], "true");
-        // associate 在锁定时同样返回错误码 1。
-        let r = rig.call("associate", json!({"idKey": "x", "key": "y"}));
-        assert_eq!(r["errorCode"], ERR_DATABASE_NOT_OPEN);
-    }
-
-    /// associate → 返回分配 id + hash；test-associate 命中 / 未命中。
-    #[test]
-    fn associate_and_test_associate() {
-        let mut rig = TestRig::new();
-        let r = rig.call("associate", json!({"idKey": "perm-key-b64", "key": "session-key-b64"}));
-        assert_eq!(r["success"], "true");
-        assert_eq!(r["id"], "keyvault-browser-7");
-        assert_eq!(r["hash"], "a1b2c3d4".repeat(8));
-        // 命中。
-        let r = rig.call("test-associate", json!({"id": "client-1", "key": "perm-key-b64"}));
-        assert_eq!(r["success"], "true");
-        // 未命中（key 不对）。
-        let r = rig.call("test-associate", json!({"id": "client-1", "key": "wrong"}));
-        assert_eq!(r["success"], "false");
-    }
-
-    /// get-logins：已配对 → entries + count；未配对 → "no associated key"。
-    #[test]
-    fn get_logins_association_gating() {
-        let mut rig = TestRig::new();
-        let r = rig.call(
-            "get-logins",
-            json!({
-                "url": "https://example.com",
-                "submitUrl": "https://example.com/login",
-                "keys": [{"id": "client-1", "key": "perm-key-b64"}],
-            }),
-        );
-        assert_eq!(r["success"], "true");
-        assert_eq!(r["count"], 1);
-        assert_eq!(r["entries"][0]["login"], "user");
-        assert_eq!(r["entries"][0]["password"], "pass");
-        // keys 无已配对 → 错误响应。
-        let r = rig.call(
-            "get-logins",
-            json!({
-                "url": "https://example.com",
-                "keys": [{"id": "intruder", "key": "perm-key-b64"}],
-            }),
-        );
-        assert_eq!(r["success"], "false");
-        assert_eq!(r["error"], "no associated key");
-    }
-
-    /// get-totp：有 → totp + true；无 → false；generate-password；set-login。
-    #[test]
-    fn totp_password_and_set_login() {
-        let mut rig = TestRig::new();
-        let r = rig.call("get-totp", json!({"uuid": "totp-uuid"}));
-        assert_eq!(r["success"], "true");
-        assert_eq!(r["totp"], "654321");
-        let r = rig.call("get-totp", json!({"uuid": "no-such-uuid"}));
-        assert_eq!(r["success"], "false");
-        let r = rig.call("generate-password", json!({}));
-        assert_eq!(r["success"], "true");
-        assert_eq!(r["password"], "GEN-PASSWORD");
-        let r = rig.call(
-            "set-login",
-            json!({
-                "url": "https://example.com",
-                "submitUrl": "https://example.com/login",
-                "login": "u",
-                "password": "p",
-                "group": "g",
-            }),
-        );
-        assert_eq!(r["success"], "true");
-    }
-
-    /// lock-database：回调 lock() 被触发（用 locked 翻转观测）。
-    #[test]
-    fn lock_database_invokes_handler_lock() {
-        let mut rig = TestRig::new();
-        let r = rig.call("lock-database", json!({}));
-        assert_eq!(r["success"], "true");
-    }
-
-    /// 内层 nonce ≠ 外层 nonce → 明文错误帧（错误码 3）。
-    #[test]
-    fn nonce_mismatch_rejected() {
-        let mut rig = TestRig::new();
-        let nonce = random_nonce();
-        let bad = increment_nonce(&nonce);
-        // 内层带错 nonce，但用真 nonce 加密（保证解密成功、走到 nonce 校验）。
-        // 注意：不能走 TestRig::encrypt_frame（它会把内层 nonce 强制改回
-        // 外层同值），这里手工构造密文帧。
-        let inner = json!({
-            "action": "get-databasehash",
-            "nonce": B64.encode(bad),
-        });
-        let inner_json = serde_json::to_string(&inner).unwrap();
-        let ct = rig
-            .client
-            .seal(&rig.server_public_b64, &nonce, inner_json.as_bytes())
-            .unwrap();
-        let frame = json!({
-            "action": "get-databasehash",
-            "nonce": B64.encode(nonce),
-            "clientID": "test-client",
-            "message": B64.encode(ct),
-        })
-        .to_string();
-        let resp = rig.send_raw(&frame);
-        assert_eq!(resp["errorCode"], "3");
-        assert!(resp["message"].is_null());
-    }
-
-    /// 损坏密文 → 明文错误帧（错误码 2）。
-    #[test]
-    fn corrupt_ciphertext_returns_error_2() {
-        let mut rig = TestRig::new();
-        let nonce = random_nonce();
-        // 8 字节随机数据既不是合法密文（16 字节 tag 都不够）。
-        let frame = json!({
-            "action": "get-databasehash",
-            "nonce": B64.encode(nonce),
-            "clientID": "test-client",
-            "message": B64.encode([0xAB; 8]),
-        })
-        .to_string();
-        let resp = rig.send_raw(&frame);
-        assert_eq!(resp["errorCode"], ERR_DECRYPT_FAILED);
-    }
-
-    /// clientID 不匹配 → 明文错误帧（错误码 3）。
-    #[test]
-    fn client_id_mismatch_rejected() {
-        let mut rig = TestRig::new();
-        let nonce = random_nonce();
-        // 密文合法（用正确会话加密），仅 clientID 顶替。
-        let inner = json!({"action": "get-databasehash", "nonce": B64.encode(nonce)});
-        let inner_json = serde_json::to_string(&inner).unwrap();
-        let ct = rig
-            .client
-            .seal(&rig.server_public_b64, &nonce, inner_json.as_bytes())
-            .unwrap();
-        let frame = json!({
-            "action": "get-databasehash",
-            "nonce": B64.encode(nonce),
-            "clientID": "other-client",
-            "message": B64.encode(ct),
-        })
-        .to_string();
-        let resp = rig.send_raw(&frame);
-        assert_eq!(resp["errorCode"], "3");
-    }
-
-    /// 外层 JSON 非法 → action 为 "error" 的明文错误帧（3）。
-    #[test]
-    fn invalid_json_returns_error_3() {
-        let mut session = BrowserSession::new();
-        let handler = FakeHandler { locked: false };
-        let resp = session.handle_frame("this is not json", &handler);
-        let v: Value = serde_json::from_str(&resp).unwrap();
-        assert_eq!(v["action"], "error");
-        assert_eq!(v["errorCode"], "3");
-    }
-
-    /// 未知 action → 明文错误帧（错误码 3）。
-    #[test]
-    fn unknown_action_rejected() {
-        let mut rig = TestRig::new();
-        let nonce = random_nonce();
-        let inner = json!({"nonce": B64.encode(nonce)});
-        let frame = rig.encrypt_frame("frobnicate", inner, nonce);
-        let resp = rig.send_raw(&frame);
-        assert_eq!(resp["action"], "frobnicate");
-        assert_eq!(resp["errorCode"], "3");
-    }
-
-    /// 未交换密钥就发加密消息 → 解密失败路径（错误码 2）。
-    #[test]
-    fn encrypted_message_before_key_exchange() {
-        let mut session = BrowserSession::new();
-        let handler = FakeHandler { locked: false };
-        let frame = json!({
-            "action": "get-databasehash",
-            "nonce": B64.encode([0_u8; NONCE_LEN]),
-            "clientID": "whoever",
-            "message": B64.encode([0_u8; 32]),
-        })
-        .to_string();
-        let resp: Value = serde_json::from_str(&session.handle_frame(&frame, &handler)).unwrap();
-        assert_eq!(resp["errorCode"], ERR_DECRYPT_FAILED);
-    }
-}

@@ -9,15 +9,22 @@
 //! 布局：两张卡 —— 「转发服务配置卡」（服务商 / 端点 / API Key / 备注）
 //! 与「生成邮箱别名卡」（生成按钮 + 结果区：复制 / 填入新条目）。
 
+use std::sync::Mutex;
+
 use cpui::{IconName, Ui};
+use zeroize::Zeroizing;
 
 use keyvault_core::email_relay::{RelayConfig, RelayProvider, create_alias, default_base_url};
 use keyvault_core::model::{ItemKindTag, SecretString};
 
 use crate::app::KeyVaultApp;
+use crate::bus::AppMsg;
 use crate::edit::EditDraft;
 use crate::generator_state::{GenHistoryEntry, GenTab};
 use crate::theme::card_style;
+
+/// 后台创建回报槽（worker → UI 线程下一帧取用；drain 即清）。
+static RELAY_RESULT: Mutex<Option<String>> = Mutex::new(None);
 
 /// 服务商下拉选项（value = 持久化名，标签 = 官方显示名）。
 const PROVIDERS: [(&str, &str); 4] = [
@@ -31,18 +38,23 @@ const PROVIDERS: [(&str, &str); 4] = [
 ///
 /// API Key 与生成结果仅在本会话内存中驻留（不写入 `app.cfg` / 磁盘）；
 /// 服务商与 base_url 由调用方回写到 `app.cfg.email_relay`。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct RelayLocal {
     /// 服务商持久化名（`simplelogin` / `addy` / `firefox` / `duck`）。
     provider: String,
     /// 自定义 API 基地址（空串 = 官方默认端点）。
     base_url: String,
-    /// API Key（仅会话内存驻留；不落盘）。
-    api_key: String,
+    /// API Key（Wave 8：`Zeroizing` Drop 擦除；锁定纪元失效时整值换新，
+    /// 旧值 Drop 即覆写。仅会话内存驻留不落盘）。
+    api_key: Zeroizing<String>,
     /// 别名备注（可选，上报给服务商作为描述）。
     label: String,
     /// 最近一次成功生成的别名。
     result: String,
+    /// 本状态最近对齐的锁定纪元（`app.lock_epoch` 变化即清空密钥与结果）。
+    epoch: u64,
+    /// 后台创建进行中（按钮禁用防重入）。
+    busy: bool,
 }
 
 /// `RelayProvider` → 持久化名（与 [`PROVIDERS`] 的 value 一致）。
@@ -60,6 +72,36 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 局部状态：读克隆 → 渲染期间就地改写 → 末尾写回（`ui.local_mut` 跨帧持久）。
     let mut state: RelayLocal =
         ui.local_mut("gen_relay_local", RelayLocal::default, |s| s.clone());
+
+    // ===== 后台创建回报采纳（Wake 已触发重绘）=====
+    let done = {
+        let mut slot = RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some(alias) = done {
+        state.busy = false;
+        state.result = alias.clone();
+        app.gen_history.push(GenHistoryEntry {
+            tab: GenTab::EmailRelay,
+            value: alias.clone(),
+            at: chrono::Utc::now(),
+        });
+        if app.gen_history.len() > 32 {
+            let overflow = app.gen_history.len() - 32;
+            app.gen_history.drain(..overflow);
+        }
+        // 复制即一条 Toast（成功提示由 RelayCreated 臂出，去掉重复的复制 toast）。
+        app.copy_secret(&alias, "邮箱别名");
+    }
+
+    // ===== 锁定纪元失效：密钥与生成结果自清空（Wave 8）=====
+    if state.epoch != app.lock_epoch {
+        state.epoch = app.lock_epoch;
+        // 换新即擦除：旧 `Zeroizing` 值在 Drop 时原位覆写。
+        state.api_key = Zeroizing::default();
+        state.result.clear();
+        state.busy = false;
+    }
 
     // 首帧初始化：provider / base_url 从持久化配置载入（local provider 为空时）。
     if state.provider.is_empty() {
@@ -135,14 +177,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         ui.heading("生成邮箱别名");
 
-        if ui
-            .button("生成邮箱别名")
-            .primary()
-            .w_fill()
-            .icon(IconName::Plus)
-            .clicked()
-        {
+        let mut gen_btn = ui.button("生成邮箱别名").primary().w_fill().icon(IconName::Plus);
+        if state.busy {
+            gen_btn = gen_btn.disabled(true).tooltip("正在请求转发服务…");
+        }
+        if gen_btn.clicked() {
             want_generate = true;
+        }
+        if state.busy {
+            ui.row().gap(6).items_center().children(|ui| {
+                ui.spinner();
+                ui.text("后台请求中（HTTP 超时 15 秒）").text_sm().muted();
+            });
         }
 
         if state.result.is_empty() {
@@ -206,12 +252,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         app.modal_edit_open = true;
     }
 
-    // 生成（同步阻塞调用，HTTP 超时 15 秒）。
+    // 生成（Wave 8：经 UiBus 后台执行，HTTP 超时 15 秒不卡 UI 线程；
+    // 成功经 RELAY_RESULT 槽回填 + RelayCreated Toast，失败仅 Toast）。
     if want_generate {
         let api_key = state.api_key.trim().to_owned();
         if api_key.is_empty() {
             app.toast_err("请先填写 API Key", "API Key 仅本会话内存驻留，不写入磁盘");
-        } else {
+        } else if let Some(bus) = app.bus.clone() {
+            state.busy = true;
             let config = RelayConfig {
                 provider: RelayProvider::parse(&state.provider).unwrap_or_default(),
                 base_url: state.base_url.trim().to_owned(),
@@ -219,28 +267,40 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 timeout_secs: 15,
             };
             let label_text = state.label.trim().to_owned();
-            let label = (!label_text.is_empty()).then_some(label_text.as_str());
-            match create_alias(&config, label) {
-                Ok(alias) => {
-                    state.result = alias.clone();
-                    app.copy_secret(&alias, "邮箱别名");
-                    // 等价于 generator::push_history（该函数为模块私有）。
-                    app.gen_history.push(GenHistoryEntry {
-                        tab: GenTab::EmailRelay,
-                        value: alias,
-                        at: chrono::Utc::now(),
-                    });
-                    if app.gen_history.len() > 32 {
-                        let overflow = app.gen_history.len() - 32;
-                        app.gen_history.drain(..overflow);
+            let label = (!label_text.is_empty()).then_some(label_text);
+            bus.spawn(move |bus| {
+                match create_alias(&config, label.as_deref()) {
+                    Ok(alias) => {
+                        RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner())
+                            .replace(alias.clone());
+                        bus.send(AppMsg::RelayCreated(Ok(format!("别名已生成：{alias}"))));
                     }
-                    app.toast_ok("别名已生成", format!("{} 已复制到剪贴板", state.result));
+                    Err(e) => bus.send(AppMsg::RelayCreated(Err(format!("别名生成失败：{e}")))),
                 }
-                Err(e) => app.toast_err("别名生成失败", e.to_string()),
-            }
+            });
         }
     }
 
     // 写回局部状态（API Key / 生成结果仅会话内存）。
     ui.local_mut("gen_relay_local", RelayLocal::default, |s| *s = state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroize;
+
+    /// 擦除原语（Wave 8）：`Zeroize` 原位清空——`api_key` 的 `Zeroizing`
+    /// 换新 / Drop 走同一保证。
+    #[test]
+    fn zeroize_clears_in_place() {
+        let mut key = String::from("sk-secret-123456");
+        key.zeroize();
+        assert!(key.is_empty());
+        // Zeroizing 换新路径：旧值 Drop，新值可正常读写。
+        let mut wrapped = Zeroizing::new(String::from("sk-another"));
+        assert_eq!(wrapped.as_str(), "sk-another");
+        wrapped = Zeroizing::default();
+        assert!(wrapped.is_empty());
+    }
 }

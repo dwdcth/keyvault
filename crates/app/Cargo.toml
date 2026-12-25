@@ -32,6 +32,8 @@ url = { workspace = true }
 # Wave 5：daemon_client 控制协议（行分帧 JSON）与设置卡片载荷解析。
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Wave 8：UI 侧驻留明文（biometric 口令拷贝 / generator_relay api_key）Zeroizing 擦除。
+zeroize = { workspace = true }
 
 # 系统生物识别解锁（复用 Cargo.lock 已有版本，零新增外部 crate 下载）。
 [target.'cfg(target_os = "macos")'.dependencies]

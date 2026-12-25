@@ -1,11 +1,10 @@
 //! 密码库主页：KPI 指标条、类型 / 收藏 / 回收站过滤胶囊、搜索条（文件夹 /
 //! 标签 / 账户筛选下拉 + 高级语法帮助面板）、虚拟化条目表格与详情面板
-//! （[`detail`]）。
+//! （[`detail`]）；宽屏（≥1100px）时表格与详情左右分栏。
 //!
 //! 铁律（与 `views/mod.rs` 一致）：
 //! - 表格 `.show()` 闭包内**严禁** `&mut app`：渲染数据在闭包外快照为
 //!   [`RowView`]，行点击收集到 `pending_select`，退出闭包后统一派发；
-//! - `pick_vault_file` 文件对话框结果在 `render()` 顶部每帧无条件轮询；
 //! - 循环内交互控件包 `ui.key(稳定 ID, ...)`。
 
 use cpui::{Align, Color, IconName, Style, TableColumn, Tone, Ui};
@@ -19,8 +18,11 @@ use crate::theme::{empty_state, fmt_rel_time, stat_card};
 mod attachments;
 mod bulk;
 mod detail;
+mod detail_fields;
 mod env_io;
 mod passkeys;
+
+pub(crate) use attachments::clear_preview;
 
 /// 类型过滤候选（含「全部」）。
 const KINDS: [ItemKindTag; 7] = [
@@ -35,13 +37,8 @@ const KINDS: [ItemKindTag; 7] = [
 
 /// 密码库主页渲染。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // 每帧无条件轮询文件对话框（与锁定页共用 key）。
-    if let Some(paths) = ui.file_dialog_result("pick_vault_file")
-        && let Some(p) = paths.first() {
-            app.vault_path = p.clone();
-            app.first_run = false;
-            app.lock_error = None;
-        }
+    // Wave 8：删除解锁态 `pick_vault_file` 轮询器——解锁态无法打开该
+    // 对话框（仅锁定页可改库路径），每帧空轮询纯属浪费。
 
     // 解锁态保护：壳层只在解锁态调用本页，理论上不会为空。
     let Some(vault) = app.vault.as_ref() else {
@@ -62,21 +59,22 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let danger = t.danger;
 
     let kpis = kpi_snapshot(vault, app.wt_report.as_ref());
-    // 标签 / 账户下拉（local_mut 承载，不进 app.rs）激活时本模块内过滤——
-    // app.rs 的过滤缓存键不含这两个维度；激活期间每帧全量重算（O(N)）。
-    let pickers: VaultFilters =
-        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
-    let ids = if pickers.tag.is_empty() && pickers.account.is_empty() {
-        app.filtered_item_ids()
-    } else {
-        filtered_with_pickers(app, &pickers.tag, &pickers.account)
-    };
     // 条目索引：单次 O(N) 建 `HashMap`，替代逐条 `app.item()` 的 O(N²) 线性查找。
     let by_id: std::collections::HashMap<&str, &VaultItem> = vault
         .items
         .iter()
         .map(|item| (item.id.as_str(), item))
         .collect();
+    // 标签 / 账户下拉（local_mut 承载，不进 app.rs）激活时在
+    // `filtered_item_ids()`（修订号缓存）结果之上做 narrowing——重扫与
+    // 排序由 app.rs 缓存承担，重绘帧本模块只付 O(命中数) 的过滤代价。
+    let pickers: VaultFilters =
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    let ids = if pickers.tag.is_empty() && pickers.account.is_empty() {
+        app.filtered_item_ids()
+    } else {
+        filtered_with_pickers(app, &pickers.tag, &pickers.account, &by_id)
+    };
     let rows: Vec<RowView> = ids
         .iter()
         .filter_map(|id| {
@@ -206,13 +204,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
             });
         }
+    } else if app.vault_selected.is_some() && ui.available_width() >= 1100.0 {
+        // 宽屏（≥1100px）主从横向分栏：表格在左、详情在右固定栏——详情
+        // 不再以追加卡片形式出现在折叠线以下（Wave 8 性能 / UX 优化）。
+        ui.row().w_fill().gap(14).children(|ui| {
+            ui.column().w_fill().children(|ui| item_table(app, ui, &rows, row_h));
+            ui.column().w(430).children(|ui| detail::render(app, ui));
+        });
     } else {
         item_table(app, ui, &rows, row_h);
-    }
-
-    // ===== 详情面板 =====
-    if app.vault_selected.is_some() {
-        detail::render(app, ui);
+        // ===== 详情面板（窄屏：表格下方追加卡片） =====
+        if app.vault_selected.is_some() {
+            detail::render(app, ui);
+        }
     }
 }
 
@@ -237,15 +241,13 @@ fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f
     let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 480.0);
 
     // 延迟收集铁律：`.show()` 闭包内不触碰 `app`。
-    // 复选框状态快照（当前选中集合 → 逐行布尔）。
-    let checked: Vec<bool> = rows
-        .iter()
-        .map(|r| {
-            ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
-                sel.contains(&r.id)
-            })
-        })
-        .collect();
+    // 复选框状态快照（Wave 8：单次快照进 HashSet，替代逐行 contains 的
+    // O(N²) 线性查找）。
+    let selected_set: std::collections::HashSet<String> =
+        ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
+            sel.iter().cloned().collect()
+        });
+    let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(&r.id)).collect();
     let mut pending_select: Option<usize> = None;
     let mut pending_toggle: Option<usize> = None;
     let _ = ui.table(&cols, rows.len()).h(table_h).show(|row, idx| {
@@ -442,6 +444,46 @@ struct VaultFilters {
     account: String,
     /// 高级语法帮助面板是否展开。
     help_open: bool,
+    /// 下拉选项聚合缓存（签名一致时复用，见 [`vault_stamp`]）。
+    opts_cache: Option<OptsCache>,
+}
+
+/// 保险库内容廉价签名（条目数 / 回收站数 / 最新更新时间 / 文件夹与账户数）。
+///
+/// 下拉选项聚合与快搜命中缓存的失效依据：所有条目变更路径（编辑
+/// `commit_edit`、批量操作、同步 `mark_dirty` / 新建条目）至少推进其中
+/// 一项；文件夹 / 账户增删推进末两位。纯算术比较，无字符串克隆。
+fn vault_stamp(vault: &Vault) -> (usize, usize, i64, usize, usize) {
+    let (mut deleted, mut max_updated) = (0_usize, i64::MIN);
+    for item in &vault.items {
+        if item.deleted {
+            deleted += 1;
+        }
+        let ts = item.updated_at.timestamp_micros();
+        if ts > max_updated {
+            max_updated = ts;
+        }
+    }
+    (
+        vault.items.len(),
+        deleted,
+        max_updated,
+        vault.folders.len(),
+        vault.accounts.len(),
+    )
+}
+
+/// 下拉选项聚合缓存（标签去重排序每帧 O(N log N) 字符串工作的免除对象）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OptsCache {
+    /// 计算本缓存时的保险库签名。
+    stamp: (usize, usize, i64, usize, usize),
+    /// 文件夹选项（值 = ID）。
+    folders: Vec<(String, String)>,
+    /// 标签选项（值 = 标签名）。
+    tags: Vec<(String, String)>,
+    /// 账户选项（值 = 账户 ID）。
+    accounts: Vec<(String, String)>,
 }
 
 /// 搜索行：搜索框 + 文件夹 / 标签 / 账户筛选下拉 + 高级语法帮助（点击展开）。
@@ -453,30 +495,47 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut local: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
 
-    // ===== 下拉选项聚合（先算成 owned 数据，结束对 app 的不可变借用） =====
+    // ===== 下拉选项聚合（签名一致时直接复用缓存，免每帧全量字符串聚合）=====
     // 文件夹：值 = 文件夹 ID（`search_filter` 的 folder 维度按 ID 匹配）。
-    let mut folder_opts: Vec<(String, String)> = vec![("".to_owned(), "全部文件夹".to_owned())];
-    let mut tag_opts: Vec<(String, String)> = vec![("".to_owned(), "全部标签".to_owned())];
-    let mut account_opts: Vec<(String, String)> = vec![("".to_owned(), "全部账户".to_owned())];
-    if let Some(vault) = app.vault.as_ref() {
-        for f in &vault.folders {
-            folder_opts.push((f.id.clone(), f.name.clone()));
-        }
-        // 标签：全部条目 tags 去重排序（BTreeSet 稳定序；值即完整标签名）。
-        let mut tags: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for item in &vault.items {
-            for t in &item.tags {
-                tags.insert(t.as_str());
+    let stamp = app
+        .vault
+        .as_ref()
+        .map(vault_stamp)
+        .unwrap_or((0, 0, i64::MIN, 0, 0));
+    let (folder_opts, tag_opts, account_opts) =
+        if let Some(cache) = local.opts_cache.as_ref().filter(|c| c.stamp == stamp) {
+            (cache.folders.clone(), cache.tags.clone(), cache.accounts.clone())
+        } else {
+            let mut folders = vec![("".to_owned(), "全部文件夹".to_owned())];
+            let mut tags = vec![("".to_owned(), "全部标签".to_owned())];
+            let mut accounts = vec![("".to_owned(), "全部账户".to_owned())];
+            if let Some(vault) = app.vault.as_ref() {
+                for f in &vault.folders {
+                    folders.push((f.id.clone(), f.name.clone()));
+                }
+                // 标签：全部条目 tags 去重排序（BTreeSet 稳定序；值即完整标签名）。
+                let mut set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+                for item in &vault.items {
+                    for t in &item.tags {
+                        set.insert(t.as_str());
+                    }
+                }
+                for t in set {
+                    tags.push((t.to_owned(), t.to_owned()));
+                }
+                // 账户：值 = 账户 ID（`search_filter` 的 account 维度按 ID 匹配）。
+                for a in &vault.accounts {
+                    accounts.push((a.id.clone(), a.label.clone()));
+                }
             }
-        }
-        for t in tags {
-            tag_opts.push((t.to_owned(), t.to_owned()));
-        }
-        // 账户：值 = 账户 ID（`search_filter` 的 account 维度按 ID 匹配）。
-        for a in &vault.accounts {
-            account_opts.push((a.id.clone(), a.label.clone()));
-        }
-    }
+            (folders, tags, accounts)
+        };
+    local.opts_cache = Some(OptsCache {
+        stamp,
+        folders: folder_opts.clone(),
+        tags: tag_opts.clone(),
+        accounts: account_opts.clone(),
+    });
     // 当前值已不在选项中（标签被改 / 账户被删）→ 静默重置为「全部」。
     if !local.tag.is_empty() && !tag_opts.iter().any(|(v, _)| v == &local.tag) {
         local.tag.clear();
@@ -564,29 +623,82 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 /// 标签 / 账户下拉激活时的过滤（`render` 每帧调用）。
 ///
-/// app.rs 的过滤缓存键不含这两个维度（app.rs 零改动），激活期间本模块
-/// 每帧全量重算；语义与 `filtered_item_ids` 一致：`filter_items_named`
-/// + 回收站收窄 + 更新时间倒序（名称升序破同刻平局）。
-fn filtered_with_pickers(app: &KeyVaultApp, tag: &str, account: &str) -> Vec<String> {
-    let Some(vault) = app.vault.as_ref() else {
-        return Vec::new();
-    };
-    let filter = keyvault_core::search::SearchFilter {
-        tag: (!tag.is_empty()).then(|| tag.to_owned()),
-        account: (!account.is_empty()).then(|| account.to_owned()),
-        ..app.search_filter()
-    };
-    let mut hits: Vec<&VaultItem> = keyvault_core::search::filter_items_named(vault, &filter);
-    // 回收站模式只显示已删除条目；普通模式只显示存活条目（同 filtered_item_ids）。
-    if app.vault_show_trash {
-        hits.retain(|item| item.deleted);
-    } else {
+/// Wave 8：改为在 `app.filtered_item_ids()`（修订号缓存，重绘帧 O(1)）
+/// 结果之上做 narrowing——`filter_items_named` 的非关键词维度是 AND
+/// 语义（`matches`：`tags.contains(tag)` 精确等值 / `account_id == id`），
+/// 在无 tag / account 维度的超集上重放同一谓词结果恒等；顺序天然继承
+/// app.rs 的排序 tie-break（更新时间倒序 → 名称倒序），两处无需各自维护
+/// 排序副本。此前实现每帧全量扫描 + 重排序（O(N log N)）且 tie-break 与
+/// app.rs 相反（名称升序），均已消除。
+fn filtered_with_pickers(
+    app: &KeyVaultApp,
+    tag: &str,
+    account: &str,
+    by_id: &std::collections::HashMap<&str, &VaultItem>,
+) -> Vec<String> {
+    app.filtered_item_ids()
+        .into_iter()
+        .filter(|id| {
+            by_id.get(id.as_str()).is_some_and(|item| {
+                (tag.is_empty() || item.tags.iter().any(|t| t == tag))
+                    && (account.is_empty() || item.account_id == account)
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Tab;
+    use std::collections::HashMap;
+
+    /// 标签 narrowing 与 core `filter_items_named` 全量参考结果逐 ID 相等
+    /// （顺序继承 app.rs tie-break：更新时间倒序 → 名称倒序）。
+    #[test]
+    fn pickers_narrowing_matches_core_filter_and_order() {
+        let app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+        let vault = app.vault.as_ref().expect("演示保险库");
+        let tag = vault
+            .items
+            .iter()
+            .flat_map(|i| i.tags.iter())
+            .next()
+            .map(|t| t.to_owned())
+            .expect("演示库含标签");
+        let by_id: HashMap<&str, &VaultItem> =
+            vault.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        let narrowed = filtered_with_pickers(&app, &tag, "", &by_id);
+
+        // 全量参考：core 语义 + 回收站收窄 + app.rs 同款排序。
+        let filter = keyvault_core::search::SearchFilter {
+            tag: Some(tag.clone()),
+            ..app.search_filter()
+        };
+        let mut hits: Vec<&VaultItem> = keyvault_core::search::filter_items_named(vault, &filter);
         hits.retain(|item| !item.deleted);
+        hits.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.name.cmp(&a.name))
+        });
+        let expected: Vec<String> = hits.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(narrowed, expected, "narrowing 结果须与全量参考一致");
     }
-    hits.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    hits.into_iter().map(|item| item.id.clone()).collect()
+
+    /// 保险库签名：回收站切换 / 条目更新 / 删条目任一都推进签名。
+    #[test]
+    fn vault_stamp_advances_on_mutations() {
+        let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+        let base = app.vault.as_ref().map(vault_stamp).unwrap();
+        // 回收站切换（条目数不变）。
+        let id = app.vault.as_ref().unwrap().items[0].id.clone();
+        app.item_mut(&id).unwrap().deleted = true;
+        let trashed = app.vault.as_ref().map(vault_stamp).unwrap();
+        assert_ne!(base, trashed, "回收站切换必须推进签名");
+        // 条目更新（updated_at 推进）。
+        app.item_mut(&id).unwrap().updated_at = chrono::Utc::now();
+        let updated = app.vault.as_ref().map(vault_stamp).unwrap();
+        assert_ne!(trashed, updated, "条目更新必须推进签名");
+    }
 }

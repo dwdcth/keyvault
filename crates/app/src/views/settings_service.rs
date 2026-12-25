@@ -211,10 +211,16 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .text_sm()
             .text_color(danger);
 
-        // 启用开关：changed 即写 cfg + 立即持久化。
+        // 启用开关：Wave 8 起不再 changed 即持久化——持久化推迟到
+        // `lan_enable` 成功之后（见 want_lan_enable 派发），失败即回滚
+        // 内存态，避免「配置说已启用、服务实际没起来」的错觉状态。
         form_row(ui, "启用共享", |ui| {
             if ui.switch(&mut app.cfg.lan.enabled, "启用局域网 HTTPS 共享").changed() {
-                app.save_cfg();
+                if app.cfg.lan.enabled {
+                    want_lan_enable = true;
+                } else {
+                    want_lan_disable = true;
+                }
             }
         });
 
@@ -367,20 +373,27 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if want_lan_enable {
         let bind = local.lan_bind.trim().to_owned();
         if bind.is_empty() {
+            // 回滚开关内存态（未持久化过，无需写盘）。
+            app.cfg.lan.enabled = false;
             app.toast_err("请填写监听地址", "形如 192.168.1.5:8443");
         } else {
-            // 草稿落盘 + 起服务。
+            // Wave 8：先起服务，成功后才持久化 `cfg.lan.enabled = true`；
+            // 失败回滚内存开关（配置文件从未写过 true，无残留）。
             app.cfg.lan.bind = bind.clone();
-            app.cfg.lan.enabled = true;
-            app.save_cfg();
+            let (read_only, hide_export) = (app.cfg.lan.read_only, app.cfg.lan.hide_export);
             match DaemonClient::connect(&socket_path).and_then(|mut c| {
-                c.lan_enable(&bind, app.cfg.lan.read_only, app.cfg.lan.hide_export)
+                c.lan_enable(&bind, read_only, hide_export)
             }) {
                 Ok(info) => {
+                    app.cfg.lan.enabled = true;
+                    app.save_cfg();
                     app.toast_ok("局域网共享已启动", format!("监听 {}", info.bind));
                     merge_lan(&mut local, info);
                 }
-                Err(e) => app.toast_err("启动共享失败", e),
+                Err(e) => {
+                    app.cfg.lan.enabled = false;
+                    app.toast_err("启动共享失败", e);
+                }
             }
         }
     }

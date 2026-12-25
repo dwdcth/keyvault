@@ -28,10 +28,11 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut sync_clicked = false;
     let mut pending_delete: Option<String> = None;
     ui.container(card).children(|ui| {
-        // 卡头：计数徽章 + 「从云端同步」（检测 / 推送 / 同步进行中禁用）。
-        ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
+        // 卡头：左分组标题 + 计数徽标 + 「从云端同步」（busy 时禁用）。
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.heading("云端发送");
             ui.badge(format!("{count} 条")).primary();
+            ui.container(cpui::Style::row().w_fill()).children(|_| {});
             sync_clicked = ui
                 .button("从云端同步")
                 .outline()
@@ -51,13 +52,56 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         for row in &rows {
             let mut delete = false;
             ui.key(&row.id, |ui| {
-                render_cloud_row(row, ui, &mut delete);
+                render_cloud_row(row, ui, cloud_busy, &mut delete);
             });
             if delete {
                 pending_delete = Some(row.id.clone());
             }
         }
     });
+    // ===== 删除二次确认弹窗（Wave 8：云端删除不可逆）=====
+    let mut confirm_target: Option<String> =
+        ui.local_mut("cloud_sends_confirm_local", Option::default, |t| t.clone());
+    if let Some(id) = pending_delete.as_ref() {
+        confirm_target = Some(id.clone());
+    }
+    if confirm_target.is_some() && !ui.is_dialog_open("cloud_send_delete_confirm") {
+        ui.open_dialog("cloud_send_delete_confirm");
+    }
+    let mut confirmed = false;
+    let mut cancelled = false;
+    ui.dialog("cloud_send_delete_confirm").title("删除云端 Send").children(|ui| {
+        let danger = ui.theme().danger;
+        ui.text("将从 Bitwarden 云端永久删除该 Send，已分享的链接立即失效。")
+            .text_color(danger);
+        ui.row().gap(8).children(|ui| {
+            if ui.button("确认删除").danger().icon(IconName::Trash).clicked() {
+                confirmed = true;
+            }
+            if ui.button("取消").outline().clicked() {
+                cancelled = true;
+            }
+        });
+    });
+    if cancelled {
+        confirm_target = None;
+        ui.close_dialog("cloud_send_delete_confirm");
+    }
+    if confirmed {
+        let target = confirm_target.take();
+        if ui.is_dialog_open("cloud_send_delete_confirm") {
+            ui.close_dialog("cloud_send_delete_confirm");
+        }
+        pending_delete = target;
+    } else {
+        pending_delete = None;
+    }
+    if ui.dialog_dismissed("cloud_send_delete_confirm") {
+        confirm_target = None;
+        pending_delete = None;
+    }
+    ui.local_mut("cloud_sends_confirm_local", Option::default, |t| *t = confirm_target);
+
     // 退出闭包后统一派发（此处可变借用 app）。
     if sync_clicked {
         dispatch_cloud_sync(app);
@@ -68,7 +112,7 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 }
 
 /// 单条云端 Send 行：名称 + 访问 / 状态徽章 + 行内删除。
-fn render_cloud_row(row: &SendRow, ui: &mut Ui<'_>, delete: &mut bool) {
+fn render_cloud_row(row: &SendRow, ui: &mut Ui<'_>, busy: bool, delete: &mut bool) {
     let t = ui.theme();
     let accent = t.accent;
     let danger = t.danger;
@@ -92,15 +136,21 @@ fn render_cloud_row(row: &SendRow, ui: &mut Ui<'_>, delete: &mut bool) {
                 }
             });
         });
-        if ui
+        let mut del_btn = ui
             .button("")
             .ghost()
             .small()
             .icon_only()
             .icon(IconName::Trash)
-            .tooltip("删除云端 Send")
-            .clicked()
-        {
+            .tooltip(if busy {
+                "云端操作进行中…"
+            } else {
+                "删除云端 Send"
+            });
+        if busy {
+            del_btn = del_btn.disabled(true);
+        }
+        if del_btn.clicked() {
             *delete = true;
         }
     });

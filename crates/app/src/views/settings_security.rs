@@ -173,8 +173,10 @@ fn render_keyring(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .text_sm()
         .muted();
 
-        // 状态行：已启用（有存凭据）/ 未启用；不可用提示走 toast。
-        let stored = crate::keyring_unlock::has_stored(&app.vault_path);
+        // 状态行：已启用（有存凭据）/ 未启用。
+        // Wave 8：改用 biometric 缓存查询（启动 / 增删时刷新），
+        // 停止每帧 D-Bus / Secret Service IPC 往返。
+        let stored = biometric::has_stored_cached(&app.vault_path);
         form_row(ui, "状态", |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if stored {

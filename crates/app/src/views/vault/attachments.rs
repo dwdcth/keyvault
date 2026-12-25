@@ -64,6 +64,37 @@ struct PreviewState {
 /// 预览态槽（模块级，按条目 + 附件双 ID 归属）。
 static PREVIEW: Mutex<Option<PreviewState>> = Mutex::new(None);
 
+/// 解锁会话内的附件派生密钥缓存（Wave 8）。
+///
+/// Argon2id 派生是重操作（几十至上百毫秒）；此前每次上传 / 导出 / 预览
+/// 切换都重新派生。缓存按 `(lock_epoch, salt, path)` 失效：`lock_now`
+/// 递增纪元（并在 [`clear_preview`] 一并显式清空），换库 / 重解锁后
+/// salt 或纪元必不同 → 自动重派生。
+struct CachedKey {
+    /// 派生时的锁定纪元。
+    epoch: u64,
+    /// 库文件 KDF 盐（跨库防串用）。
+    salt: [u8; keyvault_core::crypto::SALT_LEN],
+    /// 库文件路径（同上）。
+    path: PathBuf,
+    /// 派生密钥。
+    key: [u8; 32],
+}
+
+/// 派生密钥缓存槽。
+static KEY_CACHE: Mutex<Option<CachedKey>> = Mutex::new(None);
+
+/// 清空明文预览缓存与派生密钥缓存（Wave 8 冻结契约；`lock_now()` 调用，
+/// 防止锁定后明文 / 密钥驻留）。
+pub fn clear_preview() {
+    if let Ok(mut preview) = PREVIEW.lock() {
+        *preview = None;
+    }
+    if let Ok(mut cache) = KEY_CACHE.lock() {
+        *cache = None;
+    }
+}
+
 /// 附件区块的交互动作（闭包内收集，闭包外统一派发）。
 enum Action {
     /// 打开上传文件选择器。
@@ -352,7 +383,17 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
             "附件已上传",
             format!("{} · {}", meta.name, fmt_bytes(meta.size_bytes)),
         ),
-        Err(e) => app.toast_err("保存失败", e.to_string()),
+        Err(e) => {
+            // 原子回滚（Wave 8）：密文文件已写入，但保险库保存失败时
+            // 元数据不得残留——移除刚 push 的元数据并尽力删除密文文件，
+            // 恢复到上传前的一致状态。
+            if let Some(item) = app.item_mut(&item_id) {
+                item.attachments.retain(|a| a.id != meta.id);
+            }
+            let vault_path = storage_vault_path(app);
+            let _ = keyvault_core::attachments::delete(&vault_path, &meta);
+            app.toast_err("上传已回滚", format!("保存保险库失败：{e}"));
+        }
     }
 }
 
@@ -383,13 +424,35 @@ fn handle_save_chosen(
             return;
         }
     };
-    match std::fs::write(&dest, &data) {
+    // 解密后的附件是敏感明文：Unix 下以 0600 权限创建写出（Wave 8）。
+    match write_secret_file(&dest, &data) {
         Ok(()) => app.toast_ok(
             "附件已导出",
             format!("{} → {}", meta.name, dest.display()),
         ),
         Err(e) => app.toast_err("导出失败", format!("写入文件失败: {e}")),
     }
+}
+
+/// 以 0600 权限写出敏感文件（Unix；其他平台普通写出）。
+fn write_secret_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        // 显式回设（掩码可能已降低实际权限）。
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, data)
 }
 
 /// 预览切换：同一附件再点 → 收起；否则读取预览（派生密钥一次）。
@@ -434,7 +497,14 @@ fn toggle_preview(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) {
     }
 }
 
-/// 删除附件：core 删密文（幂等）→ 移除元数据 → 清预览 → 保存保险库。
+/// 删除附件（Wave 8 安全顺序：先移除元数据并落盘，成功后再删密文文件）。
+///
+/// 顺序理由（可恢复性）：删密文文件是不可逆的物理删除。先移元数据 +
+/// `save_vault`——若保存失败，内存中的元数据可原地恢复（用户重试即可，
+/// 密文仍在，零损失）；保存成功后删文件若失败，只留下磁盘上的**孤儿
+/// 密文**（浪费空间但不可见、无危害）。反之（旧顺序：先删文件）若
+/// `save_vault` 失败，会留下指向已不存在文件的**悬挂元数据**——UI 显示
+/// 一个可点击却永远读不出的附件，比孤儿密文更糟。
 fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) {
     let Some(meta) = app
         .item(Some(item_id))
@@ -443,14 +513,20 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
         app.toast_err("删除失败", "附件不存在");
         return;
     };
-    let vault_path = storage_vault_path(app);
-    if let Err(e) = keyvault_core::attachments::delete(&vault_path, &meta) {
-        app.toast_err("删除失败", e.to_string());
-        return;
-    }
+    // 1) 先移除元数据（保留克隆以便保存失败时回滚）。
     if let Some(item) = app.item_mut(item_id) {
         item.attachments.retain(|a| a.id != attachment_id);
     }
+    if let Err(e) = app.save_vault() {
+        // 回滚元数据，恢复删除前状态（密文未动）。
+        if let Some(item) = app.item_mut(item_id) {
+            item.attachments.push(meta);
+        }
+        app.toast_err("删除失败", format!("保存保险库失败：{e}"));
+        return;
+    }
+    // 2) 落盘成功后再删密文文件；失败仅提示（留下无害的孤儿密文）。
+    let vault_path = storage_vault_path(app);
     {
         let mut slot = lock_preview();
         if slot
@@ -460,18 +536,41 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
             *slot = None;
         }
     }
-    match app.save_vault() {
+    match keyvault_core::attachments::delete(&vault_path, &meta) {
         Ok(()) => app.toast_ok("附件已删除", format!("{} 的密文文件已移除", meta.name)),
-        Err(e) => app.toast_err("保存失败", e.to_string()),
+        Err(e) => app.toast_err(
+            "附件已从保险库移除",
+            format!("密文文件删除失败（将在磁盘残留，无危害）：{e}"),
+        ),
     }
 }
 
 /// 由主密码 + 保险库文件 salt/kdf 派生附件密钥（与库文件同源），并返回库路径。
+///
+/// Wave 8：解锁会话内按 `(lock_epoch, salt, path)` 缓存派生结果——Argon2id
+/// 派生是重操作，上传 / 导出 / 预览不再每次重派生。
 fn attachment_key_and_path(app: &KeyVaultApp) -> Option<([u8; 32], PathBuf)> {
     let password = app.master_password.as_ref()?;
     let file = app.vault_file.as_ref()?;
+    // 缓存命中（纪元 + 盐 + 路径全等）。
+    {
+        let cache = KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache
+            .as_ref()
+            .filter(|c| c.epoch == app.lock_epoch && c.salt == file.salt && c.path == file.path)
+        {
+            return Some((c.key, file.path.clone()));
+        }
+    }
     let key =
         keyvault_core::crypto::derive_key(password.as_str(), &file.salt, &file.kdf).ok()?;
+    let mut cache = KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some(CachedKey {
+        epoch: app.lock_epoch,
+        salt: file.salt,
+        path: file.path.clone(),
+        key,
+    });
     Some((key, file.path.clone()))
 }
 

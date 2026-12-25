@@ -99,6 +99,9 @@ pub struct KeyVaultApp {
     pub vault_path: PathBuf,
     /// 主密码（解锁期间驻留内存，锁定 / 退出时擦除）。
     pub master_password: Option<SecretString>,
+    /// 缓存的主密钥（Wave 8：解锁时 Argon2id 派生一次，之后每次
+    /// `save_vault` 经 `relock_with_key` 复用，免二次 KDF；锁定时丢弃）。
+    pub cached_master_key: Option<keyvault_core::crypto::MasterKey>,
     /// 打开的加密保险库文件头（密文驻留）。
     pub vault_file: Option<store::VaultFile>,
     /// 解锁后的明文保险库。
@@ -187,8 +190,6 @@ pub struct KeyVaultApp {
     // ===== 安全发送视图状态 =====
     /// 新建 Send 表单。
     pub send_draft: SendDraft,
-    /// 最近复制的 Send 内容展示。
-    pub send_last_copied: Option<String>,
 
     // ===== 设置页草稿（autofill 守卫见字段） =====
     /// 主题模式。
@@ -279,6 +280,14 @@ pub struct KeyVaultApp {
     pub clipboard_label: String,
     /// 自动锁定截止时刻。
     pub auto_lock_deadline: Option<Instant>,
+    /// 锁定纪元（每次 `lock_now` 递增；模块级 / 视图局部明文据此失效）。
+    pub lock_epoch: u64,
+    /// keyvaultd 最近一次异步探测结果（`DaemonProbed` 回写；锁定页入口消费）。
+    pub daemon_status: Option<crate::daemon_client::StatusInfo>,
+    /// 启动一次性服务模式接管判断是否已做（防轮询到达的探测重复触发接管）。
+    pub daemon_takeover_checked: bool,
+    /// 待确认删除的账户 ID（确认弹窗见 `views::accounts`）。
+    pub modal_confirm_delete_account: Option<String>,
 
     // ===== 主导航 =====
     /// 当前页签。
@@ -318,6 +327,7 @@ impl KeyVaultApp {
             cfg_path,
             cfg: cfg.clone(),
             master_password: None,
+            cached_master_key: None,
             vault_file: None,
             vault: None,
             lock_password: String::new(),
@@ -354,7 +364,6 @@ impl KeyVaultApp {
             cloud_busy: false,
             sync_conflicts: SyncConflictUi::default(),
             send_draft: SendDraft::default(),
-            send_last_copied: None,
             set_theme: cfg.theme,
             set_accent: cfg.accent,
             set_compact: cfg.compact,
@@ -398,6 +407,10 @@ impl KeyVaultApp {
             clipboard_deadline: None,
             clipboard_label: String::new(),
             auto_lock_deadline: None,
+            lock_epoch: 0,
+            daemon_status: None,
+            daemon_takeover_checked: false,
+            modal_confirm_delete_account: None,
         }
     }
 
@@ -442,62 +455,6 @@ impl KeyVaultApp {
         self.push_toast(ToastTone::Error, title, body);
     }
 
-    /// 剪贴板清空秒数（设置草稿优先）。
-    pub fn clipboard_secs(&self) -> u64 {
-        self.set_clip_clear.max(1) as u64
-    }
-
-    /// 复制文本到剪贴板并启动自动清空倒计时。
-    pub fn copy_secret(&mut self, text: &str, label: &str) {
-        if platform::copy_text(text) {
-            self.clipboard_deadline =
-                Some(Instant::now() + std::time::Duration::from_secs(self.clipboard_secs()));
-            self.clipboard_label = label.to_owned();
-            self.toast_ok(
-                "已复制",
-                format!("{label} 已进入剪贴板，{} 秒后自动清空", self.clipboard_secs()),
-            );
-        } else {
-            self.toast_err("复制失败", "剪贴板不可用");
-        }
-    }
-
-    /// 立即清空剪贴板。
-    pub fn clear_clipboard_now(&mut self) {
-        platform::clear_clipboard();
-        self.clipboard_deadline = None;
-        self.clipboard_label.clear();
-    }
-
-    /// 触碰自动锁定计时（用户活跃时调用）。
-    pub fn touch_auto_lock(&mut self) {
-        if self.set_auto_lock > 0 {
-            self.auto_lock_deadline = Some(
-                Instant::now() + std::time::Duration::from_secs(self.set_auto_lock as u64 * 60),
-            );
-        } else {
-            self.auto_lock_deadline = None;
-        }
-    }
-
-    /// 立即锁定：擦除主密码、明文保险库与 Bitwarden 云端会话。
-    pub fn lock_now(&mut self) {
-        self.locked = true;
-        self.master_password = None;
-        self.vault = None;
-        self.vault_selected = None;
-        self.vault_reveal_pw = false;
-        // 云端会话随锁定一并丢弃（Bearer + 用户密钥不再驻留内存）。
-        self.bw_session = None;
-        self.bw_session_account = None;
-        self.bw_sync_target = None;
-        self.sync_conflicts.clear();
-        self.lock_password.clear();
-        self.lock_confirm.clear();
-        self.clear_clipboard_now();
-        self.refresh_tray();
-    }
-
     /// 托盘状态刷新（锁定态 / 驻留勾选变化后调用）。
     pub fn refresh_tray(&mut self) {
         if let Some(tray) = &self.tray {
@@ -511,6 +468,10 @@ impl KeyVaultApp {
     pub fn try_unlock(&mut self, password: &str) -> Result<(), CoreError> {
         let file = store::open(&self.vault_path)?;
         let vault = file.unlock(password)?;
+        // Wave 8：顺手派生并缓存主密钥（salt / kdf 与 unlock 内部一致），
+        // 之后每次 `save_vault` 免二次 Argon2id；失败不影响解锁结果。
+        self.cached_master_key =
+            keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
         self.vault_file = Some(file);
         self.vault = Some(vault);
         self.vault_rev += 1;
@@ -536,6 +497,8 @@ impl KeyVaultApp {
             last_sync_at: None,
         });
         let file = store::create(&self.vault_path, password, &vault)?;
+        self.cached_master_key =
+            keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
         self.vault_file = Some(file);
         self.vault = Some(vault);
         self.vault_rev += 1;
@@ -552,6 +515,8 @@ impl KeyVaultApp {
         let vault = crate::demo::demo_vault();
         let password = crate::demo::DEMO_PASSWORD;
         if let Ok(file) = store::create(&self.vault_path, password, &vault) {
+            self.cached_master_key =
+                keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
             self.vault_file = Some(file);
             self.vault = Some(vault);
             self.vault_rev += 1;
@@ -565,6 +530,11 @@ impl KeyVaultApp {
     }
 
     /// 立即保存保险库（重新加密 + 原子写 + 备份轮换）。
+    ///
+    /// Wave 8：优先复用缓存的主密钥走 `relock_with_key`（免二次 Argon2id）；
+    /// 缓存缺失时回退主密码现派生。`vault` / `vault_file` 不可用即返回
+    /// `Err`（此前 `vault_file` 为 `None` 时静默成功的路径会让调用方误以为
+    /// 已落盘——错误必须向上传播由 UI 提示）。
     pub fn save_vault(&mut self) -> Result<(), CoreError> {
         // 修订号递增：过滤缓存随之失效（所有内容变更路径都经过本方法）。
         self.vault_rev += 1;
@@ -572,15 +542,22 @@ impl KeyVaultApp {
             .vault
             .as_ref()
             .ok_or_else(|| CoreError::other("保险库未解锁"))?;
-        let password = self
-            .master_password
+        let file = self
+            .vault_file
             .as_ref()
-            .map(SecretString::as_str)
-            .ok_or_else(|| CoreError::other("主密码不可用"))?;
-        if let Some(file) = &self.vault_file {
-            file.relock(vault, password)?;
-            self.toast_ok("已保存", "保险库已加密写入并轮换备份");
+            .ok_or_else(|| CoreError::other("保险库文件句柄不可用"))?;
+        if let Some(key) = self.cached_master_key.as_ref() {
+            file.relock_with_key(vault, key)?;
+        } else {
+            let password = self
+                .master_password
+                .as_ref()
+                .map(SecretString::as_str)
+                .ok_or_else(|| CoreError::other("主密码不可用"))?;
+            let key = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf)?;
+            file.relock_with_key(vault, &key)?;
         }
+        self.toast_ok("已保存", "保险库已加密写入并轮换备份");
         Ok(())
     }
 
@@ -745,6 +722,11 @@ impl KeyVaultApp {
     }
 
     /// 弹窗内提交编辑草稿（modals.rs 调用）。
+    ///
+    /// Wave 8 P0-2：更新走 [`EditDraft::merge_into`] 合并语义——`fields` /
+    /// `attachments` / `folder_id` / `expires_at` / `password_changed_at` /
+    /// 次要 URLs / 既有 `TotpConfig` 参数等不在草稿中的数据**原样保留**
+    /// （此前的 `*item = to_item(...)` 全量覆盖是丢字段根因）。
     pub fn commit_edit(&mut self) -> Result<(), CoreError> {
         let editing_id = self.edit_draft.editing_id.clone();
         let now = chrono::Utc::now();
@@ -755,8 +737,7 @@ impl KeyVaultApp {
         match editing_id {
             Some(id) => {
                 if let Some(item) = vault.item_mut(&id) {
-                    let created_at = item.created_at;
-                    *item = self.edit_draft.to_item(&item.account_id.clone(), &id, created_at);
+                    EditDraft::merge_into(&self.edit_draft, item, now);
                     item.updated_at = now;
                 }
                 // Wave 1：编辑过的条目打本地脏标记（无 Bitwarden 映射时为

@@ -82,7 +82,7 @@ impl MasterKey {
     }
 
     /// AEAD 加密（随机 nonce，返回 `nonce || ct+tag`）。
-    pub fn seal(&self, plaintext: &[u8]) -> Vec<u8> {
+    pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
         seal(&self.0, plaintext)
     }
 
@@ -132,12 +132,13 @@ pub fn derive_key(password: &str, salt: &[u8], params: &KdfParams) -> Result<[u8
 }
 
 /// AEAD 加密：随机 24 字节 nonce，返回 `nonce(24) || ciphertext+tag(16)`。
-pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Vec<u8> {
+pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
     let nonce = random_nonce();
-    let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
+    let mut sealed =
+        Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
     sealed.extend_from_slice(&nonce);
-    sealed.extend_from_slice(&ciphertext_with_nonce(key, &nonce, plaintext));
-    sealed
+    sealed.extend_from_slice(&ciphertext_with_nonce(key, &nonce, plaintext)?);
+    Ok(sealed)
 }
 
 /// AEAD 解密：输入为 [`seal`] 输出（`nonce(24) || ct+tag`）。
@@ -179,17 +180,17 @@ pub(crate) fn random_nonce() -> [u8; NONCE_LEN] {
 
 /// 指定 nonce 的加密（返回 `ct+tag`，不含 nonce）。
 ///
-/// AEAD 加密在真实输入规模（< 256 GiB）下不会失败；万一失败返回空密文，
-/// 由 [`decrypt`] 的密文长度校验兜底拒绝。
+/// 失败（真实输入规模下不会发生；超出 AEAD 单密文上限时触发）返回
+/// [`CoreError::Crypto`]，由调用方显式传播——不再静默产出空密文。
 pub(crate) fn ciphertext_with_nonce(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
     plaintext: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, CoreError> {
     let cipher = XChaCha20Poly1305::new(&Key::from(*key));
     cipher
         .encrypt(&XNonce::from(*nonce), plaintext)
-        .unwrap_or_default()
+        .map_err(|_| CoreError::Crypto("XChaCha20-Poly1305 加密失败".into()))
 }
 
 /// 指定 nonce 的解密（输入为 `ct+tag`，不含 nonce）。
@@ -228,7 +229,7 @@ mod tests {
             &[0u8; 256][..],
             &[0xFF; 1024][..],
         ] {
-            let sealed = seal(&key, plaintext);
+            let sealed = seal(&key, plaintext).expect("加密必须成功");
             assert_eq!(sealed.len(), plaintext.len() + NONCE_LEN + TAG_LEN);
             let opened = open(&key, &sealed).expect("解密必须成功");
             assert_eq!(opened, plaintext);
@@ -239,7 +240,7 @@ mod tests {
     fn wrong_key_is_rejected() {
         let key = rand::random::<[u8; KEY_LEN]>();
         let other = rand::random::<[u8; KEY_LEN]>();
-        let sealed = seal(&key, b"top secret");
+        let sealed = seal(&key, b"top secret").expect("加密必须成功");
         // 同 nonce 布局，错误密钥必须被拒（tag 校验失败）。
         let err = open(&other, &sealed).unwrap_err();
         assert!(matches!(err, CoreError::Crypto(_)), "实际错误: {err:?}");
@@ -248,7 +249,7 @@ mod tests {
     #[test]
     fn tampered_ciphertext_is_rejected() {
         let key = rand::random::<[u8; KEY_LEN]>();
-        let mut sealed = seal(&key, b"integrity matters");
+        let mut sealed = seal(&key, b"integrity matters").expect("加密必须成功");
         let last = sealed.len() - 1;
         sealed[last] ^= 0x01;
         assert!(open(&key, &sealed).is_err());
@@ -264,8 +265,8 @@ mod tests {
     #[test]
     fn seal_nonce_is_random_per_call() {
         let key = rand::random::<[u8; KEY_LEN]>();
-        let a = seal(&key, b"same plaintext");
-        let b = seal(&key, b"same plaintext");
+        let a = seal(&key, b"same plaintext").expect("加密必须成功");
+        let b = seal(&key, b"same plaintext").expect("加密必须成功");
         // nonce 随机 → 两次封装置不同（2^-192 概率碰撞可忽略）。
         assert_ne!(a[..NONCE_LEN], b[..NONCE_LEN]);
         assert_ne!(a[NONCE_LEN..], b[NONCE_LEN..]);
@@ -312,7 +313,7 @@ mod tests {
         assert_eq!(std::format!("{key:?}"), "MasterKey(«已遮蔽»)");
         assert_eq!(key.as_array(), &[0x41; KEY_LEN]);
         // derive / seal / open 与自由函数行为一致。
-        let sealed = key.seal(b"payload");
+        let sealed = key.seal(b"payload").expect("加密必须成功");
         assert_eq!(key.open(&sealed).expect("解密失败"), b"payload");
     }
 

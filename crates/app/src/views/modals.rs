@@ -10,6 +10,7 @@ use cpui::{FileDialog, IconName, Style, Ui};
 use keyvault_core::model::{Account, AccountKind, ItemKindTag, Vault};
 
 use crate::app::{KeyVaultApp, ToastTone};
+use crate::bus::AppMsg;
 use crate::edit::{AddAccountKind, EditDraft, KindDraft};
 use crate::platform;
 
@@ -19,10 +20,6 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if app.modal_edit_open {
         app.modal_edit_open = false;
         ui.open_dialog("edit_item");
-    }
-    if app.modal_export_open {
-        app.modal_export_open = false;
-        ui.open_dialog("export_backup");
     }
     if app.modal_hotkeys_open {
         app.modal_hotkeys_open = false;
@@ -51,11 +48,13 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_edit_item(app, ui);
     render_add_account(app, ui);
     render_confirm_delete(app, ui);
-    render_export_backup(app, ui);
+    // 账户删除确认（Wave 8：accounts 页危险操作统一走确认弹窗）。
+    super::accounts::render_delete_confirm(app, ui);
     render_hotkey_help(app, ui);
     super::modals_browser::render_pair(app, ui);
     super::modals_sync::render(app, ui);
     super::modals_ssh::render(app, ui);
+    // modals_kdbx：.kdbx4 导出弹窗 + 加密备份弹窗（Wave 8 迁入）。
     super::modals_kdbx::render(app, ui);
     super::modals_account_edit::render(app, ui);
 
@@ -65,9 +64,6 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
     if ui.dialog_dismissed("confirm_delete") {
         app.modal_confirm_delete = None;
-    }
-    if ui.dialog_dismissed("export_backup") {
-        app.modal_export_password.clear();
     }
 }
 
@@ -81,7 +77,8 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         "新建条目"
     };
     ui.dialog("edit_item").title(title).children(|ui| {
-        // 类型切换：changed 时重置类型化草稿。
+        // 类型切换：changed 时按需重置类型化草稿（Wave 8：有数据先确认）。
+        let tag_before = app.edit_draft.kind_tag;
         let kind_changed = ui
             .segmented(&mut app.edit_draft.kind_tag)
             .children(|group| {
@@ -93,44 +90,88 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 group.item(ItemKindTag::Env, "环境变量");
             });
         if kind_changed {
-            app.edit_draft.kind_draft = EditDraft::blank_with(
-                app.edit_draft.account_id.clone(),
-                app.edit_draft.kind_tag,
-            )
-            .kind_draft;
+            if app.edit_draft.kind_draft_is_blank() {
+                app.edit_draft.kind_draft = EditDraft::blank_with(
+                    app.edit_draft.account_id.clone(),
+                    app.edit_draft.kind_tag,
+                )
+                .kind_draft;
+            } else {
+                // 类型化草稿有实质内容：切换会清空 → 暂存目标并回滚显示，
+                // 经下方确认横幅二次确认（Wave 8 防误清）。
+                app.edit_draft.pending_kind = Some(app.edit_draft.kind_tag);
+                app.edit_draft.kind_tag = tag_before;
+            }
+        }
+        // 待确认的类型切换横幅（确认 → 清空并切换；取消 → 放弃）。
+        if let Some(target) = app.edit_draft.pending_kind {
+            ui.alert(format!(
+                "切换类型到「{}」将清空当前类型已填写的专有字段（如卡号 / 私钥），确定继续？",
+                target.label()
+            ))
+            .warning();
+            let mut confirm_switch = false;
+            let mut cancel_switch = false;
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                cancel_switch = ui.button("保持当前类型").outline().small().clicked();
+                confirm_switch = ui.button("确认切换").danger().small().clicked();
+            });
+            if confirm_switch {
+                app.edit_draft.kind_tag = target;
+                app.edit_draft.kind_draft = EditDraft::blank_with(
+                    app.edit_draft.account_id.clone(),
+                    target,
+                )
+                .kind_draft;
+                app.edit_draft.pending_kind = None;
+            } else if cancel_switch {
+                app.edit_draft.pending_kind = None;
+            }
         }
 
-        // 基本字段。
+        // 基本字段（Wave 8：按 kind_tag 裁剪——笔记不显示用户名 / 密码 /
+        // URL / TOTP，支付卡 / 身份的秘密在各自类型字段内，SSH 密钥的
+        // 秘密是私钥；避免无关字段误导录入）。
+        let tag = app.edit_draft.kind_tag;
+        let show_username =
+            matches!(tag, ItemKindTag::Login | ItemKindTag::SshKey | ItemKindTag::Env);
+        let show_secret = matches!(tag, ItemKindTag::Login);
         field(ui, "名称", |ui| {
             ui.text_input(&mut app.edit_draft.name).placeholder("条目名称").w_fill();
         });
-        field(ui, "用户名", |ui| {
-            ui.text_input(&mut app.edit_draft.username).placeholder("用户名或邮箱").w_fill();
-        });
-        field(ui, "密码", |ui| {
-            ui.text_input(&mut app.edit_draft.password)
-                .password()
-                .revealable()
-                .w_fill();
-        });
-        // 确认密码仅在新建条目时需要（编辑已有条目不强制再次确认）。
-        if app.edit_draft.editing_id.is_none() {
-            field(ui, "确认密码", |ui| {
-                ui.text_input(&mut app.edit_draft.password_confirm)
+        if show_username {
+            field(ui, "用户名", |ui| {
+                ui.text_input(&mut app.edit_draft.username)
+                    .placeholder("用户名或邮箱")
+                    .w_fill();
+            });
+        }
+        if show_secret {
+            field(ui, "密码", |ui| {
+                ui.text_input(&mut app.edit_draft.password)
                     .password()
                     .revealable()
                     .w_fill();
             });
+            // 确认密码仅在新建登录条目时需要（编辑已有条目不强制再次确认）。
+            if app.edit_draft.editing_id.is_none() {
+                field(ui, "确认密码", |ui| {
+                    ui.text_input(&mut app.edit_draft.password_confirm)
+                        .password()
+                        .revealable()
+                        .w_fill();
+                });
+            }
+            field(ui, "URL", |ui| {
+                ui.text_input(&mut app.edit_draft.url).placeholder("https://").w_fill();
+            });
+            field(ui, "TOTP 密钥", |ui| {
+                ui.text_input(&mut app.edit_draft.totp)
+                    .placeholder("Base32 或 otpauth:// URI")
+                    .w_fill()
+                    .mono();
+            });
         }
-        field(ui, "URL", |ui| {
-            ui.text_input(&mut app.edit_draft.url).placeholder("https://").w_fill();
-        });
-        field(ui, "TOTP 密钥", |ui| {
-            ui.text_input(&mut app.edit_draft.totp)
-                .placeholder("Base32 或 otpauth:// URI")
-                .w_fill()
-                .mono();
-        });
         field(ui, "标签", |ui| {
             ui.text_input(&mut app.edit_draft.tags)
                 .placeholder("逗号分隔，如 工作, 开发")
@@ -200,8 +241,14 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 field(ui, "公钥", |ui| {
                     ui.text_input(public_key).w_fill().mono();
                 });
-                field(ui, "私钥", |ui| {
-                    ui.text_input(private_key).password().revealable().w_fill().mono();
+                // 私钥走多行 textarea（Wave 8：OpenSSH PEM 天然多行，
+                // 单行 password 输入框无法正确承载 / 编辑）。
+                label_row(ui, "私钥", |ui| {
+                    ui.textarea(private_key)
+                        .placeholder("-----BEGIN OPENSSH PRIVATE KEY-----")
+                        .h(140)
+                        .w_fill()
+                        .mono();
                 });
                 field(ui, "算法", |ui| {
                     ui.text_input(key_type).w_fill().mono();
@@ -237,15 +284,16 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.close_dialog("edit_item");
         } else if save {
             let name_empty = app.edit_draft.name.trim().is_empty();
-            // 统一规则：确认框仅新建时显示；两个密码框均非空且不相等时才报错。
+            // pw_mismatch 修正（Wave 8）：新建且已输入密码时，确认框**必须
+            // 已填写且一致**——此前「确认框为空则跳过校验」会放过漏填。
             let pw_mismatch = app.edit_draft.editing_id.is_none()
                 && !app.edit_draft.password.is_empty()
-                && !app.edit_draft.password_confirm.is_empty()
-                && app.edit_draft.password != app.edit_draft.password_confirm;
+                && (app.edit_draft.password_confirm.is_empty()
+                    || app.edit_draft.password != app.edit_draft.password_confirm);
             if name_empty {
                 app.push_toast(ToastTone::Warning, "请填写名称", "名称不能为空");
             } else if pw_mismatch {
-                app.push_toast(ToastTone::Warning, "密码不一致", "两次输入的密码不相同");
+                app.push_toast(ToastTone::Warning, "密码不一致", "请完整填写确认密码且两次输入相同");
             } else {
                 match app.commit_edit() {
                     Ok(()) => {
@@ -470,30 +518,36 @@ fn create_account(app: &mut KeyVaultApp) {
         });
     }
 
-    // Kdbx 且密码非空：尝试导入条目（失败仅提示，账户保留）。
+    // Kdbx 且密码非空：后台导入条目（Wave 8 卸载：解密 + 解析重活在
+    // UiBus 线程，UI 零阻塞），结果经 `KdbxImportDone` 回来后并入 + 落盘。
+    // 失败仅 Toast，账户保留（用户可再试）。口令经 `SecretString` 移交
+    // （Drop 即擦除，不驻留裸 String）。
     if let AddAccountKind::Kdbx { file_path, password } = &draft.kind {
-        let path = file_path.trim();
+        let path = file_path.trim().to_owned();
         if !path.is_empty() && !password.is_empty() {
-            match keyvault_core::kdbx::import_kdbx(
-                std::path::Path::new(path),
-                Some(password.as_str()),
-            ) {
-                Ok((_label, mut items)) => {
-                    for item in &mut items {
-                        item.account_id = id.clone();
-                    }
-                    let count = items.len();
-                    if let Some(vault) = app.vault.as_mut() {
-                        vault.items.extend(items);
-                    }
-                    app.toast_ok("KDBX 已导入", format!("{} 条", count));
-                }
-                Err(e) => app.toast_err("KDBX 导入失败", e.to_string()),
+            if let Some(bus) = app.bus.clone() {
+                let password = keyvault_core::model::SecretString::new(password.clone());
+                let account_id = id.clone();
+                bus.spawn(move |bus| {
+                    let result = keyvault_core::kdbx::import_kdbx(
+                        std::path::Path::new(&path),
+                        Some(password.as_str()),
+                    )
+                    .map_err(|e| e.to_string());
+                    bus.send(AppMsg::KdbxImportDone {
+                        account_id,
+                        result: Box::new(result),
+                    });
+                });
+            } else {
+                app.toast_err("导入未发起", "消息总线不可用");
             }
         }
     }
 
-    let _ = app.save_vault();
+    if let Err(e) = app.save_vault() {
+        app.toast_err("保存失败", e.to_string());
+    }
     app.refresh_watchtower();
     app.modal_add_account = None;
 }
@@ -554,73 +608,7 @@ fn render_confirm_delete(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
 }
 
-// ===== 4. 加密备份弹窗 =====
-
-/// 加密备份弹窗（key = "export_backup"）：口令 + 导出到 .kvbak。
-fn render_export_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    ui.dialog("export_backup")
-        .title("创建加密备份")
-        .children(|ui| {
-            ui.text("备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。")
-                .text_sm()
-                .muted();
-            field(ui, "备份口令", |ui| {
-                ui.text_input(&mut app.modal_export_password)
-                    .password()
-                    .revealable()
-                    .placeholder("输入备份口令")
-                    .w_fill();
-            });
-
-            let pw_empty = app.modal_export_password.is_empty();
-            let mut cancel = false;
-            let mut go = false;
-            ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                cancel = ui.button("取消").outline().small().clicked();
-                go = ui
-                    .button("创建备份")
-                    .primary()
-                    .small()
-                    .icon(IconName::Lock)
-                    .disabled(pw_empty)
-                    .clicked();
-            });
-
-            // 先算 owned 结果（借用即时结束），再写盘与提示。
-            if cancel {
-                app.modal_export_password.clear();
-                ui.close_dialog("export_backup");
-            } else if go {
-                let password = app.modal_export_password.clone();
-                let backup = app
-                    .vault
-                    .as_ref()
-                    .map(|v| keyvault_core::export::export_encrypted_backup(v, &password));
-                let target = app.vault_path.parent().map(|dir| {
-                    dir.join(format!(
-                        "keyvault-backup-{}.kvbak",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
-                    ))
-                });
-                match (backup, target) {
-                    (Some(Ok(text)), Some(path)) => match std::fs::write(&path, text) {
-                        Ok(()) => {
-                            app.toast_ok("备份已创建", format!("{}", path.display()));
-                            app.modal_export_password.clear();
-                            ui.close_dialog("export_backup");
-                        }
-                        Err(e) => app.toast_err("备份失败", e.to_string()),
-                    },
-                    (Some(Err(e)), _) => app.toast_err("备份失败", e.to_string()),
-                    (None, _) | (_, None) => {
-                        app.toast_err("备份失败", "保险库未解锁或无法确定备份路径")
-                    }
-                }
-            }
-        });
-}
-
-// ===== 5. 快捷键说明弹窗 =====
+// ===== 4. 快捷键说明弹窗 =====
 
 /// 快捷键说明弹窗（key = "hotkey_help"）：两条全局热键 + 页面内操作提示。
 fn render_hotkey_help(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {

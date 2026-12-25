@@ -1,23 +1,36 @@
-//! 轻量服务代理主视图（Wave 7.5 Track C）。
+//! 轻量服务代理主视图（Wave 7.5 Track C；Wave 8 Track C 异步化重构）。
 //!
 //! `cfg.daemon.enabled` 且 `keyvaultd` 已解锁时无感接管主界面：本窗口
 //! **不解密本地 `.kvlt`**，数据经 `DaemonClient` 现取现用（仅缓存列表摘要
 //! 与当前选中条目详情，换选即弃）；跨帧状态走模块级 `static Mutex`（零
-//! 新增依赖、零改动 `app.rs`），渲染照 `settings_service.rs` 惯用法。
+//! 新增依赖、零改动 `app.rs`）。
+//!
+//! Wave 8 三条铁律：
+//! - **渲染前 drop 全局守卫**：每帧只在「维护决策 + 快照」「动作回写」
+//!   两个短临界区内持锁，渲染与 IPC 全程无锁（防跨渲染持锁死锁）；
+//! - **IPC 全部后台线程**：搜索 / 详情 / TOTP / 备份 / 生成 / 解锁 /
+//!   锁定各起独立线程（独立连接），结果经短临界区写回；进行中置
+//!   `fetching` + `request_repaint_after` 轮询采纳（无可用总线消息变体，
+//!   不动 bus.rs）；
+//! - **Enter 不再全局劫持**：搜索输入框用自身 `submitted()`（回车提交
+//!   搜索），错误条 `unlock_pw` 的回车提交「解锁并继续」，互不干扰。
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use cpui::{IconName, Key, Style, Tone, Ui};
+use cpui::{IconName, Style, Tone, Ui};
 
-use crate::app::KeyVaultApp;
+use crate::app::{KeyVaultApp, ToastTone};
 use crate::daemon_client::{self, DaemonClient, StatusInfo};
 use crate::daemon_ops::{DaemonItemDetail, DaemonListItem};
 
+/// 后台线程 → UI 的 Toast 交接队列（独立于视图状态——「锁定服务」等动作
+/// 会 deactivate 清空状态，Toast 仍需送达）。
+static PENDING_TOASTS: Mutex<Vec<(ToastTone, String, String)>> = Mutex::new(Vec::new());
+
 /// 服务代理跨帧 UI 状态。
 struct DaemonUiState {
-    /// 常驻控制连接（出错即弃，下次操作自动重连）+ status 快照（顶栏条目数）。
-    client: Option<DaemonClient>,
+    /// status 快照（顶栏条目数）。
     status: StatusInfo,
     /// 搜索词 + 列表缓存（摘要，不含密码）+ 首次加载标志。
     query: String,
@@ -33,12 +46,13 @@ struct DaemonUiState {
     reveal_pw: bool,
     unlock_pw: String,
     error: String,
+    /// 后台取数进行中（渲染帧据此轮询重绘）。
+    fetching: bool,
 }
 
 impl DaemonUiState {
     fn new(status: StatusInfo) -> Self {
         Self {
-            client: None,
             status,
             query: String::new(),
             items: Vec::new(),
@@ -50,6 +64,7 @@ impl DaemonUiState {
             reveal_pw: false,
             unlock_pw: String::new(),
             error: String::new(),
+            fetching: false,
         }
     }
 }
@@ -82,53 +97,12 @@ pub fn deactivate() {
     *lock_state() = None;
 }
 
-/// 出错路径：丢弃连接（下次操作重连）并记录文案。
-fn fail(st: &mut DaemonUiState, err: String) {
-    st.client = None;
-    st.error = err;
-}
-
-/// 确保连接在场后执行一次操作（连接 / 操作失败统一 `Err`）。
-fn call<T>(
-    st: &mut DaemonUiState,
-    op: impl FnOnce(&mut DaemonClient) -> Result<T, String>,
-) -> Result<T, String> {
-    if st.client.is_none() {
-        st.client = Some(DaemonClient::connect(&daemon_client::default_socket_path())?);
-    }
-    st.client.as_mut().map(op).unwrap_or_else(|| Err("连接不可用".to_owned()))
-}
-
-/// 执行搜索（同步 ≤2s，照 settings_service 惯例；失败 → 解锁条）。
-fn search(st: &mut DaemonUiState) {
-    st.loaded = true;
-    let query = st.query.clone();
-    match call(st, |c| c.list(&query, 100)) {
-        Ok(items) => { st.items = items; st.error.clear(); }
-        Err(e) => fail(st, e),
-    }
-}
-
-/// 取选中条目详情（现取现用；成功即推进 detail_for）。
-fn fetch_detail(st: &mut DaemonUiState) {
-    let Some(id) = st.selected.clone() else { return; };
-    match call(st, |c| c.get(&id)) {
-        Ok(d) => { st.detail = Some(d); st.detail_for = Some(id); st.error.clear(); }
-        Err(e) => fail(st, e),
-    }
-}/// 取选中条目 TOTP 现码（列表徽章或详情 URI 命中才请求）。
-fn fetch_totp(st: &mut DaemonUiState) {
-    let has = st.selected.as_deref().is_some_and(|id| {
-        st.items.iter().any(|i| i.id == id && i.has_totp)
-            || st.detail.as_ref().is_some_and(|d| d.totp_uri.is_some())
-    });
-    let Some(id) = st.selected.clone() else { return; };
-    if has {
-        match call(st, |c| c.totp(&id)) {
-            Ok(t) => st.totp = Some((t.code, t.remaining_secs.max(1), Instant::now())),
-            Err(e) => fail(st, e),
-        }
-    }
+/// 后台线程推入一条 Toast（UI 线程渲染帧统一 drain）。
+fn push_toast(tone: ToastTone, title: &str, body: String) {
+    PENDING_TOASTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((tone, title.to_owned(), body));
 }
 
 /// 密码遮蔽（与 vault/detail.rs mask_secret 同语义）。
@@ -157,30 +131,110 @@ fn copy_row(
     });
 }
 
+/// 选中条目是否需要 TOTP（列表徽章或详情 URI 命中）。
+fn needs_totp(st: &DaemonUiState) -> bool {
+    st.selected.as_deref().is_some_and(|id| {
+        st.items.iter().any(|i| i.id == id && i.has_totp)
+            || st.detail.as_ref().is_some_and(|d| d.totp_uri.is_some())
+    })
+}
+
+/// 渲染帧快照（渲染全程与全局状态无借用关系）。
+struct Snapshot {
+    status_item_count: usize,
+    loaded: bool,
+    rows: Vec<DaemonListItem>,
+    selected: Option<String>,
+    detail: Option<DaemonItemDetail>,
+    totp: Option<(String, u64)>,
+    error: String,
+    query: String,
+    unlock_pw: String,
+    reveal_pw: bool,
+    fetching: bool,
+}
+
+/// 后台取数线程：连接失败 / 操作失败 → 写错误文案（连接即弃，下次重连）。
+fn bg_thread(job: impl FnOnce(DaemonClient) + Send + 'static) {
+    std::thread::spawn(move || {
+        if let Ok(client) = DaemonClient::connect(&daemon_client::default_socket_path()) {
+            job(client);
+        } else {
+            let mut guard = lock_state();
+            if let Some(st) = guard.as_mut() {
+                st.fetching = false;
+                st.error = "连接 keyvaultd 失败（服务可能已停止）".to_owned();
+            }
+        }
+    });
+}
+
 /// 服务代理主视图渲染（`App::ui` 在 `is_active()` 时整窗调用）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let mut guard = lock_state();
-    let Some(st) = guard.as_mut() else { return; };
-
-    // TOTP 倒计时 / 剪贴板清空需每秒重绘。
+    // TOTP 倒计时 / 剪贴板清空需每秒重绘；后台取数进行中加密集轮询。
     ui.request_repaint_after(Duration::from_secs(1));
 
-    // 首帧加载 + 选中失效补取 + TOTP 过期重取（同步 ≤2s）。
-    if st.error.is_empty() {
-        if !st.loaded {
-            search(st);
+    // ===== 阶段 A：Toast 交接 + 维护决策 + 快照（短临界区，随即放锁）=====
+    let (snapshot, maintenance): (Option<Snapshot>, Option<&'static str>) = {
+        let mut guard = lock_state();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        // 后台 Toast 交接（含已 deactivate 的「锁定服务」结果）。
+        for (tone, title, body) in PENDING_TOASTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            app.push_toast(tone, title, body);
         }
-        if st.selected.is_some() && st.detail_for != st.selected {
-            fetch_detail(st);
+        // 维护性取数决策（首载 / 换选详情 / TOTP 过期）——只挑一种，
+        // 完成后的下一帧会再评估剩余需求。
+        let mut maintenance: Option<&'static str> = None;
+        if st.error.is_empty() && !st.fetching {
+            if !st.loaded {
+                maintenance = Some("initial");
+            } else if st.selected.is_some() && st.detail_for != st.selected {
+                maintenance = Some("detail");
+            } else {
+                let totp_stale = st
+                    .totp
+                    .as_ref()
+                    .is_some_and(|(_, rem, at)| at.elapsed().as_secs() >= *rem as u64);
+                if needs_totp(st) && (st.totp.is_none() || totp_stale) {
+                    maintenance = Some("totp");
+                }
+            }
         }
-        let totp_stale =
-            st.totp.as_ref().is_some_and(|(_, rem, at)| at.elapsed().as_secs() >= *rem as u64);
-        if st.totp.is_none() || totp_stale {
-            fetch_totp(st);
+        if maintenance.is_some() {
+            st.fetching = true;
         }
+        let snapshot = Snapshot {
+            status_item_count: st.status.item_count,
+            loaded: st.loaded,
+            rows: st.items.clone(),
+            selected: st.selected.clone(),
+            detail: st.detail.clone(),
+            totp: st.totp.as_ref().map(|(code, rem, at)| {
+                (code.clone(), (*rem as u64).saturating_sub(at.elapsed().as_secs()))
+            }),
+            error: st.error.clone(),
+            query: st.query.clone(),
+            unlock_pw: st.unlock_pw.clone(),
+            reveal_pw: st.reveal_pw,
+            fetching: st.fetching,
+        };
+        (Some(snapshot), maintenance)
+    }; // ← 全局守卫在此 drop：渲染与 IPC 全程不持锁。
+    let Some(snap) = snapshot else {
+        return;
+    };
+
+    if snap.fetching {
+        ui.request_repaint_after(Duration::from_millis(150));
     }
 
-    // ===== 快照（闭包内零 &mut 状态；照 vault/mod.rs RowView 模式）=====
+    // ===== 阶段 B：渲染（无锁；快照只读，动作全部延迟收集）=====
     let t = ui.theme();
     let accent = t.accent;
     let muted_fg = t.muted_foreground;
@@ -188,21 +242,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let surface = t.surface;
     let radius_sm = t.radius_sm;
     let selected_bg = accent.alpha(0.12);
-    let item_count = st.status.item_count;
-    let loaded = st.loaded;
-    let selected_id = st.selected.clone();
-    let rows = st.items.clone();
-    let detail = st.detail.clone();
-    let totp_view: Option<(String, u64)> = st
-        .totp
-        .as_ref()
-        .map(|(code, rem, at)| (code.clone(), (*rem as u64).saturating_sub(at.elapsed().as_secs())));
-    let error_text = st.error.clone();
-    let mut query = st.query.clone();
-    let mut unlock_pw = st.unlock_pw.clone();
-    let reveal_pw = st.reveal_pw;
+    let selected_id = snap.selected.clone();
+    let rows = snap.rows.clone();
+    let detail = snap.detail.clone();
+    let totp_view = snap.totp.clone();
+    let error_text = snap.error.clone();
+    let mut query = snap.query.clone();
+    let mut unlock_pw = snap.unlock_pw.clone();
+    let reveal_pw = snap.reveal_pw;
+    let item_count = snap.status_item_count;
+    let loaded = snap.loaded;
+    let fetching = snap.fetching;
 
-    // pending 动作（容器闭包外统一派发）。
     let (mut want_search, mut want_refresh, mut want_backup) = (false, false, false);
     let (mut want_lock_service, mut want_local, mut want_generate) = (false, false, false);
     let mut want_unlock_service = false;
@@ -218,31 +269,57 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 "服务代理模式 · keyvaultd 已连接（{item_count} 条条目，本窗口未解密本地库）"
             ))
             .font_semibold().truncate().w_fill();
-            if ui.button("刷新").outline().small().icon(IconName::Refresh).clicked() {
-                want_refresh = true;
+            let busy = fetching;
+            // 三个操作按钮逐个构建（Element 持有 &mut Ui，同一时刻只能存活一个）。
+            {
+                let mut b = ui.button("刷新").outline().small().icon(IconName::Refresh);
+                if busy {
+                    b = b.disabled(true);
+                }
+                if b.clicked() {
+                    want_refresh = true;
+                }
             }
-            if ui.button("立即备份").outline().small().icon(IconName::Archive).clicked() {
-                want_backup = true;
+            {
+                let mut b = ui.button("立即备份").outline().small().icon(IconName::Archive);
+                if busy {
+                    b = b.disabled(true);
+                }
+                if b.clicked() {
+                    want_backup = true;
+                }
             }
-            if ui.button("锁定服务").outline().small().icon(IconName::Lock).clicked() {
-                want_lock_service = true;
+            {
+                let mut b = ui.button("锁定服务").outline().small().icon(IconName::Lock);
+                if busy {
+                    b = b.disabled(true);
+                }
+                if b.clicked() {
+                    want_lock_service = true;
+                }
             }
             if ui.button("切换本地模式").ghost().small().icon(IconName::ArrowLeftRight).clicked() {
                 want_local = true;
             }
         });
 
-        // 搜索行（Enter 先于输入框认领，照 quick_search 惯用法）。
-        let pressed_enter = ui.take_key(Key::Enter);
+        // 搜索行（Wave 8：Enter 由输入框自身 submitted 语义处理，
+        // 不再全局 take_key 劫持——错误条的 unlock_pw 输入框回车不受影响）。
+        let mut search_submitted = false;
         ui.row().w_fill().gap(8).children(|ui| {
-            ui.text_input(&mut query)
+            let input = ui
+                .text_input(&mut query)
                 .placeholder("搜索条目（名称 / 用户名），回车执行")
                 .icon(IconName::Search)
                 .w_fill();
-            if ui.button("搜索").primary().small().icon(IconName::Search).clicked() || pressed_enter {
+            search_submitted = input.submitted();
+            if ui.button("搜索").primary().small().icon(IconName::Search).clicked() {
                 want_search = true;
             }
         });
+        if search_submitted {
+            want_search = true;
+        }
 
         // 主体：左列表 + 右详情。
         ui.row().w_fill().h_fill().gap(12).children(|ui| {
@@ -253,7 +330,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 ui.scroll().w_fill().h_fill().p(8).gap(4).children(|ui| {
                     if rows.is_empty() {
-                        ui.text(if loaded { "无匹配条目" } else { "加载中…" }).text_sm().muted();
+                        ui.text(if loaded { "无匹配条目" } else if fetching { "加载中…" } else { "无匹配条目" })
+                            .text_sm()
+                            .muted();
                     }
                     for row in &rows {
                         let selected = Some(&row.id) == selected_id.as_ref();
@@ -345,10 +424,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 服务端错误 → 主密码解锁并继续 / 返回本地模式。
         if !error_text.is_empty() {
             ui.alert(error_text.as_str()).danger();
+            let mut unlock_submitted = false;
             ui.row().w_fill().gap(8).children(|ui| {
-                ui.text_input(&mut unlock_pw)
+                let input = ui
+                    .text_input(&mut unlock_pw)
                     .placeholder("输入主密码解锁 keyvaultd 并继续")
                     .password().revealable().mono().w_fill();
+                unlock_submitted = input.submitted();
                 if ui.button("解锁并继续").primary().small().icon(IconName::Unlock)
                     .disabled(unlock_pw.is_empty()).clicked()
                 {
@@ -358,6 +440,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     want_local = true;
                 }
             });
+            if unlock_submitted && !unlock_pw.is_empty() {
+                want_unlock_service = true;
+            }
         }
         // 底部密码生成条（daemon 本地生成，不落库）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -369,81 +454,236 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
     });
 
-    // ===== 派发（网络调用同步 ≤2s；失败 → 解锁条 / Toast）=====
+    // ===== 阶段 C：动作回写（短临界区）+ IPC 线程派发（无锁）=====
+    {
+        let mut guard = lock_state();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        // 草稿 / 显隐写回。
+        st.query = query.clone();
+        st.unlock_pw = unlock_pw.clone();
+        st.reveal_pw = reveal_pw;
+        if toggle_reveal {
+            st.reveal_pw = !st.reveal_pw;
+        }
+        if let Some(id) = pending_select.as_ref() {
+            st.selected = Some(id.clone());
+            st.detail = None;
+            st.detail_for = None;
+            st.totp = None;
+        }
+    }
+
+    // 维护性取数（阶段 A 决策）：首载 / 详情 / TOTP。
+    if let Some(kind) = maintenance {
+        spawn_maintenance(kind, query.clone(), selected_id.clone());
+    }
+    // 用户动作派发（各自起线程；fetching 标志在派发前置位）。
     if want_refresh {
-        st.client = None;
-        st.error.clear();
-        if let Ok(status) = call(st, |c| c.status()) { st.status = status; }
-        search(st);
+        mark_fetching();
+        let query = query.clone();
+        bg_thread(move |mut c| {
+            let mut guard = lock_state();
+            let Some(st) = guard.as_mut() else { return };
+            st.fetching = false;
+            match c.status() {
+                Ok(status) => st.status = status,
+                Err(e) => {
+                    st.error = e;
+                    return;
+                }
+            }
+            drop(guard);
+            apply_search(query, &mut c);
+        });
     }
     if want_search {
-        st.query = query.clone();
-        search(st);
+        mark_fetching();
+        let query = query;
+        bg_thread(move |mut c| apply_search(query, &mut c));
     }
     if let Some(id) = pending_select {
-        st.selected = Some(id);
-        st.detail = None;
-        st.detail_for = None;
-        st.totp = None;
-        fetch_detail(st);
-        fetch_totp(st);
-    }
-    if toggle_reveal {
-        st.reveal_pw = !st.reveal_pw;
+        mark_fetching();
+        bg_thread(move |mut c| {
+            apply_detail(&id, &mut c);
+            apply_totp(&id, &mut c);
+        });
     }
     if want_backup {
-        match call(st, |c| c.backup_now()) {
-            Ok(path) => app.toast_ok("备份完成", format!("快照已写入 {path}")),
-            Err(e) => { fail(st, e.clone()); app.toast_err("备份失败", e); }
-        }
+        mark_fetching();
+        bg_thread(move |mut c| {
+            let result = c.backup_now().map_err(|e| e.to_string());
+            let mut guard = lock_state();
+            let Some(st) = guard.as_mut() else { return };
+            st.fetching = false;
+            drop(guard);
+            match result {
+                Ok(path) => push_toast(ToastTone::Success, "备份完成", format!("快照已写入 {path}")),
+                Err(e) => push_toast(ToastTone::Error, "备份失败", e),
+            }
+        });
     }
     if want_generate {
-        match call(st, |c| c.generate(20)) {
-            Ok(pw) => app.copy_secret(&pw, "生成的密码"),
-            Err(e) => { fail(st, e.clone()); app.toast_err("生成失败", e); }
-        }
+        mark_fetching();
+        bg_thread(move |mut c| {
+            let result = c.generate(20).map_err(|e| e.to_string());
+            let mut guard = lock_state();
+            let Some(st) = guard.as_mut() else { return };
+            st.fetching = false;
+            drop(guard);
+            match result {
+                Ok(pw) => {
+                    // 复制需要 UI 线程的剪贴板句柄：经 Toast 队列外的一条
+                    // 待复制槽交接（见 COPY_REQUEST）。
+                    COPY_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).replace(pw);
+                }
+                Err(e) => push_toast(ToastTone::Error, "生成失败", e),
+            }
+        });
     }
     if want_unlock_service {
         let pw = unlock_pw.clone();
-        match DaemonClient::connect(&daemon_client::default_socket_path())
-            .and_then(|mut c| c.unlock(&pw).map(|_| c))
-            .and_then(|mut c| c.status())
-        {
-            Ok(status) => {
-                st.status = status;
-                st.client = None;
-                st.error.clear();
-                st.unlock_pw.clear();
-                unlock_pw.clear();
-                st.loaded = false;
-                search(st);
-                app.toast_ok("服务已解锁", "已恢复服务代理模式");
+        mark_fetching();
+        bg_thread(move |mut c| {
+            let result = c
+                .unlock(&pw)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+                .and_then(|_| c.status().map_err(|e| e.to_string()));
+            let mut guard = lock_state();
+            let Some(st) = guard.as_mut() else { return };
+            st.fetching = false;
+            match result {
+                Ok(status) => {
+                    st.status = status;
+                    st.error.clear();
+                    st.unlock_pw.clear();
+                    st.loaded = false;
+                }
+                Err(e) => {
+                    st.error = e.clone();
+                    drop(guard);
+                    push_toast(ToastTone::Error, "解锁服务失败", e);
+                    return;
+                }
             }
-            Err(e) => { st.error = e.clone(); app.toast_err("解锁服务失败", e); }
-        }
+            drop(guard);
+            let mut c2 = match DaemonClient::connect(&daemon_client::default_socket_path()) {
+                Ok(c) => c,
+                Err(e) => {
+                    push_toast(ToastTone::Error, "解锁服务失败", e.to_string());
+                    return;
+                }
+            };
+            apply_search(String::new(), &mut c2);
+            push_toast(ToastTone::Success, "服务已解锁", "已恢复服务代理模式".to_owned());
+        });
     }
-    // 锁定服务走独立新连接（不占用常驻连接）。
-    let lock_service_result = if want_lock_service {
-        Some(DaemonClient::connect(&daemon_client::default_socket_path()).and_then(|mut c| c.lock()))
-    } else {
-        None
-    };
 
-    // 写回草稿 / 显隐；退出类操作先放锁再 deactivate（防自死锁）。
-    st.query = query;
-    st.unlock_pw = unlock_pw;
-    st.reveal_pw = reveal_pw;
+    // ===== 退出类操作（先放锁再 deactivate，防自死锁）=====
     let exit_local = want_local || want_lock_service;
-    drop(guard);
+    // 锁定服务：后台线程执行 IPC，完成后 Toast（状态已清，走模块级队列）。
+    if want_lock_service {
+        bg_thread(move |mut c| match c.lock() {
+            Ok(()) => push_toast(ToastTone::Success, "服务已锁定", "keyvaultd 内存明文已擦除；已切回本地模式".to_owned()),
+            Err(e) => push_toast(ToastTone::Error, "锁定服务失败", format!("已切回本地模式：{e}")),
+        });
+    }
     if exit_local {
         deactivate();
     }
-    match lock_service_result {
-        Some(Ok(())) => app.toast_ok("服务已锁定", "keyvaultd 内存明文已擦除；已切回本地模式"),
-        Some(Err(e)) => app.toast_err("锁定服务失败", format!("已切回本地模式：{e}")),
-        None => {}
-    }
-    if let Some((text, label)) = copy_req {
+
+    // ===== 待复制交接（后台生成密码 → UI 剪贴板；用户点击的复制优先）=====
+    let copy_action = copy_req.or_else(|| {
+        COPY_REQUEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|text| (text, "生成的密码"))
+    });
+    if let Some((text, label)) = copy_action {
         app.copy_secret(&text, label);
+    }
+}
+
+/// 后台线程 → UI 的待复制槽（剪贴板句柄只在 UI 线程使用）。
+static COPY_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+
+/// 置 fetching 标志（派发后台取数前调用；短临界区）。
+fn mark_fetching() {
+    let mut guard = lock_state();
+    if let Some(st) = guard.as_mut() {
+        st.fetching = true;
+    }
+}
+
+/// 维护性取数线程（首载 / 详情 / TOTP；阶段 A 决策派发）。
+fn spawn_maintenance(kind: &'static str, query: String, selected: Option<String>) {
+    bg_thread(move |mut c| match kind {
+        "initial" => apply_search(query, &mut c),
+        "detail" => {
+            if let Some(id) = selected {
+                apply_detail(&id, &mut c);
+                apply_totp(&id, &mut c);
+            }
+        }
+        _ => {
+            if let Some(id) = selected {
+                apply_totp(&id, &mut c);
+            }
+        }
+    });
+}
+
+/// 搜索结果写回（短临界区；失败写错误文案）。
+fn apply_search(query: String, client: &mut DaemonClient) {
+    let result = client.list(&query, 100).map_err(|e| e.to_string());
+    let mut guard = lock_state();
+    let Some(st) = guard.as_mut() else { return };
+    st.fetching = false;
+    match result {
+        Ok(items) => {
+            st.items = items;
+            st.loaded = true;
+            st.error.clear();
+        }
+        Err(e) => st.error = e,
+    }
+}
+
+/// 详情写回（成功推进 detail_for）。
+fn apply_detail(id: &str, client: &mut DaemonClient) {
+    let result = client.get(id).map_err(|e| e.to_string());
+    let mut guard = lock_state();
+    let Some(st) = guard.as_mut() else { return };
+    st.fetching = false;
+    match result {
+        Ok(d) => {
+            st.detail = Some(d);
+            st.detail_for = Some(id.to_owned());
+            st.error.clear();
+        }
+        Err(e) => st.error = e,
+    }
+}
+
+/// TOTP 现码写回（仅在选中条目需要 TOTP 时请求）。
+fn apply_totp(id: &str, client: &mut DaemonClient) {
+    let needs = {
+        let guard = lock_state();
+        let Some(st) = guard.as_ref() else { return };
+        needs_totp(st) && st.selected.as_deref() == Some(id)
+    };
+    if !needs {
+        return;
+    }
+    let result = client.totp(id).map_err(|e| e.to_string());
+    let mut guard = lock_state();
+    let Some(st) = guard.as_mut() else { return };
+    st.fetching = false;
+    match result {
+        Ok(t) => st.totp = Some((t.code, t.remaining_secs.max(1), Instant::now())),
+        Err(e) => st.error = e,
     }
 }

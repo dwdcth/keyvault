@@ -146,5 +146,6 @@ const fn kind_name(kind: BrowserKind) -> &'static str {
         BrowserKind::Edge => "Edge",
         BrowserKind::Brave => "Brave",
         BrowserKind::Firefox => "Firefox",
+        BrowserKind::Vivaldi => "Vivaldi",
     }
 }

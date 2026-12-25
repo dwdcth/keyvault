@@ -7,8 +7,10 @@
 //! ## 隐私铁律（实现 + 测试逐条断言）
 //!
 //! 1. 仅对**非回收站且有密码**的条目计算 SHA-1 hex 大写，取**前 5 位**为前缀
-//!    （复用 [`crate::watchtower::sha1_prefix`]）；
-//! 2. **每个唯一前缀仅发一次** `GET {base}/range/{前 5 位}`（多条目同前缀合并）；
+//!    （Wave 8 Perf：每密码**单次** SHA-1，前缀取自同一摘要）；
+//! 2. **每个唯一前缀仅发一次** `GET {base}/range/{前 5 位}`（多条目同前缀合并），
+//!    请求带 `Add-Padding: true` 头（官方填充缓解流量分析），前缀抓取按
+//!    4 线程有界并行（`std::thread::scope`）；
 //! 3. 响应体逐行解析 `SUFFIX:count`（SUFFIX = 35 位后缀 hex；空行 / 行内空白 /
 //!    BOM / 小写统一大写；非 `:count` 结尾行忽略）；
 //! 4. 本地以完整 SHA-1 的后 35 位比对命中，命中的条目 ID 收集返回；
@@ -27,13 +29,15 @@ use sha1::{Digest, Sha1};
 
 use crate::error::CoreError;
 use crate::model::VaultItem;
-use crate::watchtower::sha1_prefix;
 
 /// HIBP 官方端点（Pwned Passwords range API）。
 pub const DEFAULT_HIBP_BASE: &str = "https://api.pwnedpasswords.com";
 
 /// 单请求超时（官方 range 接口轻量，15 秒足够覆盖弱网）。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 前缀抓取并行度（Wave 8 Perf：4–8 线程取下界 4，对官方端点友好）。
+const PARALLEL_PREFIX_THREADS: usize = 4;
 
 /// HIBP k-Anonymity 客户端：`reqwest::blocking::Client` + 基础端点。
 pub struct HibpClient {
@@ -87,16 +91,14 @@ impl HibpClient {
             .collect();
 
         // 唯一前缀集合（排序遍历，请求顺序确定；为空 → 零请求）。
-        let prefixes: BTreeSet<String> = candidates
-            .iter()
-            .map(|(_, prefix, _)| prefix.clone())
-            .collect();
-        let mut leaked_by_prefix: HashMap<String, HashSet<String>> = HashMap::new();
-        for prefix in &prefixes {
-            // 每个唯一前缀仅发一次请求（同前缀多条目天然合并）。
-            let leaked = self.query_prefix(prefix)?;
-            leaked_by_prefix.insert(prefix.clone(), leaked);
-        }
+        let prefixes: Vec<String> = {
+            let set: BTreeSet<String> = candidates
+                .iter()
+                .map(|(_, prefix, _)| prefix.clone())
+                .collect();
+            set.into_iter().collect()
+        };
+        let leaked_by_prefix = self.fetch_prefixes_parallel(&prefixes)?;
 
         // 本地以 35 位后缀比对命中（大小写已统一大写）。
         Ok(candidates
@@ -110,14 +112,64 @@ impl HibpClient {
             .collect())
     }
 
+    /// 有界并行抓取全部唯一前缀（4 线程 `std::thread::scope`；
+    /// 每前缀仍恰好一次请求；任一失败整体失败——与串行语义一致）。
+    fn fetch_prefixes_parallel(
+        &self,
+        prefixes: &[String],
+    ) -> Result<HashMap<String, HashSet<String>>, CoreError> {
+        if prefixes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let workers = PARALLEL_PREFIX_THREADS.min(prefixes.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let merged: std::sync::Mutex<HashMap<String, HashSet<String>>> =
+            std::sync::Mutex::new(HashMap::new());
+        std::thread::scope(|scope| -> Result<(), CoreError> {
+            let mut joins = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                // `&self`（含 reqwest blocking Client，Send + Sync）跨线程共享。
+                let worker = self;
+                let queue = &next;
+                let sink = &merged;
+                joins.push(scope.spawn(move || -> Result<(), CoreError> {
+                    loop {
+                        // 工作队列：原子递增取下一个前缀下标（无重复消费）。
+                        let index = queue.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(prefix) = prefixes.get(index) else {
+                            return Ok(());
+                        };
+                        let leaked = worker.query_prefix(prefix)?;
+                        sink.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(prefix.clone(), leaked);
+                    }
+                }));
+            }
+            for join in joins {
+                join.join().map_err(|_| {
+                    CoreError::Other("HIBP 前缀抓取工作线程恐慌".into())
+                })??;
+            }
+            Ok(())
+        })?;
+        Ok(merged.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// 查询单个前缀的泄露后缀集合：
-    /// `GET {base}/range/{5 位大写 hex}` → 逐行解析 `SUFFIX:count`。
+    /// `GET {base}/range/{5 位大写 hex}`（带 `Add-Padding: true` 请求头，
+    /// 官方填充响应缓解流量分析）→ 逐行解析 `SUFFIX:count`。
     fn query_prefix(&self, prefix: &str) -> Result<HashSet<String>, CoreError> {
         let url = format!("{}/range/{}", self.base_url, prefix);
-        let response = self.client.get(&url).send().map_err(|err| {
-            // 网络层失败（连接拒绝 / DNS / 超时）→ Io，上层降级提示。
-            CoreError::Io(std::io::Error::other(format!("HIBP 请求失败: {err}")))
-        })?;
+        let response = self
+            .client
+            .get(&url)
+            .header("Add-Padding", "true")
+            .send()
+            .map_err(|err| {
+                // 网络层失败（连接拒绝 / DNS / 超时）→ Io，上层降级提示。
+                CoreError::Io(std::io::Error::other(format!("HIBP 请求失败: {err}")))
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(CoreError::Other(format!(
@@ -132,11 +184,12 @@ impl HibpClient {
     }
 }
 
-/// 密码 → `(前 5 位前缀, 后 35 位后缀)`：前缀直接复用
-/// [`crate::watchtower::sha1_prefix`]，后缀取完整 SHA-1 hex 大写的剩余 35 位。
+/// 密码 → `(前 5 位前缀, 后 35 位后缀)`：**单次** SHA-1（Wave 8 Perf：
+/// 摘要一次算出，前缀 / 后缀各取所需切片；与
+/// [`crate::watchtower::sha1_prefix`] 语义一致——大写 hex 前 5 位）。
 fn sha1_parts(password: &str) -> (String, String) {
     let full = hex::encode_upper(Sha1::digest(password.as_bytes()));
-    (sha1_prefix(password), full[5..].to_owned())
+    (full[..5].to_owned(), full[5..].to_owned())
 }
 
 /// 响应体逐行解析 `SUFFIX:count` → 泄露后缀集合（统一大写）。
@@ -378,15 +431,16 @@ mod tests {
         // a/b 同前缀合并成一次请求 + c 一次 = 恰好两次（保序返回命中 ID）。
         assert_eq!(leaked, ["a", "b", "c"], "命中 ID 应为 a/b/c（保序）");
 
-        let paths = server.paths.lock().expect("mock 路径锁损坏");
+        let mut paths = server.paths.lock().expect("mock 路径锁损坏").clone();
+        paths.sort();
         let mut expected_paths: Vec<String> = [&hex_a[..5], &hex_c[..5]]
             .iter()
             .map(|prefix| format!("/range/{prefix}"))
             .collect();
         expected_paths.sort();
         assert_eq!(
-            *paths, expected_paths,
-            "应恰好按前缀排序各发一次请求: {paths:?}"
+            paths, expected_paths,
+            "应恰好按前缀各发一次请求（并行下到达顺序不定，排序比较）: {paths:?}"
         );
         for path in paths.iter() {
             let prefix = path.strip_prefix("/range/").expect("路径应为 /range/{prefix}");
@@ -444,11 +498,92 @@ mod tests {
     /// 前缀切分与 watchtower::sha1_prefix 语义一致（前 5 位大写 hex）。
     #[test]
     fn sha1_parts_matches_watchtower_prefix() {
+        use crate::watchtower::sha1_prefix;
         for password in ["abc", "123456", "", "中文密码", "p@55w0rd!"] {
             let (prefix, suffix) = sha1_parts(password);
             assert_eq!(prefix, sha1_prefix(password), "前缀应与 sha1_prefix 一致");
             assert_eq!(prefix.len() + suffix.len(), 40);
             assert_eq!(format!("{prefix}{suffix}"), sha1_hex_upper(password));
         }
+    }
+
+    /// Wave 8 Perf：请求头携带 `Add-Padding: true`（官方填充响应缓解流量分析）。
+    #[test]
+    fn requests_carry_add_padding_header() {
+        struct HeaderSpy {
+            base_url: String,
+            heads: Arc<Mutex<Vec<String>>>,
+        }
+        impl HeaderSpy {
+            fn start(body: &str, expected: usize) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("回环端口绑定失败");
+                let port = listener.local_addr().expect("获取回环地址失败").port();
+                let heads = Arc::new(Mutex::new(Vec::new()));
+                let heads_thread = Arc::clone(&heads);
+                let body = body.to_owned();
+                std::thread::spawn(move || {
+                    for _ in 0..expected {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            break;
+                        };
+                        let request = read_request_head(&mut stream);
+                        heads_thread.lock().expect("锁损坏").push(request);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                });
+                HeaderSpy {
+                    base_url: format!("http://127.0.0.1:{port}"),
+                    heads,
+                }
+            }
+        }
+
+        let suffix = sha1_hex_upper("123456")[5..].to_string();
+        let spy = HeaderSpy::start(&format!("{suffix}:5\n"), 1);
+        let client = HibpClient::with_base_url(&spy.base_url).expect("构造客户端失败");
+        assert!(client.is_compromised("123456").expect("查询失败"));
+        let heads = spy.heads.lock().expect("锁损坏").clone();
+        assert_eq!(heads.len(), 1);
+        assert!(
+            heads[0].to_ascii_lowercase().contains("add-padding: true"),
+            "请求应携带 Add-Padding: true 头: {}",
+            heads[0]
+        );
+    }
+
+    /// Wave 8 Perf：多前缀（> 并行度 4）有界并行抓取——每前缀恰好一次、
+    /// 全部命中、结果保序；并行度不超过 4 线程。
+    #[test]
+    fn parallel_prefix_fetch_covers_all_prefixes() {
+        // 9 个互不相同前缀的密码（SHA-1 前 5 位碰撞概率可忽略）。
+        let passwords: Vec<String> = (0..9).map(|i| format!("parallel-pw-{i}-唯一密码")).collect();
+        let body = passwords
+            .iter()
+            .map(|pw| format!("{}:3\n", &sha1_hex_upper(pw)[5..]))
+            .collect::<String>();
+        let server = MockServer::start("200 OK", &body, passwords.len());
+        let client = HibpClient::with_base_url(&server.base_url).expect("构造 HIBP 客户端失败");
+
+        let items: Vec<VaultItem> = passwords
+            .iter()
+            .enumerate()
+            .map(|(i, pw)| vault_item(&format!("p{i}"), &format!("条目{i}"), pw))
+            .collect();
+        let leaked = client.compromised_item_ids(&items).expect("批量查询失败");
+
+        // 全部命中且保序。
+        let expected: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+        assert_eq!(leaked, expected, "9 前缀应全部命中（保序）");
+        // 每前缀恰好一次请求（无重复、无遗漏；到达顺序不定，排序比较）。
+        let mut paths = server.paths.lock().expect("mock 路径锁损坏").clone();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 9, "每前缀恰好一次请求: {paths:?}");
     }
 }

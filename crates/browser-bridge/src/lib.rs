@@ -46,8 +46,10 @@
 //!     pub fn keys_exchanged(&self) -> bool;
 //! }
 //! ```
-//! 行为规范：`change-public-keys` 明文处理（记录 clientID + 客户端公钥，返回
-//! 服务端公钥 + `version` + `success:"true"`）；加密动作先验 `clientID` 严格
+//! 行为规范：`change-public-keys` 明文处理（校验请求 `nonce` 为 24 字节
+//! base64——空 / 非法 / 长度错回 `errorCode "3"`；记录 clientID + 客户端
+//! 公钥，返回服务端公钥 + `version` + `success:"true"` + `nonce` 为请求
+//! nonce + 1，官方 2.7.10 线形态）；加密动作先验 `clientID` 严格
 //! 匹配、内层 `nonce == 外层 nonce`、解密成功；响应内外层 nonce 均为请求
 //! nonce + 1；未解锁（`handler.locked()`）时 get-databasehash / get-logins /
 //! get-totp / set-login / associate 返回 `ERR_DATABASE_NOT_OPEN`；
@@ -77,8 +79,8 @@
 //! ### `manifest`
 //! ```ignore
 //! #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-//! pub enum BrowserKind { Chrome, Chromium, Edge, Brave, Firefox }
-//! pub const ALL_KINDS: [BrowserKind; 5] = [...];
+//! pub enum BrowserKind { Chrome, Chromium, Edge, Brave, Firefox, Vivaldi }
+//! pub const ALL_KINDS: [BrowserKind; 6] = [...];
 //! pub fn manifest_path(kind: BrowserKind, home_dir: &Path) -> PathBuf;
 //! pub fn manifest_json(kind: BrowserKind, exe_path: &str) -> String;
 //! pub fn install_manifest(kind: BrowserKind, home_dir: &Path, exe_path: &str)
@@ -137,7 +139,10 @@ pub use protocol::{
 pub use session::BrowserSession;
 
 /// 支持的 KeePassXC-Browser 协议版本（响应 `version` 字段回显）。
-pub const PROTOCOL_VERSION: &str = "2.7.0";
+///
+/// Wave 8：升级到 2.7.10 官方线（`change-public-keys` nonce+1、
+/// passkeys 顶层 `publicKey` / `response` 对象形态与之配套）。
+pub const PROTOCOL_VERSION: &str = "2.7.10";
 
 /// Native Messaging Host 名称（manifest 与服务名对齐）。
 pub const HOST_NAME: &str = "org.keepassxc.keepassxc_browser";

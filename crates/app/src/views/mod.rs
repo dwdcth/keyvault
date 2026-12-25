@@ -23,6 +23,7 @@ pub mod quick_search;
 pub mod sends;
 pub mod sends_cloud;
 pub mod settings;
+pub mod settings_browser;
 pub mod settings_dev;
 pub mod settings_gpg;
 pub mod settings_import;

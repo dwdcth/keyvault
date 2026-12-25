@@ -138,12 +138,16 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
     };
     form_row(ui, "监听状态", |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
+            // Wave 8：错误徽标缩短为固定文案（完整错误经 tooltip 可见），
+            // 避免长异常文本撑破徽标 / 挤占同行路径显示。
             match app.ssh_agent.status.as_deref() {
                 Some("监听中") => {
                     ui.badge("监听中").success();
                 }
                 Some(detail) => {
-                    ui.badge(detail).danger();
+                    ui.badge("异常")
+                        .danger()
+                        .tooltip(detail);
                 }
                 None => {
                     ui.badge("未启动").tone(Tone::Neutral);
@@ -168,7 +172,9 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
         });
     });
 
-    // export SSH_AUTH_SOCK 一键复制（走剪贴板自动清空倒计时）。
+    // export SSH_AUTH_SOCK 一键复制（Wave 8：改走 platform::copy_text——
+    // socket 路径非机密材料，不启动「剪贴板自动清空」倒计时，不打断用户
+    // 已复制敏感内容的清空计划）。
     form_row(ui, "环境变量", |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text(format!("export SSH_AUTH_SOCK={socket_disp}"))
@@ -183,10 +189,14 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
                 .icon(IconName::Copy)
                 .clicked()
             {
-                app.copy_secret(
-                    &format!("export SSH_AUTH_SOCK={socket_disp}"),
-                    "SSH_AUTH_SOCK 导出语句",
-                );
+                if crate::platform::copy_text(&format!("export SSH_AUTH_SOCK={socket_disp}")) {
+                    app.toast_ok(
+                        "已复制",
+                        "export 语句已进入剪贴板（不启动自动清空倒计时）",
+                    );
+                } else {
+                    app.toast_err("复制失败", "剪贴板不可用");
+                }
             }
         });
     });
@@ -223,7 +233,7 @@ fn render_push_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sync_now: &mut bool)
                     ui.badge(text).success();
                 }
                 Some(text) => {
-                    ui.badge(text).danger();
+                    ui.badge("同步异常").danger().tooltip(text);
                 }
                 None => {
                     ui.badge("待同步").tone(Tone::Neutral);

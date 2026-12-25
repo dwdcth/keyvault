@@ -270,7 +270,9 @@ fn thousand_item_filter_under_50ms() {
 
     let mut worst = std::time::Duration::ZERO;
     for round in 0..3 {
-        app.save_vault().expect("save_vault 应成功（demo 无 vault_file，零落盘）");
+        // Wave 8 P0：demo 无 vault_file → Err 向上传播（不再静默零落盘成功）；
+        // `vault_rev` 仍在 save_vault 入口递增，缓存失效目的不受影响。
+        assert!(app.save_vault().is_err(), "无 vault_file 应向上报错");
         let start = std::time::Instant::now();
         let ids = app.filtered_item_ids();
         let elapsed = start.elapsed();
