@@ -1,0 +1,511 @@
+//! 保险库领域模型：账户、条目（Login/Card/Identity/Note/SshKey/Env）、TOTP 配置、
+//! 文件夹、自定义字段、附件元数据与安全发送草稿。
+//!
+//! 本文件是**冻结契约**：`crates/app` 的视图与 `crates/core` 的全部引擎模块都基于这些类型；
+//! 修改字段会破坏所有下游模块，请保持稳定。
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use zeroize::ZeroizeOnDrop;
+
+/// 敏感字符串：serde 按普通 String 透明序列化（保险库整体加密后落盘），
+/// 内存中 Drop 时主动擦除（`ZeroizeOnDrop`），`Debug` 输出永远遮蔽。
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// 以明文构建。
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// 只读明文引用（仅用于加解密 / 显示 / 复制等显式敏感路径）。
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// 明文长度。
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 消费并返回明文（调用方负责不再需要时擦除；用于加密前提取）。
+    pub fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(«已遮蔽»)")
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// TOTP 哈希算法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TotpAlgorithm {
+    /// RFC 6238 SHA-1（最广泛兼容）。
+    #[default]
+    Sha1,
+    /// SHA-256。
+    Sha256,
+    /// SHA-512。
+    Sha512,
+}
+
+impl TotpAlgorithm {
+    /// otpauth URI 中的参数名。
+    pub const fn uri_name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA1",
+            Self::Sha256 => "SHA256",
+            Self::Sha512 => "SHA512",
+        }
+    }
+}
+
+/// 一条 TOTP 动态验证码配置（secret 以 Base32 文本保存）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpConfig {
+    /// 哈希算法，默认 SHA-1。
+    pub algorithm: TotpAlgorithm,
+    /// 位数字：6 或 8。
+    pub digits: u8,
+    /// 周期秒数，默认 30。
+    pub period: u16,
+    /// Base32 编码的共享密钥。
+    pub secret: SecretString,
+    /// 签发方（如 GitHub）。
+    pub issuer: Option<String>,
+    /// 账户名（如邮箱）。
+    pub account_name: Option<String>,
+}
+
+impl Default for TotpConfig {
+    fn default() -> Self {
+        Self {
+            algorithm: TotpAlgorithm::Sha1,
+            digits: 6,
+            period: 30,
+            secret: SecretString::default(),
+            issuer: None,
+            account_name: None,
+        }
+    }
+}
+
+/// 条目类型筛选标签（`None`/`All` = 全部）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKindTag {
+    /// 全部类型。
+    #[default]
+    All,
+    /// 登录凭证。
+    Login,
+    /// 支付卡。
+    Card,
+    /// 身份信息。
+    Identity,
+    /// 安全笔记。
+    Note,
+    /// SSH 密钥。
+    SshKey,
+    /// 环境变量。
+    Env,
+}
+
+impl ItemKindTag {
+    /// 中文显示名。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Login => "登录",
+            Self::Card => "支付卡",
+            Self::Identity => "身份",
+            Self::Note => "笔记",
+            Self::SshKey => "SSH 密钥",
+            Self::Env => "环境变量",
+        }
+    }
+}
+
+/// 登录条目的扩展数据（核心用户名 / 密码 / URL / TOTP 位于 [`VaultItem`] 公共字段）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginData {
+    /// 预留：登录页备注、移动端 App 标记等。
+    pub app_hint: String,
+}
+
+/// 支付卡数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardData {
+    /// 持卡人姓名。
+    pub cardholder: String,
+    /// 卡号。
+    pub number: SecretString,
+    /// 卡组织（Visa / 万事达等）。
+    pub brand: String,
+    /// 有效期月（`MM`）。
+    pub expiry_month: String,
+    /// 有效期年（`YYYY`）。
+    pub expiry_year: String,
+    /// 安全码。
+    pub cvv: SecretString,
+}
+
+/// 身份数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityData {
+    /// 全名。
+    pub full_name: String,
+    /// 邮箱。
+    pub email: String,
+    /// 电话。
+    pub phone: String,
+    /// 通讯地址。
+    pub address: String,
+    /// 证件号（身份证 / 护照等）。
+    pub document: String,
+}
+
+/// SSH 密钥数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyData {
+    /// 公钥（OpenSSH 单行格式）。
+    pub public_key: String,
+    /// 私钥（OpenSSH PEM 格式）。
+    pub private_key: SecretString,
+    /// 算法名，如 `ssh-ed25519`。
+    pub key_type: String,
+    /// 指纹（`SHA256:` 前缀的 Base64）。
+    pub fingerprint: String,
+    /// 注释。
+    pub comment: String,
+}
+
+/// 单个环境变量。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvVar {
+    /// 变量名，如 `DATABASE_URL`。
+    pub key: String,
+    /// 变量值。
+    pub value: SecretString,
+}
+
+/// 环境变量集合数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvData {
+    /// 变量列表。
+    pub variables: Vec<EnvVar>,
+}
+
+/// 条目的类型化载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ItemKind {
+    /// 登录凭证。
+    Login(LoginData),
+    /// 支付卡。
+    Card(CardData),
+    /// 身份信息。
+    Identity(IdentityData),
+    /// 安全笔记。
+    Note,
+    /// SSH 密钥。
+    SshKey(SshKeyData),
+    /// 环境变量。
+    Env(EnvData),
+}
+
+impl Default for ItemKind {
+    fn default() -> Self {
+        Self::Login(LoginData::default())
+    }
+}
+
+impl ItemKind {
+    /// 对应的筛选标签。
+    pub fn tag(&self) -> ItemKindTag {
+        match self {
+            Self::Login(_) => ItemKindTag::Login,
+            Self::Card(_) => ItemKindTag::Card,
+            Self::Identity(_) => ItemKindTag::Identity,
+            Self::Note => ItemKindTag::Note,
+            Self::SshKey(_) => ItemKindTag::SshKey,
+            Self::Env(_) => ItemKindTag::Env,
+        }
+    }
+
+    /// 中文显示名。
+    pub fn label(&self) -> &'static str {
+        self.tag().label()
+    }
+}
+
+/// 自定义字段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomField {
+    /// 字段名。
+    pub label: String,
+    /// 字段值。
+    pub value: SecretString,
+    /// 是否为隐藏文本。
+    pub hidden: bool,
+}
+
+/// 附件元数据（附件本体不入库，只记录元信息）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    /// 附件 ID。
+    pub id: String,
+    /// 文件名。
+    pub name: String,
+    /// MIME 类型。
+    pub mime: String,
+    /// 字节数。
+    pub size_bytes: u64,
+}
+
+/// 保险库条目：六类条目的统一抽象（公共字段 + 类型化载荷）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultItem {
+    /// 条目 ID（UUID 字符串）。
+    pub id: String,
+    /// 所属账户 ID。
+    pub account_id: String,
+    /// 名称。
+    pub name: String,
+    /// 用户名 / 账户名 / 标识。
+    pub username: String,
+    /// 密码（或主秘密值；非 Login 类型可留空）。
+    pub password: SecretString,
+    /// URL 列表。
+    pub urls: Vec<String>,
+    /// TOTP 配置。
+    pub totp: Option<TotpConfig>,
+    /// 备注（Markdown 文本）。
+    pub notes: String,
+    /// 标签列表。
+    pub tags: Vec<String>,
+    /// 自定义字段。
+    pub fields: Vec<CustomField>,
+    /// 附件元数据列表。
+    pub attachments: Vec<AttachmentMeta>,
+    /// 类型化载荷。
+    pub kind: ItemKind,
+    /// 所属文件夹 ID。
+    pub folder_id: Option<String>,
+    /// 是否收藏。
+    pub favorite: bool,
+    /// 是否在回收站。
+    pub deleted: bool,
+    /// 进入回收站的时间。
+    pub deleted_at: Option<DateTime<Utc>>,
+    /// 过期时间（Watchtower「即将过期」依据）。
+    pub expires_at: Option<DateTime<Utc>>,
+    /// 上次密码修改时间。
+    pub password_changed_at: Option<DateTime<Utc>>,
+    /// 创建时间。
+    pub created_at: DateTime<Utc>,
+    /// 最后更新时间。
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VaultItem {
+    /// 条目类型标签。
+    pub fn kind_tag(&self) -> ItemKindTag {
+        self.kind.tag()
+    }
+
+    /// 主 URL（首个非空）。
+    pub fn primary_url(&self) -> Option<&str> {
+        self.urls.iter().find(|u| !u.is_empty()).map(String::as_str)
+    }
+
+    /// 是否为登录类且配置了 TOTP。
+    pub fn has_totp(&self) -> bool {
+        self.totp.is_some()
+    }
+}
+
+/// 账户类型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum AccountKind {
+    /// 本地 KeyVault 账户（默认）。
+    Local,
+    /// Bitwarden / Vaultwarden 云端账户。
+    Bitwarden {
+        /// 服务器地址。
+        server_url: String,
+        /// 登录邮箱。
+        email: String,
+    },
+    /// KeePass `.kdbx` 文件账户。
+    Kdbx {
+        /// `.kdbx` 文件路径。
+        file_path: String,
+    },
+}
+
+/// 一个保险库账户。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    /// 账户 ID。
+    pub id: String,
+    /// 显示名。
+    pub label: String,
+    /// 账户类型载荷。
+    pub kind: AccountKind,
+    /// 品牌色种子（用于卡片与徽章）。
+    pub color_seed: u32,
+    /// 是否处于锁定态（未同步 / 未解锁其源文件）。
+    pub locked: bool,
+    /// 创建时间。
+    pub created_at: DateTime<Utc>,
+    /// 最后更新时间。
+    pub updated_at: DateTime<Utc>,
+    /// 上次同步时间。
+    pub last_sync_at: Option<DateTime<Utc>>,
+}
+
+impl Account {
+    /// 类型中文名。
+    pub const fn type_label(&self) -> &'static str {
+        match &self.kind {
+            AccountKind::Local => "本地保险库",
+            AccountKind::Bitwarden { .. } => "Bitwarden",
+            AccountKind::Kdbx { .. } => "KeePass (.kdbx)",
+        }
+    }
+}
+
+/// 文件夹（支持单层嵌套）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// 文件夹 ID。
+    pub id: String,
+    /// 名称。
+    pub name: String,
+    /// 父文件夹 ID（None = 根）。
+    pub parent_id: Option<String>,
+}
+
+/// 安全发送（Send）草稿：本地保存的加密临时分享（本阶段不上传云端）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendItem {
+    /// 发送 ID。
+    pub id: String,
+    /// 名称。
+    pub name: String,
+    /// 分享正文。
+    pub text: SecretString,
+    /// MIME 类型（默认 `text/plain`）。
+    pub mime: String,
+    /// 附注。
+    pub notes: String,
+    /// 可选的额外口令。
+    pub password: Option<SecretString>,
+    /// 最大访问次数。
+    pub max_accesses: Option<u32>,
+    /// 已访问次数。
+    pub accessed: u32,
+    /// 过期时间。
+    pub expires_at: Option<DateTime<Utc>>,
+    /// 创建时间。
+    pub created_at: DateTime<Utc>,
+    /// 是否停用。
+    pub disabled: bool,
+}
+
+/// Bitwarden 云端同步的映射条目（冲突解决与写回依据，Wave 1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CipherMapping {
+    /// Bitwarden cipher UUID（远端条目标识）。
+    pub cipher_id: String,
+    /// 远端最后修订时间（`revisionDate`，冲突解决基准）。
+    pub revision_date: DateTime<Utc>,
+    /// 本地脏标记：条目在本地被修改但尚未推送到远端。
+    pub dirty: bool,
+}
+
+/// Bitwarden 云端同步状态（挂载在 [`Vault`] 上随保险库持久化；
+/// 非 Bitwarden 场景恒为空默认值）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncState {
+    /// 本地条目 ID → cipher 映射。
+    pub mappings: std::collections::BTreeMap<String, CipherMapping>,
+}
+
+/// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vault {
+    /// 账户列表（多账户 / 多保险库抽象）。
+    pub accounts: Vec<Account>,
+    /// 文件夹列表。
+    pub folders: Vec<Folder>,
+    /// 全部条目（跨所有账户的合并视图数据源）。
+    pub items: Vec<VaultItem>,
+    /// 安全发送草稿列表。
+    pub sends: Vec<SendItem>,
+    /// Bitwarden 云端同步状态（旧版本保险库文件无此字段，逐字段补默认）。
+    #[serde(default)]
+    pub sync_state: SyncState,
+}
+
+impl Vault {
+    /// 生成新的 UUID 字符串（条目 / 文件夹 / 账户通用）。
+    pub fn new_uuid() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    /// 按 ID 查找条目。
+    pub fn item(&self, id: &str) -> Option<&VaultItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    /// 按 ID 可变查找条目。
+    pub fn item_mut(&mut self, id: &str) -> Option<&mut VaultItem> {
+        self.items.iter_mut().find(|item| item.id == id)
+    }
+
+    /// 按 ID 查找文件夹名。
+    pub fn folder_name(&self, id: Option<&str>) -> Option<&str> {
+        let id = id?;
+        self.folders.iter().find(|f| f.id == id).map(|f| f.name.as_str())
+    }
+
+    /// 第一个账户（本地账户）。
+    pub fn primary_account(&self) -> Option<&Account> {
+        self.accounts.first()
+    }
+
+    /// 存活条目数（非回收站）。
+    pub fn alive_count(&self) -> usize {
+        self.items.iter().filter(|i| !i.deleted).count()
+    }
+
+    /// 回收站条目数。
+    pub fn trash_count(&self) -> usize {
+        self.items.iter().filter(|i| i.deleted).count()
+    }
+
+    /// 收藏条目数。
+    pub fn favorite_count(&self) -> usize {
+        self.items.iter().filter(|i| i.favorite && !i.deleted).count()
+    }
+}

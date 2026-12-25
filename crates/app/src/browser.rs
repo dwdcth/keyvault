@@ -1,0 +1,429 @@
+//! 浏览器集成（KeePassXC-Browser 协议桥接）：UDS 监听线程生命周期、
+//! `SessionHandler` 的 UI 线程代理（经 `UiBus` 回传领域决策）、配对审批
+//! 状态与凭据匹配回调。
+//!
+//! 安全原则：连接线程只做协议编解码，所有保险库访问 / 配对审批都在
+//! UI 主线程的 [`on_browser_request`] 内完成；`keyvault-browser-host`
+//! 永不接触 `.kvlt` 与主密码。
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use keyvault_browser_bridge as bridge;
+use keyvault_browser_bridge::{LoginEntry, PairedClient, SessionHandler, SetLoginRequest};
+
+use crate::app::KeyVaultApp;
+use crate::bus::{AppMsg, BrowserReply, BrowserRequest, BrowserRequestKind, UiBus};
+
+/// UI 侧浏览器集成状态（`KeyVaultApp::browser` 字段）。
+#[derive(Debug, Default)]
+pub struct BrowserUiState {
+    /// 监听状态文案（`None` = 未启动；「监听中」/ 错误详情）。
+    pub status: Option<String>,
+    /// socket 路径展示（启动后填充）。
+    pub socket_path: String,
+    /// 已关联浏览器（设置页列表与撤销用；与磁盘 pairings 文件同步）。
+    pub pairings: Vec<PairedClient>,
+    /// 待审批配对（弹窗按钮点击时取走 `reply` 回传结果）。
+    pub pending_pairing: Option<PendingPairing>,
+    /// 配对审批弹窗开关。
+    pub modal_pair: bool,
+    /// 服务句柄（停止监听用）。
+    pub server: Option<bridge::server::ServerHandle>,
+}
+
+/// 一条待审批配对（`reply` 只能被取走一次）。
+#[derive(Debug)]
+pub struct PendingPairing {
+    /// 浏览器永久识别公钥（base64）。
+    pub id_key: String,
+    /// 会话公钥（base64）。
+    pub key: String,
+    /// 回传通道（批准发送 `PairApproved(id)`；拒绝发送 `PairRejected`）。
+    pub reply: Option<mpsc::Sender<BrowserReply>>,
+}
+
+/// 连接线程到 UI 线程的领域决策代理（阻塞等待 UI 回复，默认 60 秒超时）。
+/// 无状态：全部连接共享一个代理（配对审批一次只处理一条，符合
+/// 「单个审批弹窗」的交互形态）。
+struct ProxyHandler {
+    /// 消息总线（session 线程发请求并 wake）。
+    bus: UiBus,
+}
+
+impl ProxyHandler {
+    /// 发送请求并阻塞等待回复；超时或总线关闭返回 `None`（按拒绝处理）。
+    fn ask(&self, kind: BrowserRequestKind) -> Option<BrowserReply> {
+        let (tx, rx) = mpsc::channel();
+        self.bus.send(AppMsg::Browser(BrowserRequest { kind, reply: tx }));
+        rx.recv_timeout(Duration::from_secs(60)).ok()
+    }
+}
+
+impl SessionHandler for ProxyHandler {
+    fn locked(&self) -> bool {
+        matches!(self.ask(BrowserRequestKind::Locked), Some(BrowserReply::Locked))
+    }
+
+    fn database_hash(&self) -> String {
+        match self.ask(BrowserRequestKind::DatabaseHash) {
+            Some(BrowserReply::DatabaseHash(hash)) => hash,
+            _ => String::new(),
+        }
+    }
+
+    fn approve_associate(&self, id_key: &str, key: &str) -> Option<String> {
+        match self.ask(BrowserRequestKind::ApprovePairing {
+            id_key: id_key.to_owned(),
+            key: key.to_owned(),
+        }) {
+            Some(BrowserReply::PairApproved(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn is_associated(&self, id: &str, key: &str) -> bool {
+        matches!(
+            self.ask(BrowserRequestKind::IsPaired {
+                id: id.to_owned(),
+                key: key.to_owned(),
+            }),
+            Some(BrowserReply::Paired(true))
+        )
+    }
+
+    fn get_logins(&self, url: &str, submit_url: Option<&str>) -> Vec<LoginEntry> {
+        match self.ask(BrowserRequestKind::GetLogins {
+            url: url.to_owned(),
+            submit_url: submit_url.map(str::to_owned),
+        }) {
+            Some(BrowserReply::Logins(entries)) => entries,
+            _ => Vec::new(),
+        }
+    }
+
+    fn get_totp(&self, uuid: &str) -> Option<String> {
+        match self.ask(BrowserRequestKind::GetTotp {
+            uuid: uuid.to_owned(),
+        }) {
+            Some(BrowserReply::Totp(code)) => code,
+            _ => None,
+        }
+    }
+
+    fn generate_password(&self) -> String {
+        match self.ask(BrowserRequestKind::GeneratePassword) {
+            Some(BrowserReply::Password(pw)) => pw,
+            _ => String::new(),
+        }
+    }
+
+    fn set_login(&self, req: &SetLoginRequest) -> Result<(), String> {
+        match self.ask(BrowserRequestKind::SetLogin {
+            request: req.clone(),
+        }) {
+            Some(BrowserReply::SetLoginOk) => Ok(()),
+            Some(BrowserReply::SetLoginErr(err)) => Err(err),
+            Some(_) => Ok(()),
+            None => Err("UI 回复超时".to_owned()),
+        }
+    }
+
+    fn lock(&self) {
+        let _ = self.ask(BrowserRequestKind::Lock);
+    }
+}
+
+/// 连接并发上限（每连接独立线程，超过则拒绝新连接）。
+const MAX_CONNECTIONS: usize = 16;
+
+/// 启动 UDS 监听（设置开关「打开」时调用）。
+///
+/// socket 路径：`app.cfg.browser.socket_path` 非空用之，否则走
+/// `$XDG_RUNTIME_DIR` 缺省；启动成功后回填状态与路径。
+pub fn start_bridge(app: &mut KeyVaultApp) {
+    let running = app
+        .browser
+        .server
+        .as_ref()
+        .is_some_and(bridge::server::ServerHandle::is_running);
+    if running {
+        return;
+    }
+    let Some(bus) = app.bus.clone() else {
+        app.browser.status = Some("启动失败：消息总线未初始化".to_owned());
+        return;
+    };
+    let socket = resolve_socket_path(&app.cfg.browser.socket_path);
+    let result = bridge::server::start_server(
+        Some(&socket),
+        ProxyHandler { bus },
+        MAX_CONNECTIONS,
+    );
+    match result {
+        Ok(handle) => {
+            app.browser.socket_path = handle.socket_path().display().to_string();
+            app.browser.status = Some("监听中".to_owned());
+            app.browser.server = Some(handle);
+            app.push_toast(
+                crate::toast_state::ToastTone::Success,
+                "浏览器集成已启动",
+                "请在设置页安装 Native Messaging 清单并启用 KeePassXC-Browser 扩展",
+            );
+        }
+        Err(e) => {
+            app.browser.status = Some(format!("启动失败：{e}"));
+        }
+    }
+}
+
+/// 停止 UDS 监听（设置开关「关闭」/ 应用退出时调用）。
+pub fn stop_bridge(app: &mut KeyVaultApp) {
+    if let Some(handle) = app.browser.server.take() {
+        handle.stop();
+    }
+    app.browser.status = Some("已停止".to_owned());
+    app.browser.socket_path.clear();
+}
+
+/// UI 线程处理一条浏览器桥接请求（`app_run::update` 中调用）。
+///
+/// 除 `ApprovePairing`（转入弹窗，用户点击时经
+/// [`resolve_pending_pairing`] 回传）外，其余请求就地回复。
+pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
+    let BrowserRequest { kind, reply } = request;
+    match kind {
+        BrowserRequestKind::Locked => {
+            let answer = if app.locked {
+                BrowserReply::Locked
+            } else {
+                BrowserReply::Unlocked
+            };
+            let _ = reply.send(answer);
+        }
+        BrowserRequestKind::DatabaseHash => {
+            let _ = reply.send(BrowserReply::DatabaseHash(database_hash(app)));
+        }
+        BrowserRequestKind::ApprovePairing { id_key, key } => {
+            // 弹窗审批：不在此帧回复，由 resolve_pending_pairing 回传。
+            app.browser.pending_pairing = Some(PendingPairing {
+                id_key,
+                key,
+                reply: Some(reply),
+            });
+            app.browser.modal_pair = true;
+        }
+        BrowserRequestKind::IsPaired { id, key } => {
+            let paired = app
+                .browser
+                .pairings
+                .iter()
+                .any(|p| p.id == id && p.id_key == key);
+            let _ = reply.send(BrowserReply::Paired(paired));
+        }
+        BrowserRequestKind::GetLogins { url, submit_url } => {
+            let entries = vault_logins(app, &url, submit_url.as_deref());
+            let _ = reply.send(BrowserReply::Logins(entries));
+        }
+        BrowserRequestKind::GetTotp { uuid } => {
+            let code = app.item(Some(&uuid)).and_then(|item| {
+                item.totp
+                    .as_ref()
+                    .map(|cfg| keyvault_core::totp::code(cfg, unix_now()))
+            });
+            let _ = reply.send(BrowserReply::Totp(code));
+        }
+        BrowserRequestKind::GeneratePassword => {
+            let opts = keyvault_core::generator::PasswordOptions::default();
+            let pw = keyvault_core::generator::generate_password(&opts)
+                .unwrap_or_default();
+            let _ = reply.send(BrowserReply::Password(pw));
+        }
+        BrowserRequestKind::SetLogin { request } => {
+            let outcome = set_login_item(app, &request);
+            let answer = match outcome {
+                Ok(()) => BrowserReply::SetLoginOk,
+                Err(err) => BrowserReply::SetLoginErr(err),
+            };
+            let _ = reply.send(answer);
+        }
+        BrowserRequestKind::Lock => {
+            app.lock_now();
+            let _ = reply.send(BrowserReply::LockedOk);
+        }
+    }
+}
+
+/// 弹窗审批结果回传（`modals_browser` 的批准 / 拒绝按钮调用）。
+pub fn resolve_pending_pairing(app: &mut KeyVaultApp, approve: bool) {
+    app.browser.modal_pair = false;
+    let Some(mut pending) = app.browser.pending_pairing.take() else {
+        return;
+    };
+    let Some(reply) = pending.reply.take() else {
+        return;
+    };
+    if approve {
+        let id = bridge::pairing::next_id(&app.browser.pairings);
+        app.browser.pairings.push(PairedClient {
+            id: id.clone(),
+            id_key: pending.id_key.clone(),
+            key: pending.key.clone(),
+            name: None,
+            paired_at: chrono::Utc::now(),
+        });
+        save_pairings(app);
+        let _ = reply.send(BrowserReply::PairApproved(id.clone()));
+        app.push_toast(
+            crate::toast_state::ToastTone::Success,
+            "浏览器配对已批准",
+            format!("关联 ID：{id}"),
+        );
+    } else {
+        let _ = reply.send(BrowserReply::PairRejected);
+    }
+}
+
+/// 数据库稳定标识：保险库文件路径的 SHA-256 hex（不泄露主密码）。
+fn database_hash(app: &KeyVaultApp) -> String {
+    use sha2::Digest;
+    let bytes = app.vault_path.as_os_str().as_encoded_bytes();
+    let digest = sha2::Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+/// 撤销一条配对（设置页列表操作）。
+pub fn revoke_pairing(app: &mut KeyVaultApp, id: &str) {
+    app.browser.pairings.retain(|p| p.id != id);
+    save_pairings(app);
+    app.push_toast(crate::toast_state::ToastTone::Info, "已撤销浏览器关联", id);
+}
+
+/// 从磁盘载入配对列表（启动时调用）。
+pub fn load_pairings(app: &mut KeyVaultApp) {
+    let path = bridge::pairing::pairings_default_path();
+    app.browser.pairings = bridge::pairing::load_pairings(&path);
+}
+
+/// 持久化配对列表（失败仅 Toast 提示，不中断调用方流程）。
+fn save_pairings(app: &mut KeyVaultApp) {
+    let path = bridge::pairing::pairings_default_path();
+    let outcome = bridge::pairing::save_pairings(&path, &app.browser.pairings);
+    if let Err(err) = outcome {
+        app.push_toast(
+            crate::toast_state::ToastTone::Error,
+            "配对保存失败",
+            err.to_string(),
+        );
+    }
+}
+
+/// 浏览器视角的凭据匹配（matcher 域名规则 + 回收站过滤）。
+fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<LoginEntry> {
+    let Some(vault) = &app.vault else {
+        return Vec::new();
+    };
+    vault
+        .items
+        .iter()
+        .filter(|item| bridge::matcher::item_matches(item, url, submit_url))
+        .map(|item| {
+            let group = vault
+                .folder_name(item.folder_id.as_deref())
+                .unwrap_or_default()
+                .to_owned();
+            LoginEntry {
+                login: item.username.clone(),
+                password: item.password.as_str().to_owned(),
+                name: item.name.clone(),
+                uuid: item.id.clone(),
+                group,
+                string_fields: item
+                    .fields
+                    .iter()
+                    .map(|f| bridge::protocol::StringField {
+                        key: f.label.clone(),
+                        value: f.value.as_str().to_owned(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// `set-login`：按 uuid 更新或新建条目并保存保险库。
+fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Result<(), String> {
+    let vault = app
+        .vault
+        .as_mut()
+        .ok_or_else(|| "保险库未解锁".to_owned())?;
+    let account_id = vault
+        .primary_account()
+        .map(|a| a.id.clone())
+        .ok_or_else(|| "缺少本地账户".to_owned())?;
+    let urls = if req.url.is_empty() {
+        Vec::new()
+    } else {
+        vec![req.url.clone()]
+    };
+    match &req.uuid {
+        Some(uuid) => {
+            let Some(item) = vault.item_mut(uuid) else {
+                return Err(format!("条目不存在：{uuid}"));
+            };
+            item.username = req.login.clone();
+            item.password = keyvault_core::model::SecretString::new(&req.password);
+            item.urls = urls;
+            if !req.group.is_empty() {
+                item.notes = format!("浏览器分组：{}", req.group);
+            }
+            item.updated_at = chrono::Utc::now();
+        }
+        None => {
+            let notes = if req.group.is_empty() {
+                String::new()
+            } else {
+                format!("浏览器分组：{}", req.group)
+            };
+            let now = chrono::Utc::now();
+            vault.items.push(keyvault_core::model::VaultItem {
+                id: keyvault_core::model::Vault::new_uuid(),
+                account_id,
+                name: req.login.clone(),
+                username: req.login.clone(),
+                password: keyvault_core::model::SecretString::new(&req.password),
+                urls,
+                totp: None,
+                notes,
+                tags: vec!["浏览器".to_owned()],
+                fields: Vec::new(),
+                attachments: Vec::new(),
+                kind: keyvault_core::model::ItemKind::Login(Default::default()),
+                folder_id: None,
+                favorite: false,
+                deleted: false,
+                deleted_at: None,
+                expires_at: None,
+                password_changed_at: Some(now),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+    }
+    app.save_vault().map_err(|e| e.to_string())
+}
+
+/// 当前 Unix 秒（TOTP 计算）。
+fn unix_now() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// socket 路径解析（空串走 `$XDG_RUNTIME_DIR` 缺省）。
+pub fn resolve_socket_path(configured: &str) -> PathBuf {
+    if configured.trim().is_empty() {
+        bridge::server::default_socket_path()
+    } else {
+        PathBuf::from(configured.trim())
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "keyvault-app"
+description = "KeyVault 桌面端（CPUI 0.4.3 纯 CPU 软件渲染，零 WebKitGTK / GTK / GPU 依赖）"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "keyvault-app"
+path = "src/main.rs"
+
+[dependencies]
+keyvault-core = { path = "../core" }
+keyvault-browser-bridge = { path = "../browser-bridge" }
+cpui = { workspace = true }
+cpui-desktop = { workspace = true }
+cpui-notify = { workspace = true }
+arboard = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }
+tempfile = { workspace = true }

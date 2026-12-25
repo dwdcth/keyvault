@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app", "crates/browser-bridge", "crates/browser-host"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 依赖策略（1+2 方案）：全部复用 crates.io 成熟开源库，不做底层轮子。
+# 版本均已在 USTC 镜像核实验存；KeepPass/TOTP/SSH/OpenSSH/强度评估全部由成熟 crate 承担。
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "0.8.23"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+
+# KDF & AEAD（RustCrypto）
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+rand = "0.10.5"
+constant_time_eq = "0.4"
+zeroize = { version = "1.9.2", features = ["derive"] }
+thiserror = "2.0.21"
+
+# 成熟功能库
+keepass = { version = "0.18.9", features = ["totp", "serialization", "save_kdbx4"] }
+totp-rs = { version = "6.0.0", features = ["otpauth"] }
+zxcvbn = "3.1.2"
+# NOTE(2026-12-24 core 实现者): ssh-key 0.7.1 的 default features 不含 `ed25519`，
+# 不开此 feature 时 `PrivateKey::random(rng, Algorithm::Ed25519)` 会在运行时返回
+# AlgorithmUnknown（lib.rs 契约的 generate_ed25519_keypair 无法工作）。同版本不变，仅开启 feature。
+ssh-key = { version = "0.7.1", features = ["ed25519"] }
+passwords = "3.1.19"
+diceware_wordlists = "1.2.3"
+url = "2.5.9"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+data-encoding = "2.11.1"
+base64 = "0.23.1"
+hex = "0.4.3"
+csv = "1.4.0"
+
+# 桌面 UI 侧
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+png = "0.18.1"
+
+# 浏览器桥接（KeePassXC-Browser 协议兼容，NaCl crypto_box）
+crypto_box = { version = "0.9.1", features = ["salsa20", "std"] }
+
+# 云端同步与在线安全情报（Wave 1：Bitwarden 真实同步 + HIBP + Sends）。
+# reqwest 0.12：`default-tls` 是 native-tls（openssl-sys，ldd 会出 libssl）——
+# 必须 default-features = false，TLS 走 rustls（ring，纯构建期 C，运行期零动态库），
+# webpki-roots 免系统信任库；blocking/json 供同步客户端使用。
+reqwest = { version = "0.12.28", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls-webpki-roots",
+] }
+# Bitwarden 密钥派生三件套（RustCrypto 0.13，与 digest 0.11 / sha2 0.11 同代）。
+pbkdf2 = "0.13.0"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+# AES-256-CBC（Bitwarden EncString `0.` / `2.` 形态）。
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["block-padding", "alloc"] }
+# RSA-2048 OAEP（组织密钥 / 用户私钥 / Send key 的 `4.` 形态包装）。
+# default = [std, encoding(pkcs1/pkcs8/spki DER), getrandom]；OAEP 为泛型 Digest，
+# SHA-1 直接用本 workspace 的 sha1 0.11。
+rsa = "0.10.0"
+
+# 测试
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

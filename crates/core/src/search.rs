@@ -1,0 +1,420 @@
+//! 搜索与过滤：多维度条目过滤 + 关键词相关性排序。
+//!
+//! 过滤维度（AND 组合）：回收站可见性 / 类型 / 收藏 / 文件夹 / 标签 / 账户。
+//! 关键词 `query` 按空白拆词（AND 语义），按 name 前缀 > name 包含 >
+//! username 前缀 / 包含 > 其他字段（URL/标签/备注）做相关性排序，同分保持原顺序。
+
+use crate::model::{ItemKindTag, VaultItem};
+
+/// 搜索过滤条件（全维度 AND 组合；`query` 为空 = 不按关键词过滤）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchFilter {
+    /// 关键词（按空白拆词、AND 语义、大小写不敏感）。
+    pub query: String,
+    /// 条目类型（`None` / `Some(All)` = 全部）。
+    pub kind: Option<ItemKindTag>,
+    /// 只看收藏。
+    pub favorites_only: bool,
+    /// 结果中包含回收站条目（false = 非回收站视图排除已删条目）。
+    pub show_trash: bool,
+    /// 文件夹 ID。
+    pub folder: Option<String>,
+    /// 标签（条目 tags 包含该标签）。
+    pub tag: Option<String>,
+    /// 账户 ID。
+    pub account: Option<String>,
+}
+
+/// 非关键词维度的匹配（回收站 / 类型 / 收藏 / 文件夹 / 标签 / 账户）。
+pub fn matches(item: &VaultItem, filter: &SearchFilter) -> bool {
+    if item.deleted && !filter.show_trash {
+        return false;
+    }
+    if let Some(kind) = filter.kind
+        && kind != ItemKindTag::All && item.kind_tag() != kind {
+            return false;
+        }
+    if filter.favorites_only && !item.favorite {
+        return false;
+    }
+    if let Some(folder) = &filter.folder
+        && item.folder_id.as_deref() != Some(folder.as_str()) {
+            return false;
+        }
+    if let Some(tag) = &filter.tag
+        && !item.tags.contains(tag) {
+            return false;
+        }
+    if let Some(account) = &filter.account
+        && item.account_id != *account {
+            return false;
+        }
+    true
+}
+
+/// 按过滤条件筛出条目并按关键词相关性排序。
+///
+/// - `query` 为空（或全空白）：保持原顺序，返回全部通过过滤的条目引用；
+/// - `query` 非空：按空白拆词（每个词都要命中才算匹配），条目档位取
+///   各词中最差（最大）的一个，档位小者靠前，同分保持原相对顺序（稳定排序）。
+pub fn filter_items<'a>(items: &'a [VaultItem], filter: &SearchFilter) -> Vec<&'a VaultItem> {
+    let matched: Vec<&VaultItem> = items.iter().filter(|item| matches(item, filter)).collect();
+
+    let query = filter.query.trim();
+    if query.is_empty() {
+        return matched;
+    }
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+
+    let mut ranked: Vec<(&VaultItem, u8)> = matched
+        .into_iter()
+        .filter_map(|item| rank_item(item, &words).map(|rank| (item, rank)))
+        .collect();
+    // 档位（u8）升序 = 相关性降序；sort_by_key 是稳定排序
+    ranked.sort_by_key(|&(_, rank)| rank);
+    ranked.into_iter().map(|(item, _)| item).collect()
+}
+
+/// 单个关键词在条目各字段的命中档位（0 最相关；`None` = 未命中）：
+/// name 前缀(0) > name 包含(1) > username 前缀/包含(2/3) > URL/标签/备注(4)。
+fn word_rank(item: &VaultItem, word: &str) -> Option<u8> {
+    let name = item.name.to_lowercase();
+    if name.starts_with(word) {
+        return Some(0);
+    }
+    if name.contains(word) {
+        return Some(1);
+    }
+    let username = item.username.to_lowercase();
+    if username.starts_with(word) {
+        return Some(2);
+    }
+    if username.contains(word) {
+        return Some(3);
+    }
+    if item.urls.iter().any(|u| u.to_lowercase().contains(word))
+        || item.tags.iter().any(|t| t.to_lowercase().contains(word))
+        || item.notes.to_lowercase().contains(word)
+    {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// 条目对整组关键词的综合档位：所有词都命中才返回（AND），
+/// 档位取各词中最差（最大）的一个。
+fn rank_item(item: &VaultItem, words: &[String]) -> Option<u8> {
+    let mut worst = 0;
+    for word in words {
+        worst = worst.max(word_rank(item, word)?);
+    }
+    Some(worst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ItemKind, LoginData, SecretString, VaultItem};
+    use chrono::Utc;
+
+    /// 测试底稿：登录条目，用户名 `user-{id}`。
+    fn entry(id: &str, name: &str) -> VaultItem {
+        VaultItem {
+            id: id.into(),
+            account_id: "acc-1".into(),
+            name: name.into(),
+            username: format!("user-{id}"),
+            password: SecretString::new("irrelevant"),
+            urls: vec![],
+            totp: None,
+            notes: String::new(),
+            tags: vec![],
+            fields: vec![],
+            attachments: vec![],
+            kind: ItemKind::Login(LoginData::default()),
+            folder_id: None,
+            favorite: false,
+            deleted: false,
+            deleted_at: None,
+            expires_at: None,
+            password_changed_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// 结果条目 ID 视图（方便断言）。
+    fn result_ids<'a>(results: &[&'a VaultItem]) -> Vec<&'a str> {
+        results.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn matches_filters_by_each_dimension() {
+        let mut item = entry("a-1", "GitHub");
+        item.favorite = true;
+        item.folder_id = Some("folder-1".into());
+        item.tags = vec!["dev".into()];
+        item.urls = vec!["https://github.com".into()];
+        item.notes = "工作代码".into();
+
+        // 全空过滤条件：直通
+        assert!(matches(&item, &SearchFilter::default()));
+
+        // 类型
+        assert!(matches(
+            &item,
+            &SearchFilter {
+                kind: Some(ItemKindTag::Login),
+                ..Default::default()
+            }
+        ));
+        assert!(matches(
+            &item,
+            &SearchFilter {
+                kind: Some(ItemKindTag::All),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches(
+            &item,
+            &SearchFilter {
+                kind: Some(ItemKindTag::Note),
+                ..Default::default()
+            }
+        ));
+
+        // 收藏 / 文件夹 / 标签 / 账户
+        assert!(matches(
+            &item,
+            &SearchFilter {
+                favorites_only: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!matches(
+            &entry("a-2", "X"),
+            &SearchFilter {
+                favorites_only: true,
+                ..Default::default()
+            }
+        ));
+        assert!(matches(
+            &item,
+            &SearchFilter {
+                folder: Some("folder-1".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches(
+            &item,
+            &SearchFilter {
+                folder: Some("other".into()),
+                ..Default::default()
+            }
+        ));
+        // 无文件夹的条目不匹配任何文件夹过滤
+        assert!(!matches(
+            &entry("a-3", "X"),
+            &SearchFilter {
+                folder: Some("folder-1".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches(
+            &item,
+            &SearchFilter {
+                tag: Some("dev".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches(
+            &item,
+            &SearchFilter {
+                tag: Some("ops".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches(
+            &item,
+            &SearchFilter {
+                account: Some("acc-1".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches(
+            &item,
+            &SearchFilter {
+                account: Some("acc-2".into()),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn matches_trash_visibility_toggles() {
+        let mut trash = entry("t-1", "被删条目");
+        trash.deleted = true;
+        let alive = entry("t-2", "存活条目");
+
+        let normal = SearchFilter::default();
+        assert!(!matches(&trash, &normal), "非回收站视图应排除已删条目");
+        assert!(matches(&alive, &normal), "存活条目不受影响");
+        let with_trash = SearchFilter {
+            show_trash: true,
+            ..Default::default()
+        };
+        assert!(matches(&trash, &with_trash), "show_trash 时回收站条目参与匹配");
+        assert!(matches(&alive, &with_trash), "存活条目仍参与匹配");
+    }
+
+    #[test]
+    fn filter_items_empty_query_keeps_original_order() {
+        let mut items = vec![
+            entry("e-1", "甲条目"),
+            entry("e-2", "乙条目"),
+            entry("e-3", "丙条目"),
+        ];
+        items[2].favorite = true;
+
+        // 无过滤：全部按原顺序
+        assert_eq!(
+            result_ids(&filter_items(&items, &SearchFilter::default())),
+            ["e-1", "e-2", "e-3"]
+        );
+        // 纯空白关键词等同无关键词
+        let blank = SearchFilter {
+            query: "   ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            result_ids(&filter_items(&items, &blank)),
+            ["e-1", "e-2", "e-3"]
+        );
+        // 过滤条件生效时同样保持原顺序
+        let fav_only = SearchFilter {
+            favorites_only: true,
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&items, &fav_only)), ["e-3"]);
+    }
+
+    #[test]
+    fn filter_items_ranks_by_relevance() {
+        let mut p0 = entry("r0", "GitHub"); // name 前缀 → 0
+        p0.notes = "无关".into();
+
+        let p1 = entry("r1", "MyGitHubRepo"); // name 包含 → 1
+
+        let mut p2 = entry("r2", "Zebra");
+        p2.username = "github-user".into(); // username 前缀 → 2
+
+        let mut p3 = entry("r3", "Alpha");
+        p3.username = "xnotgithubx".into(); // username 包含 → 3
+
+        let mut p4_url = entry("r4", "Beta");
+        p4_url.urls = vec!["https://github.com".into()]; // 其他字段 → 4
+
+        let mut p5_tag = entry("r5", "Gamma");
+        p5_tag.tags = vec!["github".into()]; // 其他字段 → 4
+
+        let mut p6_note = entry("r6", "Delta");
+        p6_note.notes = "提到 github 的笔记".into(); // 其他字段 → 4
+
+        let miss = entry("r7", "Zoo"); // 不含关键词
+
+        // 故意乱序放入：验证档位排序 + 同分（r4/r5/r6）稳定保持输入相对顺序
+        let items = vec![
+            p5_tag, p1, p3, p0, p6_note, miss, p2, p4_url,
+        ];
+        let filter = SearchFilter {
+            query: "GitHub".into(),
+            ..Default::default()
+        };
+        let results = filter_items(&items, &filter);
+        assert_eq!(result_ids(&results), ["r0", "r1", "r2", "r3", "r5", "r6", "r4"]);
+    }
+
+    #[test]
+    fn filter_items_multi_word_query_is_and() {
+        let both = entry("m-1", "GitHub"); // "git" 命中 name 前缀，"hub" 命中 name 包含
+        let git_only = entry("m-2", "GitLab"); // 只含 "git"
+        let hub_only = entry("m-3", "Hub 键盘"); // 只含 "hub"
+
+        let filter = SearchFilter {
+            query: "git hub".into(),
+            ..Default::default()
+        };
+        let items = [git_only, both, hub_only];
+        let results = filter_items(&items, &filter);
+        assert_eq!(result_ids(&results), ["m-1"], "每个词都必须命中（AND 语义）");
+    }
+
+    #[test]
+    fn filter_items_query_is_case_insensitive() {
+        let item = entry("q-1", "github mirror");
+        let filter = SearchFilter {
+            query: "GITHUB".into(),
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&[item], &filter)), ["q-1"]);
+    }
+
+    #[test]
+    fn filter_items_kind_and_query_combine() {
+        let login = entry("k-1", "GitHub");
+        let mut note = entry("k-2", "GitHub 笔记");
+        note.kind = ItemKind::Note;
+        let filter = SearchFilter {
+            query: "git".into(),
+            kind: Some(ItemKindTag::Note),
+            ..Default::default()
+        };
+        let items = [login, note];
+        let results = filter_items(&items, &filter);
+        assert_eq!(result_ids(&results), ["k-2"], "类型过滤与关键词同时生效");
+    }
+
+    #[test]
+    fn filter_items_trash_toggle_with_query() {
+        let mut trash = entry("d-1", "GitHub 回收站");
+        trash.deleted = true;
+        let alive = entry("d-2", "GitHub 生产");
+
+        let items = vec![trash.clone(), alive.clone()];
+        let filter = SearchFilter {
+            query: "GitHub".into(),
+            ..Default::default()
+        };
+        // 非回收站视图：只搜存活条目
+        assert_eq!(result_ids(&filter_items(&items, &filter)), ["d-2"]);
+        // 回收站视图：已删条目也参与（同档位保持原顺序）
+        let with_trash = SearchFilter {
+            query: "GitHub".into(),
+            show_trash: true,
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&items, &with_trash)), ["d-1", "d-2"]);
+    }
+
+    #[test]
+    fn word_rank_covers_urls_tags_notes_at_lowest_tier() {
+        let mut item = entry("w-1", "Zoo");
+        item.username = "nothing".into();
+        item.urls = vec!["https://example.com/git".into()];
+        assert_eq!(word_rank(&item, "git"), Some(4));
+
+        let mut tag_only = entry("w-2", "Zoo");
+        tag_only.username = "nothing".into();
+        tag_only.tags = vec!["git".into()];
+        assert_eq!(word_rank(&tag_only, "git"), Some(4));
+
+        let mut note_only = entry("w-3", "Zoo");
+        note_only.username = "nothing".into();
+        note_only.notes = "git 备忘".into();
+        assert_eq!(word_rank(&note_only, "git"), Some(4));
+
+        let none = entry("w-4", "Zoo");
+        assert_eq!(word_rank(&none, "git"), None);
+    }
+}

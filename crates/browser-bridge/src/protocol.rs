@@ -1,0 +1,238 @@
+//! KeePassXC-Browser 协议消息模型：明文外层包（Envelope）与加密内层
+//! 消息（InnerMessage），以及帧编解码（u32 小端长度头 + UTF-8 JSON）与
+//! nonce 递增规则。
+//!
+//! 本文件是**冻结契约**：字段名与 serde 重命名必须与公开的
+//! KeePassXC-Browser 协议规范逐字对应（`clientID` / `submitUrl` / `idKey`
+//! / `stringFields` / `Key` / `Value` 均为协议原文大小写），修改会破坏
+//! 与官方扩展的互操作性，请保持稳定。
+//!
+//! 协议规则速览（由 `session` 状态机实现，此处仅定义数据形态）：
+//! - `change-public-keys` 为**明文**消息，其余 action 一律经
+//!   `message`（base64 密文）承载，内层 JSON 亦带同值 `nonce`；
+//! - 响应外层 `nonce` 与内层 `nonce` 均为请求 nonce 按小端无符号大整数
+//!   加一（见 [`increment_nonce`]，进位传播）；
+//! - `success` 字段为字符串 `"true"` / `"false"`；
+//! - 未解锁统一返回 `errorCode: "1"`、`error: "Database not opened"`。
+
+use std::io::{Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+/// 单帧字节上限（1 MiB，防 OOM）。
+pub const MAX_FRAME: usize = 1024 * 1024;
+
+/// 错误码：数据库未解锁（`"1"` / `Database not opened`）。
+pub const ERR_DATABASE_NOT_OPEN: &str = "1";
+/// 错误码：会话密文解密失败（无法回包加密错误时以明文错误帧返回）。
+pub const ERR_DECRYPT_FAILED: &str = "2";
+/// 错误码：未知 action / 非法 JSON。
+pub const ERR_INVALID_ACTION: &str = "3";
+
+/// 明文外层包：Native Messaging 与 UDS 共用的统一帧格式。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    /// 动作名，如 `change-public-keys` / `get-logins`。
+    pub action: String,
+    /// base64（24 字节）请求 nonce；明文消息可为空串。
+    #[serde(default)]
+    pub nonce: String,
+    /// base64 密文（加密消息）；明文消息缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// 浏览器侧随机 clientID（会话期间严格匹配）。
+    #[serde(rename = "clientID", default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// `change-public-keys` 明文阶段的客户端临时公钥（base64 32 字节）。
+    #[serde(rename = "publicKey", default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+}
+
+/// 加密内层消息（统一宽松模型：请求与响应共用，未出现的字段缺省跳过）。
+///
+/// 设计说明：KeePassXC 的内层 JSON 是松散对象（字段按 action 增减），
+/// 统一结构体 + `Option` + `skip_serializing_if` 与官方行为一致且往返安全；
+/// 未知字段会被忽略（官方实现同样只挑自己关心的字段）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InnerMessage {
+    /// 动作回显。
+    #[serde(default)]
+    pub action: String,
+    /// 请求携带的 nonce（等于外层 nonce）；响应为请求 nonce 加一。
+    #[serde(default)]
+    pub nonce: String,
+    /// 协议字符串布尔：`"true"` / `"false"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<String>,
+    /// 错误码（字符串形式）。
+    #[serde(rename = "errorCode", default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// 错误文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 协议版本（`change-public-keys` 响应携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// 数据库稳定标识（get-databasehash / associate 响应）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// `associate` 响应：服务端分配的关联 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 服务端临时公钥（`change-public-keys` 响应，base64 32 字节）。
+    #[serde(rename = "publicKey", default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// `get-logins` 响应：命中条数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// `get-logins` 响应：凭据列表。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<LoginEntry>>,
+    /// `get-totp` 响应：当前验证码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    /// `generate-password` 响应：生成的密码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    // ---- 以下为请求侧参数 ----
+    /// `get-logins` 请求：页面 URL。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `get-logins` 请求：表单提交 URL。
+    #[serde(rename = "submitUrl", default, skip_serializing_if = "Option::is_none")]
+    pub submit_url: Option<String>,
+    /// `get-logins` 请求：已配对浏览器密钥对列表。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<AssociatedKey>>,
+    /// `associate` 请求：浏览器永久识别公钥（base64）。
+    #[serde(rename = "idKey", default, skip_serializing_if = "Option::is_none")]
+    pub id_key: Option<String>,
+    /// `associate` 请求：会话公钥（base64）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// 条目 UUID（get-totp / set-login）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// 登录名（set-login）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// 条目名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 分组名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// `get-logins` 响应中的单条凭据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginEntry {
+    /// 登录名。
+    pub login: String,
+    /// 密码明文（经会话加密通道返回）。
+    pub password: String,
+    /// 条目名。
+    pub name: String,
+    /// 条目 UUID。
+    pub uuid: String,
+    /// 分组路径。
+    #[serde(default)]
+    pub group: String,
+    /// 自定义字符串字段（KeePassXC 形态：`{"Key": k, "Value": v}` 数组）。
+    #[serde(rename = "stringFields", default, skip_serializing_if = "Vec::is_empty")]
+    pub string_fields: Vec<StringField>,
+}
+
+/// 自定义字符串字段（协议原文大写键名）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StringField {
+    /// 字段名。
+    #[serde(rename = "Key")]
+    pub key: String,
+    /// 字段值。
+    #[serde(rename = "Value")]
+    pub value: String,
+}
+
+/// `get-logins` 请求携带的已配对浏览器密钥对。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssociatedKey {
+    /// 关联 ID。
+    pub id: String,
+    /// 浏览器永久识别公钥（base64）。
+    pub key: String,
+}
+
+/// `set-login` 请求（宿主侧领域形态，编解码由 [`InnerMessage`] 承担）。
+#[derive(Debug, Clone)]
+pub struct SetLoginRequest {
+    /// 站点 URL。
+    pub url: String,
+    /// 表单提交 URL。
+    pub submit_url: Option<String>,
+    /// 登录名。
+    pub login: String,
+    /// 密码。
+    pub password: String,
+    /// 分组。
+    pub group: String,
+    /// 更新的条目 UUID（`None` = 新建）。
+    pub uuid: Option<String>,
+}
+
+/// nonce 按小端无符号大整数加一（进位传播；0xFF 进位归零）。
+///
+/// 与 KeePassXC 官方实现一致：从最低字节（下标 0）起逐字节递增，
+/// 遇 0xFF 归零并向高字节进位。
+pub fn increment_nonce(nonce: &[u8; 24]) -> [u8; 24] {
+    let mut out = *nonce;
+    for byte in &mut out {
+        if *byte == 0xFF {
+            *byte = 0;
+        } else {
+            *byte += 1;
+            break;
+        }
+    }
+    out
+}
+
+/// 帧编码：`u32 LE 长度头 + UTF-8 JSON`。
+pub fn encode_frame(json: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + json.len());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(json.as_bytes());
+    out
+}
+
+/// 从读取流解一帧（长度头 + JSON 文本）。
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<String, FrameError> {
+    let mut head = [0_u8; 4];
+    reader.read_exact(&mut head)?;
+    let len = u32::from_le_bytes(head) as usize;
+    (len <= MAX_FRAME).then_some(()).ok_or(FrameError::TooLarge(len))?;
+    let mut buf = vec![0_u8; len];
+    reader.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(FrameError::NotUtf8)
+}
+
+/// 向写出流写一帧。
+pub fn write_frame<W: Write>(writer: &mut W, json: &str) -> std::io::Result<()> {
+    writer.write_all(&(json.len() as u32).to_le_bytes())?;
+    writer.write_all(json.as_bytes())?;
+    writer.flush()
+}
+
+/// 帧层错误。
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    /// IO 失败 / 对端关闭（`read_exact` 的 UnexpectedEof 归入此处）。
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    /// 超出 [`MAX_FRAME`] 上限。
+    #[error("帧超限：{0} 字节（上限 1 MiB）")]
+    TooLarge(usize),
+    /// 非 UTF-8 JSON 文本。
+    #[error("帧不是 UTF-8 文本")]
+    NotUtf8(std::string::FromUtf8Error),
+}

@@ -1,0 +1,16 @@
+[package]
+name = "keyvault-browser-host"
+description = "KeyVault Native Messaging 宿主二进制：浏览器扩展 stdin/stdout ↔ KeyVault UDS socket 双向帧转发，附 manifest 安装/卸载/状态 CLI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "keyvault-browser-host"
+path = "src/main.rs"
+
+[dependencies]
+keyvault-browser-bridge = { path = "../browser-bridge" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

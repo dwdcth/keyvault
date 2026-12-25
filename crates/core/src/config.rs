@@ -1,0 +1,392 @@
+//! TOML 应用配置：主题、强调色、紧凑模式、自动锁定、剪贴板清空、托盘驻留、
+//! 全局热键与外部工具路径。
+//!
+//! 契约（见 `lib.rs`）：[`load`] **永不失败**——文件不存在 / 不可读 / TOML
+//! 解析失败一律回退 [`AppConfig::default`]，保证应用总能启动（调用方拿到
+//! 的一定是可用配置）；[`save`] 先建父目录再直接 `fs::write`（配置文件小，
+//! 无原子写必要）。
+//!
+//! 旧配置兼容：[`AppConfig`] / [`Hotkeys`] / [`ExternalTools`] 均为手写
+//! `Default` + 容器级 `#[serde(default)]`——旧版本配置缺字段时**逐字段从
+//! 默认值补齐**（而非字段类型默认值），不会反序列化失败；未知多余字段被
+//! serde 默认忽略，向前兼容。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+
+/// 主题模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// 跟随系统。
+    #[default]
+    System,
+    /// 浅色。
+    Light,
+    /// 深色。
+    Dark,
+}
+
+/// 全局热键（始终存归一化形态：小写、`-` 连接，如 `ctrl-alt-k`；
+/// 归一化规则见 [`normalize_hotkey`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    /// 唤起 / 隐藏主窗口。
+    pub show_app: String,
+    /// 快速搜索（全局快捷呼出搜索）。
+    pub quick_search: String,
+}
+
+impl Hotkeys {
+    /// 默认「唤起主窗口」热键。
+    pub const SHOW_APP: &'static str = "ctrl-alt-k";
+    /// 默认「快速搜索」热键。
+    pub const QUICK_SEARCH: &'static str = "ctrl-alt-f";
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            show_app: Self::SHOW_APP.to_owned(),
+            quick_search: Self::QUICK_SEARCH.to_owned(),
+        }
+    }
+}
+
+/// 外部工具路径（空串 = 未配置，运行时由 UI 侧探测）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalTools {
+    /// Git 使用的 SSH 可执行文件路径。
+    pub git_ssh_path: String,
+    /// 浏览器可执行文件路径。
+    pub browser_path: String,
+}
+
+/// 应用配置（`config.toml` 的完整形状）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// 主题模式。
+    pub theme: ThemeMode,
+    /// 强调色（`0xRRGGBB`）。
+    pub accent: u32,
+    /// 紧凑模式。
+    pub compact: bool,
+    /// 无操作自动锁定（分钟）。
+    pub auto_lock_minutes: u32,
+    /// 剪贴板自动清空（秒）。
+    pub clipboard_clear_secs: u32,
+    /// 关闭窗口时驻留托盘。
+    pub close_to_tray: bool,
+    /// 全局热键。
+    pub hotkeys: Hotkeys,
+    /// 外部工具路径。
+    pub tools: ExternalTools,
+    /// 浏览器集成（KeePassXC-Browser 协议桥接）。
+    #[serde(default)]
+    pub browser: BrowserConfig,
+}
+
+/// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
+/// Default：`enabled: false` / `socket_path: ""`（字段类型默认值即语义缺省）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserConfig {
+    /// 是否启用 KeePassXC-Browser 桥接（UDS 监听）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 自定义 socket 路径（空串 = `$XDG_RUNTIME_DIR/org.keepassxc.KeePassXC.BrowserServer`）。
+    #[serde(default)]
+    pub socket_path: String,
+}
+
+impl AppConfig {
+    /// 默认强调色（品牌蓝 #3B63D6）。
+    pub const DEFAULT_ACCENT: u32 = 0x3B63D6;
+    /// 默认无操作自动锁定分钟数。
+    pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
+    /// 默认剪贴板清空秒数。
+    pub const DEFAULT_CLIPBOARD_CLEAR_SECS: u32 = 30;
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::System,
+            accent: Self::DEFAULT_ACCENT,
+            compact: false,
+            auto_lock_minutes: Self::DEFAULT_AUTO_LOCK_MINUTES,
+            clipboard_clear_secs: Self::DEFAULT_CLIPBOARD_CLEAR_SECS,
+            close_to_tray: true,
+            hotkeys: Hotkeys::default(),
+            tools: ExternalTools::default(),
+            browser: BrowserConfig::default(),
+        }
+    }
+}
+
+/// 默认配置文件路径（`$XDG_CONFIG_HOME/keyvault/config.toml`）。
+///
+/// `XDG_CONFIG_HOME` 未设置时回退 `$HOME/.config`；`HOME` 也缺失时以当前
+/// 目录 `.` 为基（相对路径），保证路径永远可计算（与 `store::vault_default_path`
+/// 的 XDG 语义一致）。
+pub fn config_default_path() -> PathBuf {
+    config_home().join("keyvault").join("config.toml")
+}
+
+/// 配置目录基（`$XDG_CONFIG_HOME`，回退 `$HOME/.config`）。
+fn config_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config")
+}
+
+/// 加载配置：文件不存在 / 不可读 / TOML 解析失败一律回退默认值
+/// （契约：不返回 Result，坏配置不能阻止应用启动）。
+///
+/// 缺字段由 serde 容器级 `#[serde(default)]` 从 [`AppConfig::default`]
+/// 逐字段补齐，不会失败。
+pub fn load(path: &Path) -> AppConfig {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        // 不存在 / 无权限 → 默认值（首启动的正常路径）。
+        Err(_) => return AppConfig::default(),
+    };
+    // 解析失败静默回退（本 crate 不引日志依赖；损坏的配置等价于没有配置）。
+    toml::from_str::<AppConfig>(&text).unwrap_or_default()
+}
+
+/// 保存配置：`toml::to_string_pretty` → 建父目录 → 直接写盘。
+///
+/// 配置文件极小且非敏感数据，不做 `.tmp` 原子写（保险库文件才需要）。
+pub fn save(cfg: &AppConfig, path: &Path) -> Result<(), CoreError> {
+    let text = toml::to_string_pretty(cfg)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// 归一化热键串：`Ctrl+Alt+K` / `ctrl-alt-k` / `Ctrl Alt` → `ctrl-alt-k`
+/// 形态（小写、`-` 连接）。
+///
+/// 规则：
+/// - 分隔符：`+` / `-`（主分隔），段内空白再切分（`Ctrl Alt` 两个词算两段），
+///   段首尾空白忽略；
+/// - 修饰键段映射：`control/ctrl → ctrl`；
+///   `command/cmd/meta/win/windows/super → super`；
+///   `option/altgr → alt`；`shift` 保留；`mod` 保留；
+/// - 末段键名小写，且须全为 ASCII 字母数字（`k` / `F1` / `esc` 均合法）；
+/// - 空串、空段（`++` / `ctrl+` / `+k`）、非法修饰词、非字母数字键名 → `None`。
+pub fn normalize_hotkey(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 切段：`+`/`-` 为主分隔符；空段（`++` / `ctrl+` / `+k`）非法。
+    let mut parts: Vec<String> = Vec::new();
+    for segment in trimmed.split(['+', '-']) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return None;
+        }
+        parts.extend(segment.split_whitespace().map(str::to_owned));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let last = parts.len() - 1;
+    let mut normalized: Vec<String> = Vec::with_capacity(parts.len());
+    for (index, part) in parts.iter().enumerate() {
+        let part = part.to_ascii_lowercase();
+        if index < last {
+            // 修饰键段：白名单映射，非法词整体失败。
+            let modifier = match part.as_str() {
+                "control" | "ctrl" => "ctrl",
+                "command" | "cmd" | "meta" | "win" | "windows" | "super" => "super",
+                "option" | "alt" | "altgr" => "alt",
+                "shift" => "shift",
+                "mod" => "mod",
+                _ => return None,
+            };
+            normalized.push(modifier.to_owned());
+        } else if part.chars().all(|c| c.is_ascii_alphanumeric()) {
+            // 末段键名：小写，仅 ASCII 字母数字。
+            normalized.push(part);
+        } else {
+            return None;
+        }
+    }
+    Some(normalized.join("-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 与默认值不同的全字段自定义配置（往返测试用）。
+    fn example_config() -> AppConfig {
+        AppConfig {
+            theme: ThemeMode::Dark,
+            accent: 0x1F3A8F,
+            compact: true,
+            auto_lock_minutes: 45,
+            clipboard_clear_secs: 10,
+            close_to_tray: false,
+            hotkeys: Hotkeys {
+                show_app: "super-p".to_owned(),
+                quick_search: "ctrl-shift-f".to_owned(),
+            },
+            tools: ExternalTools {
+                git_ssh_path: "/usr/bin/ssh".to_owned(),
+                browser_path: "/usr/bin/firefox".to_owned(),
+            },
+            browser: BrowserConfig {
+                enabled: true,
+                socket_path: "/tmp/bridge.sock".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip_all_fields() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("config.toml");
+        let cfg = example_config();
+        save(&cfg, &path).expect("保存失败");
+        assert!(path.is_file());
+        assert_eq!(load(&path), cfg);
+    }
+
+    #[test]
+    fn save_creates_missing_parent_dirs() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("nested/deeper/config.toml");
+        save(&example_config(), &path).expect("保存失败");
+        assert!(path.is_file());
+        assert_eq!(load(&path), example_config());
+    }
+
+    #[test]
+    fn missing_path_loads_default() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        assert_eq!(load(&dir.path().join("nope.toml")), AppConfig::default());
+    }
+
+    #[test]
+    fn partial_toml_fills_defaults_per_field() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("config.toml");
+        // 只有 theme 一个字段的旧配置。
+        fs::write(&path, "theme = \"dark\"\n").expect("写入失败");
+        let cfg = load(&path);
+        assert_eq!(cfg.theme, ThemeMode::Dark);
+        assert_eq!(cfg.accent, AppConfig::DEFAULT_ACCENT);
+        assert!(!cfg.compact);
+        assert_eq!(cfg.auto_lock_minutes, AppConfig::DEFAULT_AUTO_LOCK_MINUTES);
+        assert_eq!(cfg.clipboard_clear_secs, AppConfig::DEFAULT_CLIPBOARD_CLEAR_SECS);
+        assert!(cfg.close_to_tray);
+        assert_eq!(cfg.hotkeys, Hotkeys::default());
+        assert_eq!(cfg.tools, ExternalTools::default());
+    }
+
+    #[test]
+    fn partial_hotkeys_table_merges_with_defaults() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("config.toml");
+        // 只改了 show_app 的热键表。
+        fs::write(&path, "[hotkeys]\nshow_app = \"super-p\"\n").expect("写入失败");
+        let cfg = load(&path);
+        assert_eq!(cfg.hotkeys.show_app, "super-p");
+        assert_eq!(cfg.hotkeys.quick_search, Hotkeys::QUICK_SEARCH);
+        // 其余顶层字段同时补默认。
+        assert_eq!(cfg.accent, AppConfig::DEFAULT_ACCENT);
+        assert!(cfg.close_to_tray);
+    }
+
+    #[test]
+    fn malformed_toml_falls_back_to_default() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "not = = toml {{{\n").expect("写入失败");
+        assert_eq!(load(&path), AppConfig::default());
+        // 大小写不符的枚举值同样解析失败 → 整体回退默认。
+        fs::write(&path, "theme = \"DARK\"\n").expect("写入失败");
+        assert_eq!(load(&path), AppConfig::default());
+    }
+
+    #[test]
+    fn theme_roundtrips_lowercase() {
+        // 序列化 → 反序列化全等；小写键值可用。
+        let text = toml::to_string_pretty(&AppConfig::default()).expect("序列化失败");
+        assert_eq!(
+            toml::from_str::<AppConfig>(&text).expect("回读失败"),
+            AppConfig::default()
+        );
+        assert_eq!(
+            toml::from_str::<AppConfig>("theme = \"light\"")
+                .expect("解析失败")
+                .theme,
+            ThemeMode::Light
+        );
+        assert_eq!(
+            toml::from_str::<AppConfig>("theme = \"dark\"")
+                .expect("解析失败")
+                .theme,
+            ThemeMode::Dark
+        );
+    }
+
+    #[test]
+    fn default_path_structure() {
+        let path = config_default_path();
+        assert!(
+            path.ends_with(Path::new("keyvault/config.toml")),
+            "实际路径: {path:?}"
+        );
+    }
+
+    #[test]
+    fn hotkey_normalization_variants() {
+        // 大小写 / 分隔符 / 空白混合。
+        assert_eq!(normalize_hotkey("Ctrl+Alt+K").as_deref(), Some("ctrl-alt-k"));
+        assert_eq!(normalize_hotkey("ctrl-alt-k").as_deref(), Some("ctrl-alt-k"));
+        assert_eq!(normalize_hotkey("Ctrl Alt").as_deref(), Some("ctrl-alt"));
+        assert_eq!(normalize_hotkey(" ctrl + ALT + k ").as_deref(), Some("ctrl-alt-k"));
+        assert_eq!(normalize_hotkey("Ctrl\tAlt\tK").as_deref(), Some("ctrl-alt-k"));
+        // 修饰词映射。
+        assert_eq!(normalize_hotkey("Command+Q").as_deref(), Some("super-q"));
+        assert_eq!(normalize_hotkey("Meta+x").as_deref(), Some("super-x"));
+        assert_eq!(normalize_hotkey("Win+Space").as_deref(), Some("super-space"));
+        assert_eq!(normalize_hotkey("Option+F").as_deref(), Some("alt-f"));
+        assert_eq!(normalize_hotkey("AltGr+Tab").as_deref(), Some("alt-tab"));
+        assert_eq!(normalize_hotkey("Control+Shift+Esc").as_deref(), Some("ctrl-shift-esc"));
+        assert_eq!(normalize_hotkey("mod+p").as_deref(), Some("mod-p"));
+        assert_eq!(normalize_hotkey("F1").as_deref(), Some("f1"));
+        // 非法输入。
+        assert_eq!(normalize_hotkey("").as_deref(), None);
+        assert_eq!(normalize_hotkey("   ").as_deref(), None);
+        assert_eq!(normalize_hotkey("++").as_deref(), None);
+        assert_eq!(normalize_hotkey("ctrl+").as_deref(), None);
+        assert_eq!(normalize_hotkey("+k").as_deref(), None);
+        // 非法修饰词（非末段）：整体失败。
+        assert_eq!(normalize_hotkey("ctrl+nonsense+k").as_deref(), None);
+        assert_eq!(normalize_hotkey("Ctrl+Meta+!").as_deref(), None);
+        assert_eq!(normalize_hotkey("中").as_deref(), None);
+    }
+}

@@ -1,0 +1,79 @@
+//! 应用入口：`SingleInstance` 单实例锁、配置与数据目录准备、`cpui::run` 启动。
+//!
+//! `.desktop` 安装提示：Wayland 全局热键（Portal）要求
+//! `~/.local/share/applications/keyvault.desktop` 存在且文件名与 `APP_ID` 一致。
+
+mod app;
+mod app_run;
+mod browser;
+mod bus;
+mod demo;
+mod edit;
+mod generator_state;
+pub mod platform;
+mod shell;
+mod theme;
+mod toast_state;
+mod views;
+#[cfg(test)]
+mod visual_tests;
+
+use std::path::PathBuf;
+
+use cpui_desktop::{Acquired, SingleInstance};
+use keyvault_core::config;
+
+use crate::app::KeyVaultApp;
+use crate::platform::{APP_ID, APP_NAME};
+
+fn main() -> Result<(), cpui::Error> {
+    // 单实例：二次启动直接唤窗后退出。
+    let instance = match SingleInstance::acquire(APP_ID) {
+        Ok(Acquired::Held(inst)) => Some(inst),
+        Ok(Acquired::Forwarded) => return Ok(()),
+        Err(_) => None,
+    };
+
+    // 配置与数据目录。
+    let cfg_path = config::config_default_path();
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let cfg = config::load(&cfg_path);
+    let vault_path = store_default_path();
+    if let Some(dir) = vault_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let app = KeyVaultApp::new(instance, cfg, cfg_path, vault_path);
+    cpui::run(app.main_window_options(), app)
+}
+
+/// 保险库默认路径：`$XDG_DATA_HOME/keyvault/vault.kvlt`（缺省 `~/.local/share`）。
+fn store_default_path() -> PathBuf {
+    let data = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("HOME").ok().map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    data.join("keyvault").join("vault.kvlt")
+}
+
+/// `.desktop` 文件内容模板（热键 Portal 依赖；供安装脚本/文档使用）。
+#[allow(dead_code)]
+pub fn desktop_file_content() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "keyvault-app".to_owned());
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={APP_NAME}\n\
+         Exec={exe}\n\
+         Icon={APP_ID}\n\
+         Terminal=false\n\
+         Categories=Utility;Security;\n\
+         StartupWMClass={APP_ID}\n"
+    )
+}

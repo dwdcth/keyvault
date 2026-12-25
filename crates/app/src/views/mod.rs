@@ -1,0 +1,19 @@
+//! 视图层：每页一个纯渲染模块 `pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>)`。
+//!
+//! 铁律：
+//! - `ui.table(...).show(...)` 闭包内**严禁**直接 `&mut app`：闭包外声明 `pending_*`
+//!   延迟收集，退出 `.show()` 后统一执行。
+//! - 所有循环渲染出的交互控件必须包 `ui.key(stable_id, |ui| ...)`。
+//! - `ui.file_dialog_result("key")` 必须在页面 `render()` 顶部每帧无条件轮询。
+//! - `ui.dialog` 打开用一次性 bool 触发器（置 false 后调 `ui.open_dialog(...)`）。
+//! - 借用冲突规避：先 `let t = ui.theme();` 提取颜色值再调 `ui.text(...)`。
+
+pub mod accounts;
+pub mod generator;
+pub mod lock;
+pub mod modals;
+pub mod modals_browser;
+pub mod sends;
+pub mod settings;
+pub mod vault;
+pub mod watchtower;

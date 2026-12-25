@@ -1,0 +1,194 @@
+//! 离屏 PNG 视觉验收：`cpui::Offscreen` 1280×800 双帧渲染 → `target/visual-review/`。
+//!
+//! `main.rs` 已声明 `#[cfg(test)] mod visual_tests;`，本文件不再包一层 `cfg(test)`。
+//!
+//! 断言：PNG 落盘成功，且去重颜色数 > 15（防空白帧/字体缺失导致的整片底色）。
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use cpui::{Context, Offscreen};
+use keyvault_core::config::{AppConfig, ExternalTools, Hotkeys, ThemeMode};
+use keyvault_core::model::SecretString;
+
+use crate::app::{KeyVaultApp, Tab};
+
+/// 演示配置（与生产默认值同构）。
+fn demo_cfg() -> AppConfig {
+    AppConfig {
+        theme: ThemeMode::System,
+        accent: 0x3B63D6,
+        compact: false,
+        auto_lock_minutes: 15,
+        clipboard_clear_secs: 30,
+        close_to_tray: true,
+        hotkeys: Hotkeys {
+            show_app: "ctrl-alt-k".to_owned(),
+            quick_search: "ctrl-alt-f".to_owned(),
+        },
+        tools: ExternalTools {
+            git_ssh_path: String::new(),
+            browser_path: String::new(),
+        },
+        browser: Default::default(),
+    }
+}
+
+/// 构建演示应用：演示保险库（**内存态，不落盘**）+ 体检报告 + 指定页签与明暗。
+pub fn make_demo_app(tab: Tab, dark: bool) -> KeyVaultApp {
+    // tempdir 仅供路径隔离持有；测试期间不写盘，Drop 时随目录一并清理。
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let cfg_path = dir.path().join("config.toml");
+    let vault_path = dir.path().join("vault.kvlt");
+    let mut app = KeyVaultApp::new(None, demo_cfg(), cfg_path, vault_path);
+
+    // 直接构造内存态演示保险库（不走会真实写盘的 seed_demo / try_create）。
+    let vault = crate::demo::demo_vault();
+    let selected = vault.items[0].id.clone();
+    app.vault = Some(vault);
+    app.master_password = Some(SecretString::new(crate::demo::DEMO_PASSWORD));
+    app.locked = false;
+    app.first_run = false;
+    app.refresh_watchtower();
+    app.tab = tab;
+    // 详情面板指向首个条目（GitHub 登录，带 TOTP 倒计时）。
+    app.vault_selected = Some(selected);
+    if tab == Tab::Generator {
+        crate::views::generator::regenerate(&mut app);
+    }
+    app.set_theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+    app
+}
+
+/// 把快照写为 PNG：像素 0xAARRGGBB → RGBA8（A 恒取 255，窗口本为不透明）。
+/// 写盘前断言去重颜色数 > 15，防止空白帧（0xRRGGBB 低位字节）。
+fn save_png(snapshot: &cpui::Snapshot, path: &Path) {
+    let distinct = snapshot
+        .pixels
+        .iter()
+        .copied()
+        .collect::<HashSet<u32>>()
+        .len();
+    assert!(
+        distinct > 15,
+        "{} 疑似空白帧：仅 {} 种颜色（请检查字体是否可用）",
+        path.display(),
+        distinct
+    );
+    let file =
+        std::fs::File::create(path).unwrap_or_else(|e| panic!("创建 {}: {e}", path.display()));
+    let mut encoder = png::Encoder::new(file, snapshot.width, snapshot.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .unwrap_or_else(|e| panic!("PNG 头写入失败 {}: {e}", path.display()));
+    let mut rgba = Vec::with_capacity(snapshot.pixels.len() * 4);
+    for px in &snapshot.pixels {
+        rgba.extend_from_slice(&[
+            ((*px >> 16) & 0xFF) as u8,
+            ((*px >> 8) & 0xFF) as u8,
+            (*px & 0xFF) as u8,
+            255,
+        ]);
+    }
+    writer
+        .write_image_data(&rgba)
+        .unwrap_or_else(|e| panic!("PNG 像素写入失败 {}: {e}", path.display()));
+}
+
+/// 通用导出：1280×800、scale 1.0，两帧渲染（首帧布局稳定，次帧状态稳定）后存盘。
+fn render_case_png(app: &mut KeyVaultApp, file: &Path, dark: bool) {
+    let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect(
+        "离屏目标创建失败：本机需有可用系统字体（含 CJK，如 Noto Sans CJK）",
+    );
+    let mut ctx = Context::new(crate::theme::build_theme(
+        dark,
+        app.set_accent,
+        app.set_compact,
+    ));
+    // App::ui 会按 app.set_theme 注入明暗主题，此处主题仅作初值。
+    let _ = ctx.frame(&mut target, app);
+    let _ = ctx.frame(&mut target, app);
+    save_png(target.snapshot(), file);
+    assert!(file.is_file());
+}
+
+/// 六页 × 明暗 + 锁定页 ×2 + 条目编辑弹窗 ×2 → target/visual-review/。
+#[test]
+fn export_offscreen_screenshots() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/visual-review");
+    std::fs::create_dir_all(&out).expect("创建 visual-review 目录失败");
+
+    // ===== 六个页面 × 明暗 =====
+    let cases: &[(Tab, &str)] = &[
+        (Tab::Vault, "vault"),
+        (Tab::Generator, "generator"),
+        (Tab::Watchtower, "watchtower"),
+        (Tab::Sends, "sends"),
+        (Tab::Accounts, "accounts"),
+        (Tab::Settings, "settings"),
+    ];
+    for (tab, name) in cases {
+        for dark in [false, true] {
+            let mut app = make_demo_app(*tab, dark);
+            let file = out.join(format!("{name}_{}.png", if dark { "dark" } else { "light" }));
+            render_case_png(&mut app, &file, dark);
+        }
+    }
+
+    // ===== 锁定页 × 明暗 =====
+    for dark in [false, true] {
+        let mut app = make_demo_app(Tab::Vault, dark);
+        app.locked = true;
+        let file = out.join(format!("lock_{}.png", if dark { "dark" } else { "light" }));
+        render_case_png(&mut app, &file, dark);
+    }
+
+    // ===== 附加：设置页全页（加长视口 1280×1800，消除滚动遮挡，
+    // 确认「浏览器集成」第六节卡片完整渲染无截断）=====
+    for dark in [false, true] {
+        let mut app = make_demo_app(Tab::Settings, dark);
+        let file = out.join(format!("settings_browser_{}.png", if dark { "dark" } else { "light" }));
+        let mut target = Offscreen::new(1280.0, 1800.0, 1.0)
+            .expect("离屏目标创建失败：本机需有可用系统字体（含 CJK）");
+        let mut ctx = Context::new(crate::theme::build_theme(
+            dark,
+            app.set_accent,
+            app.set_compact,
+        ));
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        save_png(target.snapshot(), &file);
+        assert!(file.is_file());
+    }
+
+    // ===== 条目编辑弹窗（edit_item）× 明暗 =====
+    // 打开流程：app.open_edit 置 modal_edit_open → render_all 首帧转 open_dialog
+    // → sleep 350ms 跳过淡入透明帧 → 两帧稳定渲染。
+    for dark in [false, true] {
+        let mut app = make_demo_app(Tab::Vault, dark);
+        let id = app
+            .vault
+            .as_ref()
+            .map(|v| v.items[0].id.clone())
+            .unwrap_or_default();
+        app.open_edit(Some(&id));
+        let file = out.join(format!("modal_edit_{}.png", if dark { "dark" } else { "light" }));
+        let mut target =
+            Offscreen::new(1280.0, 800.0, 1.0).expect("离屏目标创建失败（需含 CJK 字体）");
+        let mut ctx = Context::new(crate::theme::build_theme(
+            dark,
+            app.set_accent,
+            app.set_compact,
+        ));
+        // 第一帧：modals::render_all 消费 modal_edit_open → open_dialog。
+        let _ = ctx.frame(&mut target, &mut app);
+        // 淡入动画 200ms；多等 300ms 余量彻底跳过半透明帧。
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        save_png(target.snapshot(), &file);
+        assert!(file.is_file());
+    }
+}
