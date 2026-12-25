@@ -140,13 +140,17 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             });
 
-            // 加密口令（空口令给出校验提示并禁用确认，绝不调用导出）。
+            // 加密口令（空口令给出校验提示并禁用确认，绝不调用导出；回车提交）。
+            let mut submitted = false;
             field(ui, "加密口令", |ui| {
-                ui.text_input(&mut draft.password)
+                submitted = ui
+                    .text_input(&mut draft.password)
                     .password()
                     .revealable()
                     .placeholder("导出文件的加密口令（必填）")
-                    .w_fill();
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
             if draft.password.is_empty() {
                 ui.alert("口令必填：.kdbx4 需要加密口令保护，空口令不导出。")
@@ -169,6 +173,9 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .disabled(!can_go)
                     .clicked();
             });
+            if submitted && can_go {
+                go = true;
+            }
 
             if cancel {
                 close = true;
@@ -281,12 +288,16 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.text("备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。")
                 .text_sm()
                 .muted();
+            let mut submitted = false;
             field(ui, "备份口令", |ui| {
-                ui.text_input(&mut app.modal_export_password)
+                submitted = ui
+                    .text_input(&mut app.modal_export_password)
                     .password()
                     .revealable()
                     .placeholder("输入备份口令")
-                    .w_fill();
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
 
             // 保存位置（save_file；未选择时提交走默认路径）。
@@ -333,6 +344,9 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .disabled(pw_empty || busy)
                     .clicked();
             });
+            if submitted && !pw_empty && !busy {
+                go = true;
+            }
 
             if cancel {
                 app.modal_export_password.clear();

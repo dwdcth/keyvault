@@ -400,12 +400,15 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .muted()
             .line_clamp(2);
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut pw)
+            let submitted = ui
+                .text_input(&mut pw)
                 .placeholder("主密码（解锁后台服务）")
                 .password()
                 .revealable()
                 .mono()
-                .w_fill();
+                .w_fill()
+                .response()
+                .submitted();
             if ui
                 .button("解锁后台服务并进入")
                 .outline()
@@ -413,6 +416,7 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .icon(IconName::Server)
                 .disabled(pw.is_empty())
                 .clicked()
+                || (submitted && !pw.is_empty())
             {
                 want_unlock = true;
             }

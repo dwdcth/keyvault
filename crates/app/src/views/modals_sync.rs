@@ -293,14 +293,18 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             field(ui, "邮箱", |ui| {
                 ui.text(&email).text_sm().mono().truncate().w_fill();
             });
-            // 主密码（弹窗局部状态：clone 出 → 输入框 → 写回 local 存储）。
+            // 主密码（弹窗局部状态：clone 出 → 输入框 → 写回 local 存储；回车直接开始同步）。
             let mut password = ui.local("bw_sync_pw", String::new);
+            let mut submitted = false;
             field(ui, "主密码", |ui| {
-                ui.text_input(&mut password)
+                submitted = ui
+                    .text_input(&mut password)
                     .password()
                     .revealable()
                     .placeholder("Bitwarden 主密码")
-                    .w_fill();
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
             let pw_empty = password.is_empty();
             // Wave 8：云端动作进行中禁用（cloud_busy 门控，防并发会话）。
@@ -317,6 +321,9 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .disabled(pw_empty || busy)
                     .clicked();
             });
+            if submitted && !pw_empty && !busy {
+                go = true;
+            }
             // 写回局部存储（弹窗生命周期内持久；用后即弃，写回用克隆保留所有权）。
             ui.local_mut("bw_sync_pw", String::new, |stored| *stored = password.clone());
             if cancel {

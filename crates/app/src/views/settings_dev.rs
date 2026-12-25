@@ -159,14 +159,17 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
         });
     });
 
-    // Socket 路径编辑 + 应用重启。
+    // Socket 路径编辑 + 应用重启（支持回车提交）。
     form_row(ui, "Socket 路径", |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut app.cfg.ssh_agent.socket_path)
+            let submitted = ui
+                .text_input(&mut app.cfg.ssh_agent.socket_path)
                 .placeholder(SSH_SOCKET_PLACEHOLDER)
                 .w_fill()
-                .mono();
-            if ui.button("应用并重启监听").outline().small().clicked() {
+                .mono()
+                .response()
+                .submitted();
+            if ui.button("应用并重启监听").outline().small().clicked() || submitted {
                 *apply_socket = true;
             }
         });
@@ -244,19 +247,23 @@ fn render_push_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sync_now: &mut bool)
         });
     });
 
-    // 目标系统管道 / Socket 输入（空 = 平台默认）+「立即同步」。
+    // 目标系统管道 / Socket 输入（空 = 平台默认）+「立即同步」（支持回车提交）。
     form_row(ui, "目标 Agent", |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut app.cfg.ssh_agent.push_socket)
+            let submitted = ui
+                .text_input(&mut app.cfg.ssh_agent.push_socket)
                 .placeholder(PUSH_SOCKET_PLACEHOLDER)
                 .w_fill()
-                .mono();
+                .mono()
+                .response()
+                .submitted();
             if ui
                 .button("立即同步")
                 .outline()
                 .small()
                 .icon(IconName::Sync)
                 .clicked()
+                || submitted
             {
                 *sync_now = true;
             }

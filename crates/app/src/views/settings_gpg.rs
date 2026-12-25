@@ -230,15 +230,30 @@ fn write_armor(path: &Path, text: &str, secret: bool) -> std::io::Result<()> {
 
 /// 密钥生成段：User ID + 可选口令 → 指纹 / 公钥 Armor / 私钥 Armor（默认遮蔽）。
 fn keygen_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut GpgState) {
+    let mut submitted = false;
     field(ui, "User ID", false, |ui| {
-        ui.text_input(&mut st.user_id).placeholder("Name <email>").w_fill();
+        submitted |= ui
+            .text_input(&mut st.user_id)
+            .placeholder("Name <email>")
+            .w_fill()
+            .response()
+            .submitted();
     });
     field(ui, "私钥口令", false, |ui| {
-        ui.text_input(&mut st.keygen_password).password().revealable().placeholder("可选；留空生成无口令私钥").w_fill();
+        submitted |= ui
+            .text_input(&mut st.keygen_password)
+            .password()
+            .revealable()
+            .placeholder("可选；留空生成无口令私钥")
+            .w_fill()
+            .response()
+            .submitted();
     });
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text("ed25519 + curve25519（AES256 / SHA2-256）").text_sm().muted().w_fill();
-        if ui.button("生成密钥对").primary().small().icon(IconName::Plus).disabled(st.busy).clicked() {
+        if ui.button("生成密钥对").primary().small().icon(IconName::Plus).disabled(st.busy).clicked()
+            || (submitted && !st.busy)
+        {
             do_keygen(app, st);
         }
     });
@@ -307,14 +322,24 @@ fn signverify_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut GpgState)
     field(ui, "私钥 Armor", true, |ui| {
         ui.textarea(&mut st.sign_secret).placeholder("-----BEGIN PGP PRIVATE KEY BLOCK-----").h(90).w_fill().mono();
     });
+    let mut submitted = false;
     field(ui, "私钥口令", false, |ui| {
-        ui.text_input(&mut st.sign_password).password().revealable().placeholder("无口令私钥可留空").w_fill();
+        submitted = ui
+            .text_input(&mut st.sign_password)
+            .password()
+            .revealable()
+            .placeholder("无口令私钥可留空")
+            .w_fill()
+            .response()
+            .submitted();
     });
     field(ui, "待签文本", true, |ui| {
         ui.textarea(&mut st.sign_text).placeholder("输入待签名的文本").h(72).w_fill().mono();
     });
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        if ui.button("生成 Detached 签名").primary().small().icon(IconName::Edit).disabled(st.busy).clicked() {
+        if ui.button("生成 Detached 签名").primary().small().icon(IconName::Edit).disabled(st.busy).clicked()
+            || (submitted && !st.busy)
+        {
             do_sign(app, st);
         }
     });
@@ -378,14 +403,24 @@ fn crypt_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut GpgState) {
     field(ui, "私钥 Armor", true, |ui| {
         ui.textarea(&mut st.dec_secret).placeholder("-----BEGIN PGP PRIVATE KEY BLOCK-----").h(90).w_fill().mono();
     });
+    let mut submitted = false;
     field(ui, "私钥口令", false, |ui| {
-        ui.text_input(&mut st.dec_password).password().revealable().placeholder("无口令私钥可留空").w_fill();
+        submitted = ui
+            .text_input(&mut st.dec_password)
+            .password()
+            .revealable()
+            .placeholder("无口令私钥可留空")
+            .w_fill()
+            .response()
+            .submitted();
     });
     field(ui, "密文", true, |ui| {
         ui.textarea(&mut st.dec_cipher).placeholder("-----BEGIN PGP MESSAGE-----").h(72).w_fill().mono();
     });
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        if ui.button("解密").primary().small().icon(IconName::Key).disabled(st.busy).clicked() {
+        if ui.button("解密").primary().small().icon(IconName::Key).disabled(st.busy).clicked()
+            || (submitted && !st.busy)
+        {
             do_decrypt(app, st);
         }
     });

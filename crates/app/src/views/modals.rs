@@ -367,10 +367,14 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             return;
         };
 
+        let mut submitted = false;
         field(ui, "显示名", |ui| {
-            ui.text_input(&mut draft.label)
+            submitted |= ui
+                .text_input(&mut draft.label)
                 .placeholder("如：个人 Bitwarden")
-                .w_fill();
+                .w_fill()
+                .response()
+                .submitted();
         });
 
         // 类型三枚胶囊（当前项 primary，其余 outline）。
@@ -412,29 +416,45 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             AddAccountKind::Bitwarden { server_url, email } => {
                 field(ui, "服务器", |ui| {
-                    ui.text_input(server_url)
+                    submitted |= ui
+                        .text_input(server_url)
                         .placeholder("https://vault.bitwarden.com")
-                        .w_fill();
+                        .w_fill()
+                        .response()
+                        .submitted();
                 });
                 field(ui, "邮箱", |ui| {
-                    ui.text_input(email).placeholder("登录邮箱").w_fill();
+                    submitted |= ui
+                        .text_input(email)
+                        .placeholder("登录邮箱")
+                        .w_fill()
+                        .response()
+                        .submitted();
                 });
             }
             AddAccountKind::Kdbx { file_path, password } => {
                 field(ui, "文件路径", |ui| {
                     ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(file_path).placeholder("vault.kdbx").w_fill();
+                        submitted |= ui
+                            .text_input(file_path)
+                            .placeholder("vault.kdbx")
+                            .w_fill()
+                            .response()
+                            .submitted();
                         if ui.button("浏览").outline().small().clicked() {
                             open_kdbx_picker = true;
                         }
                     });
                 });
                 field(ui, "主密码", |ui| {
-                    ui.text_input(password)
+                    submitted |= ui
+                        .text_input(password)
                         .password()
                         .revealable()
                         .placeholder("导入 .kdbx 用，用后即弃")
-                        .w_fill();
+                        .w_fill()
+                        .response()
+                        .submitted();
                 });
                 ui.text("创建时将尝试按主密码导入该 KeePass 文件的条目。")
                     .text_sm()
@@ -461,7 +481,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if cancel {
             app.modal_add_account = None;
             ui.close_dialog("add_account");
-        } else if create {
+        } else if create || (submitted && !label_empty) {
             create_account(app);
             ui.close_dialog("add_account");
         }

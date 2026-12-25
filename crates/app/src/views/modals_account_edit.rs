@@ -109,10 +109,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             return;
         };
         ui.dialog(DIALOG_ID).title("修改账户").children(|ui| {
+            let mut submitted = false;
             field(ui, "显示名称", |ui| {
-                ui.text_input(&mut draft.label)
+                submitted |= ui
+                    .text_input(&mut draft.label)
                     .placeholder("例如：个人保险库 / 工作 Bitwarden")
-                    .w_fill();
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
 
             // 标识色：与设置页强调色色板保持一致交互风格。
@@ -162,14 +166,20 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 KindDraft::Bitwarden { server_url, email } => {
                     field(ui, "服务器地址", |ui| {
-                        ui.text_input(server_url)
+                        submitted |= ui
+                            .text_input(server_url)
                             .placeholder("https://vault.example.net")
-                            .w_fill();
+                            .w_fill()
+                            .response()
+                            .submitted();
                     });
                     field(ui, "登录邮箱", |ui| {
-                        ui.text_input(email)
+                        submitted |= ui
+                            .text_input(email)
                             .placeholder("name@example.com")
-                            .w_fill();
+                            .w_fill()
+                            .response()
+                            .submitted();
                     });
                     let missing = server_url.trim().is_empty() || email.trim().is_empty();
                     if missing {
@@ -184,9 +194,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 KindDraft::Kdbx { file_path } => {
                     field(ui, "文件路径", |ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text_input(file_path)
+                            submitted |= ui
+                                .text_input(file_path)
                                 .placeholder("/path/to/vault.kdbx")
-                                .w_fill();
+                                .w_fill()
+                                .response()
+                                .submitted();
                             if ui
                                 .button("浏览…")
                                 .outline()
@@ -221,7 +234,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
             if cancel {
                 close = true;
-            } else if save {
+            } else if save || (submitted && can_save) {
                 pending_save = Some(draft.clone());
             }
         });

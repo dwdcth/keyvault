@@ -171,17 +171,21 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if running_locked {
             form_row(ui, "主密码", |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text_input(&mut local.unlock_pw)
+                    let submitted = ui
+                        .text_input(&mut local.unlock_pw)
                         .placeholder("输入主密码解锁后台服务")
                         .password()
                         .revealable()
                         .mono()
-                        .w_fill();
+                        .w_fill()
+                        .response()
+                        .submitted();
                     if ui.button("解锁服务")
                         .primary()
                         .small()
                         .icon(IconName::Unlock)
                         .clicked()
+                        || (submitted && !local.unlock_pw.is_empty())
                     {
                         want_unlock = true;
                     }
@@ -224,12 +228,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
-        // 监听地址草稿（「启动共享」时落盘）。
+        // 监听地址草稿（「启动共享」或回车时落盘并启动）。
         form_row(ui, "监听地址", |ui| {
-            ui.text_input(&mut local.lan_bind)
+            let submitted = ui
+                .text_input(&mut local.lan_bind)
                 .placeholder("192.168.1.5:8443")
                 .mono()
-                .w_fill();
+                .w_fill()
+                .response()
+                .submitted();
+            if submitted && !lan_running {
+                want_lan_enable = true;
+            }
         });
 
         // 新设备默认权限：changed 即写 cfg + 立即持久化。
