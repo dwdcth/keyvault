@@ -101,6 +101,51 @@ pub struct LoginDto {
     /// TOTP（otpauth URI 或裸 Base32 密钥的 EncString 密文）。
     #[serde(default)]
     pub totp: Option<String>,
+    /// WebAuthn Passkeys（FIDO2 凭据数组；敏感字段为 EncString 密文）。
+    #[serde(default)]
+    pub fido2_credentials: Option<Vec<Fido2CredentialDto>>,
+}
+
+/// Bitwarden / Vaultwarden `login.fido2Credentials` 单个 Passkey 载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fido2CredentialDto {
+    /// 凭据 ID（EncString 密文）。
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    /// 密钥类型（通常 EncString `"public-key"`）。
+    #[serde(default)]
+    pub key_type: Option<String>,
+    /// 算法名（通常 EncString `"ECDSA"` / `"EdDSA"`）。
+    #[serde(default)]
+    pub key_algorithm: Option<String>,
+    /// 曲线名（通常 EncString `"P-256"` / `"Ed25519"`）。
+    #[serde(default)]
+    pub key_curve: Option<String>,
+    /// 私钥 PKCS#8 DER 的 base64url/base64 编码（EncString 密文）。
+    #[serde(default)]
+    pub key_value: Option<String>,
+    /// Relying Party ID（EncString 密文，如 `github.com`）。
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    /// Relying Party 名称（EncString 密文，可选）。
+    #[serde(default)]
+    pub rp_name: Option<String>,
+    /// 用户句柄 base64url/base64 编码（EncString 密文，可选）。
+    #[serde(default)]
+    pub user_handle: Option<String>,
+    /// 用户名（EncString 密文，可选）。
+    #[serde(default)]
+    pub user_name: Option<String>,
+    /// 用户显示名（EncString 密文，可选）。
+    #[serde(default)]
+    pub user_display_name: Option<String>,
+    /// 签名计数十进制字符串（EncString 密文，可选）。
+    #[serde(default)]
+    pub counter: Option<String>,
+    /// 创建时间（明文 ISO-8601，可选）。
+    #[serde(default)]
+    pub creation_date: Option<DateTime<Utc>>,
 }
 
 /// 登录条目的单个 URI（`login.uris` 数组元素）。

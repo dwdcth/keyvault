@@ -206,6 +206,7 @@ fn remote_of(item: &VaultItem, cipher_id: &str, revision: DateTime<Utc>) -> Decr
             revision_date: revision,
             dirty: false,
         }],
+        passkeys: Vec::new(),
     }
 }
 
@@ -473,6 +474,7 @@ fn apply_sync_mixed_batch_with_indexed_lookup() {
         folders: vec![],
         items: remote_items,
         mappings: remote_mappings,
+        passkeys: Vec::new(),
     };
     let report = apply_sync(&mut vault, "local-acc", &remote);
     assert_eq!((report.added, report.updated, report.trashed, report.unchanged), (1, 1, 1, 1));
@@ -482,6 +484,76 @@ fn apply_sync_mixed_batch_with_indexed_lookup() {
     assert!(by_name("条目1").deleted, "cipher-b 软删应落到正确条目");
     assert!(!by_name("条目2").deleted, "cipher-c 不变");
     assert!(vault.items.iter().any(|i| i.name == "全新条目"));
+}
+
+/// Bitwarden `login.fido2Credentials` 端到端解密 + 合并进 `vault.passkeys`（含签名计数不回退）。
+#[test]
+fn decrypt_sync_and_apply_imports_fido2_passkeys() {
+    use base64::Engine as _;
+    use p256::pkcs8::EncodePrivateKey as _;
+
+    let user_key = UserKey::from_raw_64(&[7_u8; 64]).expect("user key");
+    let enc = |plain: &str| user_key.encrypt_str(plain).expect("encrypt").to_ciphertext();
+
+    // 生成真实 P-256 私钥，编码为 Bitwarden 的 base64url PKCS#8 DER。
+    let mut seed_rng = rand::rng();
+    use p256::elliptic_curve::Generate as _;
+    let signing_key = p256::ecdsa::SigningKey::generate_from_rng(&mut seed_rng);
+    let pkcs8_der = signing_key.to_pkcs8_der().expect("pkcs8 der");
+    let key_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pkcs8_der.as_bytes());
+    let handle_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"user-handle-42");
+
+    let json = serde_json::json!({
+        "profile": { "id": "p-1", "email": "alice@example.com", "name": "Alice" },
+        "folders": [],
+        "ciphers": [{
+            "id": "c-passkey",
+            "type": 1,
+            "name": enc("GitHub"),
+            "login": {
+                "username": enc("alice"),
+                "uris": [{ "uri": enc("https://github.com") }],
+                "fido2Credentials": [{
+                    "credentialId": enc("cred-bw-1"),
+                    "keyType": enc("public-key"),
+                    "keyAlgorithm": enc("ECDSA"),
+                    "keyCurve": enc("P-256"),
+                    "keyValue": enc(&key_b64url),
+                    "rpId": enc("github.com"),
+                    "userHandle": enc(&handle_b64url),
+                    "userName": enc("alice"),
+                    "userDisplayName": enc("Alice W"),
+                    "counter": enc("7"),
+                    "creationDate": "2025-06-01T12:00:00Z"
+                }]
+            }
+        }]
+    });
+    let sync_resp: SyncResponse = serde_json::from_value(json).expect("parse sync json");
+    let decrypted = decrypt_sync(&sync_resp, &user_key, &BTreeMap::new());
+    assert_eq!(decrypted.passkeys.len(), 1);
+    let pk = &decrypted.passkeys[0];
+    assert_eq!(pk.id, "cred-bw-1");
+    assert_eq!(pk.rp_id, "github.com");
+    assert_eq!(pk.user_name, "alice");
+    assert_eq!(pk.user_display_name, "Alice W");
+    assert_eq!(pk.user_id, b"user-handle-42");
+    assert_eq!(pk.alg, PasskeyAlg::Es256);
+    assert_eq!(pk.sign_count, 7);
+
+    // 验证签名 & 验签闭环真实可用。
+    let auth_data = crate::passkeys::authenticator_data("github.com", 7, None);
+    let client_json = r#"{"type":"webauthn.get","challenge":"abc"}"#;
+    let sig = crate::passkeys::sign_assertion(pk, &auth_data, client_json).expect("sign");
+    assert!(crate::passkeys::verify_assertion(pk, &auth_data, client_json, &sig));
+
+    // 合并入库 + 第二次远端 counter 较小时不回退。
+    let mut vault = vault_with_account();
+    apply_sync(&mut vault, "local-acc", &decrypted);
+    assert_eq!(vault.passkeys.len(), 1);
+    vault.passkeys[0].sign_count = 12;
+    apply_sync(&mut vault, "local-acc", &decrypted);
+    assert_eq!(vault.passkeys[0].sign_count, 12, "签名计数不应被较小的远端值回退");
 }
 
 #[test]

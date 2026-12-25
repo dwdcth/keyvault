@@ -477,6 +477,9 @@ impl KeyVaultApp {
         self.vault_rev += 1;
         self.master_password = Some(SecretString::new(password));
         self.locked = false;
+        let vp = self.vault_path.clone();
+        self.cfg.record_recent_vault(&vp);
+        self.save_cfg();
         self.refresh_tray();
         self.touch_auto_lock();
         self.refresh_watchtower();
@@ -505,6 +508,9 @@ impl KeyVaultApp {
         self.master_password = Some(SecretString::new(password));
         self.locked = false;
         self.first_run = false;
+        let vp = self.vault_path.clone();
+        self.cfg.record_recent_vault(&vp);
+        self.save_cfg();
         self.refresh_tray();
         self.touch_auto_lock();
         Ok(())

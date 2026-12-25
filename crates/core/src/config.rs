@@ -201,6 +201,12 @@ pub struct AppConfig {
     /// 是否启用系统指纹 / 生物识别解锁（启用后启动时跳过静默密钥环自动解锁）。
     #[serde(default)]
     pub biometric_unlock: bool,
+    /// 上次成功打开 / 创建的保险库路径（启动时优先定位）。
+    #[serde(default)]
+    pub last_vault_path: String,
+    /// 历史成功打开过的保险库路径（MRU 去重，上限 10 条）。
+    #[serde(default)]
+    pub recent_vaults: Vec<String>,
     /// 全局热键。
     pub hotkeys: Hotkeys,
     /// 外部工具路径。
@@ -280,6 +286,32 @@ impl AppConfig {
     pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
     /// 默认剪贴板清空秒数。
     pub const DEFAULT_CLIPBOARD_CLEAR_SECS: u32 = 30;
+    /// 历史保险库记录上限。
+    pub const MAX_RECENT_VAULTS: usize = 10;
+
+    /// 记录一次成功打开 / 创建的保险库路径（置顶去重、上限 10 条）。
+    pub fn record_recent_vault(&mut self, path: &Path) {
+        let s = path.to_string_lossy().trim().to_owned();
+        if s.is_empty() {
+            return;
+        }
+        self.last_vault_path = s.clone();
+        self.recent_vaults.retain(|p| p != &s);
+        self.recent_vaults.insert(0, s);
+        self.recent_vaults.truncate(Self::MAX_RECENT_VAULTS);
+    }
+
+    /// 启动时优先使用的保险库路径：上次路径存在则复用，否则回退 `fallback`。
+    pub fn startup_vault_path(&self, fallback: PathBuf) -> PathBuf {
+        let last = self.last_vault_path.trim();
+        if !last.is_empty() {
+            let candidate = PathBuf::from(last);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        fallback
+    }
 }
 
 impl Default for AppConfig {
@@ -293,6 +325,8 @@ impl Default for AppConfig {
             close_to_tray: true,
             lock_on_close: false,
             biometric_unlock: false,
+            last_vault_path: String::new(),
+            recent_vaults: Vec::new(),
             hotkeys: Hotkeys::default(),
             tools: ExternalTools::default(),
             browser: BrowserConfig::default(),
@@ -455,6 +489,8 @@ mod tests {
             close_to_tray: false,
             lock_on_close: true,
             biometric_unlock: true,
+            last_vault_path: "/tmp/work.kvlt".to_owned(),
+            recent_vaults: vec!["/tmp/work.kvlt".to_owned(), "/tmp/personal.kvlt".to_owned()],
             hotkeys: Hotkeys {
                 show_app: "super-p".to_owned(),
                 quick_search: "ctrl-shift-f".to_owned(),
@@ -598,6 +634,34 @@ mod tests {
         // 其余顶层字段同时补默认。
         assert_eq!(cfg.accent, AppConfig::DEFAULT_ACCENT);
         assert!(cfg.close_to_tray);
+    }
+
+    #[test]
+    fn recent_vaults_dedup_mru_cap_and_startup_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v1 = dir.path().join("a.kvlt");
+        let v2 = dir.path().join("b.kvlt");
+        std::fs::write(&v1, b"stub").expect("write");
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.startup_vault_path(v2.clone()), v2);
+        cfg.record_recent_vault(&v1);
+        cfg.record_recent_vault(&v2);
+        cfg.record_recent_vault(&v1);
+        assert_eq!(cfg.last_vault_path, v1.to_string_lossy());
+        assert_eq!(
+            cfg.recent_vaults,
+            vec![v1.to_string_lossy().into_owned(), v2.to_string_lossy().into_owned()]
+        );
+        // v1 实际存在 → 启动优先选用 v1；不存在路径回退 fallback。
+        assert_eq!(cfg.startup_vault_path(dir.path().join("default.kvlt")), v1);
+        cfg.last_vault_path = dir.path().join("missing.kvlt").to_string_lossy().into_owned();
+        let fb = dir.path().join("default.kvlt");
+        assert_eq!(cfg.startup_vault_path(fb.clone()), fb);
+        // 上限 10 条。
+        for i in 0..15 {
+            cfg.record_recent_vault(&dir.path().join(format!("v{i}.kvlt")));
+        }
+        assert_eq!(cfg.recent_vaults.len(), AppConfig::MAX_RECENT_VAULTS);
     }
 
     #[test]

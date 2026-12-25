@@ -50,6 +50,8 @@ pub struct QueryContext {
     pub folder_names: BTreeMap<String, String>,
     /// account_id → 账户显示名。
     pub account_labels: BTreeMap<String, String>,
+    /// 保险库持有的 Passkey RP ID 列表（供 `has:passkey` 按 URL 匹配）。
+    pub passkey_rp_ids: Vec<String>,
 }
 
 /// 解析查询串（空串 / 纯空白 → 全空 `ParsedQuery`；绝不 panic）。
@@ -242,7 +244,7 @@ pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bo
     if q.has_attachment == Some(true) && item.attachments.is_empty() {
         return false;
     }
-    if q.has_passkey == Some(true) && !has_passkey(item) {
+    if q.has_passkey == Some(true) && !has_passkey(item, ctx) {
         return false;
     }
     if q.is_fav == Some(true) && !item.favorite {
@@ -289,13 +291,16 @@ fn kind_english(tag: ItemKindTag) -> &'static str {
     }
 }
 
-/// has:passkey 判定：任一 URL 以 `passkey://` 开头（不敏感），或自定义字段
-/// label == "passkey"（约定锚点）。
-fn has_passkey(item: &VaultItem) -> bool {
-    item.urls
-        .iter()
-        .any(|u| u.to_lowercase().starts_with("passkey://"))
-        || item.fields.iter().any(|f| f.label == "passkey")
+/// has:passkey 判定：保险库中任一 Passkey RP ID 与条目 URL 匹配，
+/// 或兼容旧约定 `passkey://` URL 前缀 / 自定义字段 `label == "passkey"`。
+fn has_passkey(item: &VaultItem, ctx: &QueryContext) -> bool {
+    item.urls.iter().any(|u| {
+        u.to_lowercase().starts_with("passkey://")
+            || ctx
+                .passkey_rp_ids
+                .iter()
+                .any(|rp| crate::passkeys::rp_id_matches(rp, u))
+    }) || item.fields.iter().any(|f| f.label == "passkey")
 }
 
 #[cfg(test)]
@@ -551,6 +556,16 @@ mod tests {
             hidden: true,
         }];
         assert!(matches_item(&parse("has:passkey"), &anchored, &ctx));
+
+        // 真实 Passkey RP ID 列表（经 QueryContext 传入，按条目 URL 匹配）。
+        let mut real_pk = entry("i-pk", "PK");
+        real_pk.urls = vec!["https://github.com/login".into()];
+        let pk_ctx = QueryContext {
+            passkey_rp_ids: vec!["github.com".into()],
+            ..QueryContext::default()
+        };
+        assert!(matches_item(&parse("has:passkey"), &real_pk, &pk_ctx));
+        assert!(!matches_item(&parse("has:passkey"), &bare, &pk_ctx));
 
         // is:trash 命中回收站条目。
         let mut trash = entry("i-4", "W");

@@ -83,6 +83,11 @@ pub fn filter_items_named<'a>(vault: &'a Vault, filter: &SearchFilter) -> Vec<&'
             .iter()
             .map(|a| (a.id.clone(), a.label.clone()))
             .collect(),
+        passkey_rp_ids: vault
+            .passkeys
+            .iter()
+            .map(|pk| pk.rp_id.clone())
+            .collect(),
     };
     filter_items_ctx(&vault.items, filter, &ctx)
 }

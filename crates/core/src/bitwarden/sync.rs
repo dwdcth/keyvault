@@ -26,12 +26,15 @@ use crate::model::{
     CardData, CipherMapping, Folder, IdentityData, ItemKind, LoginData, SecretString, Vault,
     VaultItem,
 };
+use crate::passkeys::{PasskeyAlg, PasskeyCredential, cose_key_bytes};
 use crate::totp::parse_otpauth;
 
 use super::conflict::ConflictPair;
 use super::enc::{EncString, UserKey};
-use super::models::{CipherDto, SyncResponse, CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY,
-    CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE};
+use super::models::{
+    CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE, CipherDto,
+    Fido2CredentialDto, SyncResponse,
+};
 
 // ===== 解密后的同步载荷 =====
 
@@ -46,6 +49,8 @@ pub struct DecryptedSync {
     pub items: Vec<VaultItem>,
     /// 与 `items` 同下标一一对应的 cipher 映射。
     pub mappings: Vec<CipherMapping>,
+    /// 从 `login.fido2Credentials` 解密出的软件 Passkeys（合并入 `vault.passkeys`）。
+    pub passkeys: Vec<PasskeyCredential>,
 }
 
 /// 一次 [`apply_sync`] 的结果统计。
@@ -99,6 +104,7 @@ pub fn decrypt_sync(
 
     let mut items = Vec::new();
     let mut mappings = Vec::new();
+    let mut passkeys = Vec::new();
     for cipher in &response.ciphers {
         // 密钥选择：组织条目用组织密钥（缺失则跳过），个人条目用用户密钥。
         let key: &UserKey = match &cipher.organization_id {
@@ -109,12 +115,116 @@ pub fn decrypt_sync(
             None => user_key,
         };
         if let Some((item, mapping)) = cipher_to_item(cipher, key, &account_id) {
+            if let Some(fido_list) = cipher
+                .login
+                .as_ref()
+                .and_then(|l| l.fido2_credentials.as_deref())
+            {
+                for dto in fido_list {
+                    if let Some(cred) = decrypt_fido2_credential(dto, key) {
+                        passkeys.push(cred);
+                    }
+                }
+            }
             items.push(item);
             mappings.push(mapping);
         }
     }
 
-    DecryptedSync { profile_id, folders, items, mappings }
+    DecryptedSync { profile_id, folders, items, mappings, passkeys }
+}
+
+/// 宽松解码 base64url / standard base64（Bitwarden 客户端与 Vaultwarden 并存两种变体）。
+fn decode_b64_flex(raw: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+/// 解密单个 Bitwarden `login.fido2Credentials` 项为本地 [`PasskeyCredential`]。
+///
+/// 支持 `ECDSA` + `P-256`（ES256，PKCS#8 DER → PEM + COSE 公钥派生）；
+/// 不支持的算法或损坏项返回 `None`（跳过单个凭据，不影响登录条目同步）。
+fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<PasskeyCredential> {
+    use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, LineEnding};
+
+    let id = decrypt_field(key, dto.credential_id.as_deref()?)?;
+    let rp_id = decrypt_field(key, dto.rp_id.as_deref()?)?;
+    if id.is_empty() || rp_id.is_empty() {
+        return None;
+    }
+    let alg_name = dto
+        .key_algorithm
+        .as_deref()
+        .and_then(|s| decrypt_field(key, s))
+        .unwrap_or_else(|| "ECDSA".to_owned());
+    let curve_name = dto
+        .key_curve
+        .as_deref()
+        .and_then(|s| decrypt_field(key, s))
+        .unwrap_or_else(|| "P-256".to_owned());
+    let key_value_b64 = zeroize::Zeroizing::new(decrypt_field(key, dto.key_value.as_deref()?)?);
+    let key_der = zeroize::Zeroizing::new(decode_b64_flex(&key_value_b64)?);
+
+    let (alg, private_key, cose_public_key) =
+        if alg_name.eq_ignore_ascii_case("ECDSA") && curve_name.eq_ignore_ascii_case("P-256") {
+            let signing_key = p256::ecdsa::SigningKey::from_pkcs8_der(&key_der).ok()?;
+            let point = signing_key.verifying_key().to_sec1_point(false);
+            let encoded = point.as_bytes();
+            if encoded.len() != 65 || encoded[0] != 0x04 {
+                return None;
+            }
+            let cose = cose_key_bytes(PasskeyAlg::Es256, &encoded[1..65]).ok()?;
+            let pem = signing_key.to_pkcs8_pem(LineEnding::LF).ok()?;
+            (PasskeyAlg::Es256, SecretString::new(pem.as_str().to_owned()), cose)
+        } else {
+            return None;
+        };
+
+    let user_name = dto
+        .user_name
+        .as_deref()
+        .and_then(|s| decrypt_field(key, s))
+        .unwrap_or_default();
+    let user_display_name = dto
+        .user_display_name
+        .as_deref()
+        .and_then(|s| decrypt_field(key, s))
+        .unwrap_or_else(|| user_name.clone());
+    let user_id = dto
+        .user_handle
+        .as_deref()
+        .and_then(|s| decrypt_field(key, s))
+        .and_then(|b64| decode_b64_flex(&b64))
+        .unwrap_or_default();
+    let sign_count = dto
+        .counter
+        .as_deref()
+        .and_then(|s| decrypt_field(key, s))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let created_at = dto.creation_date.unwrap_or_else(Utc::now);
+
+    Some(PasskeyCredential {
+        id,
+        rp_id,
+        user_name,
+        user_display_name,
+        user_id,
+        alg,
+        private_key,
+        cose_public_key,
+        sign_count,
+        created_at,
+    })
 }
 
 /// 解密单个可选字段（`None` = 跳过整条目的信号）。
@@ -333,6 +443,19 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
                 existing.parent_id = None;
             }
             None => vault.folders.push(folder.clone()),
+        }
+    }
+
+    // 远端 Passkeys（login.fido2Credentials）按 credential id upsert，
+    // 签名计数器取较大值防止回退。
+    for cred in &remote.passkeys {
+        match vault.passkeys.iter_mut().find(|p| p.id == cred.id) {
+            Some(existing) => {
+                let kept_count = existing.sign_count.max(cred.sign_count);
+                *existing = cred.clone();
+                existing.sign_count = kept_count;
+            }
+            None => vault.passkeys.push(cred.clone()),
         }
     }
 

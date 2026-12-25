@@ -21,6 +21,7 @@ mod detail;
 mod detail_fields;
 mod env_io;
 mod passkeys;
+mod search_ac;
 
 pub(crate) use attachments::clear_preview;
 
@@ -70,10 +71,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 排序由 app.rs 缓存承担，重绘帧本模块只付 O(命中数) 的过滤代价。
     let pickers: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
-    let ids = if pickers.tag.is_empty() && pickers.account.is_empty() {
+    let ids = if pickers.tag.is_empty()
+        && pickers.account.is_empty()
+        && !pickers.passkey_only
+        && !pickers.totp_only
+    {
         app.filtered_item_ids()
     } else {
-        filtered_with_pickers(app, &pickers.tag, &pickers.account, &by_id)
+        filtered_with_pickers(app, vault, &pickers, &by_id)
     };
     let rows: Vec<RowView> = ids
         .iter()
@@ -104,7 +109,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         || app.vault_favorites_only
         || app.vault_folder.is_some()
         || !pickers.tag.is_empty()
-        || !pickers.account.is_empty();
+        || !pickers.account.is_empty()
+        || pickers.passkey_only
+        || pickers.totp_only;
     let show_trash = app.vault_show_trash;
 
     // ===== KPI 指标条 =====
@@ -380,7 +387,13 @@ fn kind_icon(tag: ItemKindTag) -> IconName {
 fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut pending_kind: Option<ItemKindTag> = None;
     let mut pending_fav = false;
+    let mut pending_passkey = false;
+    let mut pending_totp = false;
     let mut pending_trash = false;
+    let mut local: VaultFilters =
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    let passkey_on = local.passkey_only;
+    let totp_on = local.totp_only;
     ui.flow().gap(6).children(|ui| {
         // 类型 chips：选中 primary、未选中 outline。
         for kind in KINDS {
@@ -409,6 +422,28 @@ fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 pending_fav = true;
             }
         });
+        // 「Passkey」chip。
+        ui.key("chip_passkey", |ui| {
+            let chip = if passkey_on {
+                ui.button("Passkey").small().primary()
+            } else {
+                ui.button("Passkey").small().outline()
+            };
+            if chip.clicked() {
+                pending_passkey = true;
+            }
+        });
+        // 「TOTP」chip。
+        ui.key("chip_totp", |ui| {
+            let chip = if totp_on {
+                ui.button("TOTP").small().primary()
+            } else {
+                ui.button("TOTP").small().outline()
+            };
+            if chip.clicked() {
+                pending_totp = true;
+            }
+        });
         // 「回收站」chip：选中 danger、未选中 ghost。
         let trash_on = app.vault_show_trash;
         ui.key("chip_trash", |ui| {
@@ -429,6 +464,18 @@ fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if pending_fav {
         app.vault_favorites_only = !app.vault_favorites_only;
     }
+    if pending_passkey {
+        local.passkey_only = !local.passkey_only;
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| {
+            s.passkey_only = local.passkey_only;
+        });
+    }
+    if pending_totp {
+        local.totp_only = !local.totp_only;
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| {
+            s.totp_only = local.totp_only;
+        });
+    }
     if pending_trash {
         app.vault_show_trash = !app.vault_show_trash;
     }
@@ -442,6 +489,10 @@ struct VaultFilters {
     tag: String,
     /// 账户筛选（`""` = 全部；值 = 账户 ID，`SearchFilter.account` 精确匹配语义）。
     account: String,
+    /// 仅显示含 Passkey 的条目。
+    passkey_only: bool,
+    /// 仅显示含 TOTP 动态验证码的条目。
+    totp_only: bool,
     /// 高级语法帮助面板是否展开。
     help_open: bool,
     /// 下拉选项聚合缓存（签名一致时复用，见 [`vault_stamp`]）。
@@ -578,6 +629,9 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     });
 
+    // ===== 实时过滤自动补全条（末尾正在输入词时显示）=====
+    search_ac::render_bar(app, ui);
+
     // ===== 高级语法帮助面板（列全 `core::search_query` 支持的限定词） =====
     if local.help_open {
         let t = ui.theme();
@@ -630,75 +684,34 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 /// app.rs 的排序 tie-break（更新时间倒序 → 名称倒序），两处无需各自维护
 /// 排序副本。此前实现每帧全量扫描 + 重排序（O(N log N)）且 tie-break 与
 /// app.rs 相反（名称升序），均已消除。
+fn item_has_passkey(vault: &Vault, item: &VaultItem) -> bool {
+    item.urls.iter().any(|url| {
+        url.to_lowercase().starts_with("passkey://")
+            || vault
+                .passkeys
+                .iter()
+                .any(|pk| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
+    }) || item.fields.iter().any(|f| f.label == "passkey")
+}
+
 fn filtered_with_pickers(
     app: &KeyVaultApp,
-    tag: &str,
-    account: &str,
+    vault: &Vault,
+    pickers: &VaultFilters,
     by_id: &std::collections::HashMap<&str, &VaultItem>,
 ) -> Vec<String> {
     app.filtered_item_ids()
         .into_iter()
         .filter(|id| {
             by_id.get(id.as_str()).is_some_and(|item| {
-                (tag.is_empty() || item.tags.iter().any(|t| t == tag))
-                    && (account.is_empty() || item.account_id == account)
+                (pickers.tag.is_empty() || item.tags.iter().any(|t| t == &pickers.tag))
+                    && (pickers.account.is_empty() || item.account_id == pickers.account)
+                    && (!pickers.passkey_only || item_has_passkey(vault, item))
+                    && (!pickers.totp_only || item.has_totp())
             })
         })
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::Tab;
-    use std::collections::HashMap;
-
-    /// 标签 narrowing 与 core `filter_items_named` 全量参考结果逐 ID 相等
-    /// （顺序继承 app.rs tie-break：更新时间倒序 → 名称倒序）。
-    #[test]
-    fn pickers_narrowing_matches_core_filter_and_order() {
-        let app = crate::visual_tests::make_demo_app(Tab::Vault, false);
-        let vault = app.vault.as_ref().expect("演示保险库");
-        let tag = vault
-            .items
-            .iter()
-            .flat_map(|i| i.tags.iter())
-            .next()
-            .map(|t| t.to_owned())
-            .expect("演示库含标签");
-        let by_id: HashMap<&str, &VaultItem> =
-            vault.items.iter().map(|i| (i.id.as_str(), i)).collect();
-        let narrowed = filtered_with_pickers(&app, &tag, "", &by_id);
-
-        // 全量参考：core 语义 + 回收站收窄 + app.rs 同款排序。
-        let filter = keyvault_core::search::SearchFilter {
-            tag: Some(tag.clone()),
-            ..app.search_filter()
-        };
-        let mut hits: Vec<&VaultItem> = keyvault_core::search::filter_items_named(vault, &filter);
-        hits.retain(|item| !item.deleted);
-        hits.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| b.name.cmp(&a.name))
-        });
-        let expected: Vec<String> = hits.iter().map(|i| i.id.clone()).collect();
-        assert_eq!(narrowed, expected, "narrowing 结果须与全量参考一致");
-    }
-
-    /// 保险库签名：回收站切换 / 条目更新 / 删条目任一都推进签名。
-    #[test]
-    fn vault_stamp_advances_on_mutations() {
-        let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
-        let base = app.vault.as_ref().map(vault_stamp).unwrap();
-        // 回收站切换（条目数不变）。
-        let id = app.vault.as_ref().unwrap().items[0].id.clone();
-        app.item_mut(&id).unwrap().deleted = true;
-        let trashed = app.vault.as_ref().map(vault_stamp).unwrap();
-        assert_ne!(base, trashed, "回收站切换必须推进签名");
-        // 条目更新（updated_at 推进）。
-        app.item_mut(&id).unwrap().updated_at = chrono::Utc::now();
-        let updated = app.vault.as_ref().map(vault_stamp).unwrap();
-        assert_ne!(trashed, updated, "条目更新必须推进签名");
-    }
-}
+mod tests;

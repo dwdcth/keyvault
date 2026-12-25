@@ -32,6 +32,32 @@ fn lock_prev_path() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
     PREV_VAULT_PATH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 构造锁定页历史密码库下拉选项（去重并保证当前路径在列）。
+fn vault_history_options(recent: &[String], current: &Path) -> Vec<(String, String)> {
+    let cur_str = current.to_string_lossy().into_owned();
+    let mut paths: Vec<String> = Vec::with_capacity(recent.len() + 1);
+    if !cur_str.is_empty() {
+        paths.push(cur_str);
+    }
+    for p in recent {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !paths.iter().any(|x| x == trimmed) {
+            paths.push(trimmed.to_owned());
+        }
+    }
+    paths
+        .into_iter()
+        .map(|full| {
+            let name = Path::new(&full)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&full);
+            (full.clone(), format!("{name} — {full}"))
+        })
+        .collect()
+}
+
 /// 若用户在保存对话框未填后缀，自动补 `.kvlt`。
 fn ensure_kvlt_ext(mut path: PathBuf) -> PathBuf {
     if path.extension().is_none() {
@@ -283,15 +309,23 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         submit |= input.submitted();
     });
 
-    // 保险库文件路径（只读展示）。
+    // 保险库文件路径：有多条历史记录时直接呈现下拉选择器，方便一键切换。
+    let history_opts = vault_history_options(&app.cfg.recent_vaults, &app.vault_path);
     ui.column().gap(4).w_fill().children(|ui| {
         ui.text("保险库文件").text_sm().muted();
-        ui.text(app.vault_path.display())
-            .text_sm()
-            .mono()
-            .muted()
-            .truncate()
-            .w_fill();
+        if history_opts.len() > 1 {
+            let mut selected = app.vault_path.to_string_lossy().into_owned();
+            if ui.select(&mut selected, &history_opts).w_fill().changed() {
+                switch_to_existing(app, &mut lock_prev_path(), PathBuf::from(selected));
+            }
+        } else {
+            ui.text(app.vault_path.display())
+                .text_sm()
+                .mono()
+                .muted()
+                .truncate()
+                .w_fill();
+        }
     });
 
     // 解锁按钮：空密码禁用。
@@ -632,5 +666,21 @@ mod tests {
         assert!(app.lock_password.is_empty());
         assert!(app.lock_confirm.is_empty());
         assert!(app.lock_error.is_none());
+    }
+
+    #[test]
+    fn vault_history_options_dedups_and_includes_current() {
+        let opts = vault_history_options(
+            &[
+                "/a/work.kvlt".to_owned(),
+                "/b/personal.kvlt".to_owned(),
+                "/a/work.kvlt".to_owned(),
+            ],
+            Path::new("/b/personal.kvlt"),
+        );
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].0, "/b/personal.kvlt");
+        assert!(opts[0].1.starts_with("personal.kvlt — "));
+        assert_eq!(opts[1].0, "/a/work.kvlt");
     }
 }

@@ -24,6 +24,8 @@ fn demo_cfg() -> AppConfig {
         close_to_tray: true,
         lock_on_close: false,
         biometric_unlock: false,
+        last_vault_path: String::new(),
+        recent_vaults: Vec::new(),
         hotkeys: Hotkeys {
             show_app: "ctrl-alt-k".to_owned(),
             quick_search: "ctrl-alt-f".to_owned(),

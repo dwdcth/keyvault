@@ -59,9 +59,9 @@ fn main() -> Result<(), cpui::Error> {
         let _ = std::fs::create_dir_all(dir);
     }
     let cfg = config::load(&cfg_path);
-    // Wave 7：路径解析统一走 core（Unix `$XDG_DATA_HOME` / Windows
-    // `%APPDATA%` → `%LOCALAPPDATA%` → `%USERPROFILE%`）。
-    let vault_path = keyvault_core::store::vault_default_path();
+    // Wave 7：路径解析统一走 core；若配置记录了上次打开且仍存在的库则优先恢复。
+    let default_vault = keyvault_core::store::vault_default_path();
+    let vault_path = cfg.startup_vault_path(default_vault);
     if let Some(dir) = vault_path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
