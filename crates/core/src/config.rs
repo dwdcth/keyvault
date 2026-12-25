@@ -91,6 +91,9 @@ pub struct AppConfig {
     /// 浏览器集成（KeePassXC-Browser 协议桥接）。
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// SSH Agent 守护进程（Wave 2）。
+    #[serde(default)]
+    pub ssh_agent: SshAgentConfig,
 }
 
 /// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
@@ -103,6 +106,21 @@ pub struct BrowserConfig {
     /// 自定义 socket 路径（空串 = `$XDG_RUNTIME_DIR/org.keepassxc.KeePassXC.BrowserServer`）。
     #[serde(default)]
     pub socket_path: String,
+}
+
+/// SSH Agent 集成配置（`[ssh_agent]` 段，Wave 2；`#[serde(default)]` 保证旧配置兼容）。
+/// Default：`enabled: false` / `socket_path: ""` / `require_confirm: false`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshAgentConfig {
+    /// 是否启用 SSH Agent 守护进程（UDS 监听，向 ssh/git 暴露保险库内 Ed25519 密钥）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 自定义 socket 路径（空串 = `$XDG_RUNTIME_DIR/keyvault-ssh-agent.sock`）。
+    #[serde(default)]
+    pub socket_path: String,
+    /// 每次签名请求需桌面弹窗确认。
+    #[serde(default)]
+    pub require_confirm: bool,
 }
 
 impl AppConfig {
@@ -126,6 +144,7 @@ impl Default for AppConfig {
             hotkeys: Hotkeys::default(),
             tools: ExternalTools::default(),
             browser: BrowserConfig::default(),
+            ssh_agent: SshAgentConfig::default(),
         }
     }
 }
@@ -259,6 +278,11 @@ mod tests {
             browser: BrowserConfig {
                 enabled: true,
                 socket_path: "/tmp/bridge.sock".to_owned(),
+            },
+            ssh_agent: SshAgentConfig {
+                enabled: true,
+                socket_path: "/tmp/kv-agent.sock".to_owned(),
+                require_confirm: true,
             },
         }
     }

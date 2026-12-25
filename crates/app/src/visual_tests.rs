@@ -31,6 +31,7 @@ fn demo_cfg() -> AppConfig {
             browser_path: String::new(),
         },
         browser: Default::default(),
+        ssh_agent: Default::default(),
     }
 }
 

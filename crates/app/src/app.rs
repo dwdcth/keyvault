@@ -281,6 +281,8 @@ pub struct KeyVaultApp {
     // ===== 主导航 =====
     /// 当前页签。
     pub tab: Tab,
+    /// SSH Agent 集成 UI 状态（Wave 2；见 `ssh_agent_ui.rs`）。
+    pub ssh_agent: crate::ssh_agent_ui::SshAgentUiState,
     /// 浏览器集成 UI 状态（KeePassXC-Browser 桥接；见 `browser.rs`）。
     pub browser: crate::browser::BrowserUiState,
     /// 浏览器集成是否已做过启动初始化（载入配对 + 按需开监听）。
@@ -307,6 +309,7 @@ impl KeyVaultApp {
             locked: true,
             first_run: !vault_path.exists(),
             tab: Tab::Vault,
+            ssh_agent: crate::ssh_agent_ui::SshAgentUiState::default(),
             browser: crate::browser::BrowserUiState::default(),
             browser_bootstrapped: false,
             vault_path,

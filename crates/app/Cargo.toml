@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 keyvault-core = { path = "../core" }
 keyvault-browser-bridge = { path = "../browser-bridge" }
+# SSH Agent 守护进程核心（Wave 2；状态接线见 crates/app/src/ssh_agent_ui.rs）。
+keyvault-ssh-agent = { path = "../ssh-agent" }
 cpui = { workspace = true }
 cpui-desktop = { workspace = true }
 cpui-notify = { workspace = true }

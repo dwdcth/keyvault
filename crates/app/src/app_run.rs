@@ -67,6 +67,8 @@ impl App for KeyVaultApp {
             let waker = app.waker();
             self.bus = Some(UiBus::new(self.tx.clone(), waker.clone()));
         }
+        // SSH Agent：每帧轮询（锁定/解锁迁移或密钥数变化 → 重刷快照；同步确认开关）。
+        crate::ssh_agent_ui::poll(self);
         // 浏览器集成：首次 update 载入配对列表；配置启用时启动 UDS 监听。
         if !self.browser_bootstrapped {
             self.browser_bootstrapped = true;
@@ -296,6 +298,10 @@ impl App for KeyVaultApp {
                         Err(text) => self.toast_err("云端发送操作失败", text),
                     }
                 }
+                // ===== SSH Agent 服务事件：状态回写 / 签名审批弹窗触发 =====
+                AppMsg::SshAgent(event) => {
+                    crate::ssh_agent_ui::on_event(self, event);
+                }
             }
         }
 
@@ -326,8 +332,9 @@ impl App for KeyVaultApp {
         let quit_now = self.should_quit
             || app.windows().is_empty() && (!self.set_close_tray || self.tray.is_none());
         if quit_now {
-            // 退出前停止浏览器桥接监听（join 连接线程，防遗留 socket）。
+            // 退出前停止浏览器桥接监听与 SSH Agent 守护进程（防遗留 socket）。
             crate::browser::stop_bridge(self);
+            crate::ssh_agent_ui::stop(self);
             self.save_cfg();
             app.quit();
         }

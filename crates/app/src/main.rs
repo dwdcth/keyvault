@@ -12,6 +12,7 @@ mod edit;
 mod generator_state;
 pub mod platform;
 mod shell;
+mod ssh_agent_ui;
 mod theme;
 mod toast_state;
 mod views;

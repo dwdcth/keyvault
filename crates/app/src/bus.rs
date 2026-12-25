@@ -41,6 +41,24 @@ pub enum AppMsg {
     BitwardenPushDone(Result<Vec<(String, String)>, String>),
     /// Bitwarden 云端 Sends 动作完成。
     CloudSendDone(Result<CloudSendOutcome, String>),
+    /// SSH Agent 服务事件（服务线程 → UI 线程；Wave 2）。
+    SshAgent(SshAgentEvent),
+}
+
+/// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。
+#[derive(Debug)]
+pub enum SshAgentEvent {
+    /// 监听状态变化（「监听中」/「已停止：…」/「启动失败：…」）。
+    Status(String),
+    /// 签名审批请求（审批弹窗按钮点击时经 `reply` 回传；30 秒未决策服务侧超时拒绝）。
+    SignRequested {
+        /// 请求使用的密钥指纹（`SHA256:…`）。
+        fingerprint: String,
+        /// 密钥注释。
+        comment: String,
+        /// 审批回传通道（`true` = 允许）。
+        reply: mpsc::Sender<bool>,
+    },
 }
 
 /// 拉取同步 worker 的完成载荷：登录会话 + 解密后的远端状态。

@@ -1,0 +1,18 @@
+[package]
+name = "keyvault-gpg-tools"
+description = "OpenPGP / GPG 工具（纯 Rust rPGP）：密钥生成、Armor 导入导出、指纹、签名验签、加解密"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pgp = { workspace = true }
+# rand 与 pgp 0.23 内部依赖同为 0.10.x（lock 中已存在 0.10.5），仅用于取 rng()；
+# 不引入任何新的外部 crate，更无 C 动态库。
+rand = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# 集成测试直接用 pgp 复核 Armor 再导入（Deserializable::from_string）往返。
+pgp = { workspace = true }
+tempfile = { workspace = true }

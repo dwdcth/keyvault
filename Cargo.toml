@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/app", "crates/browser-bridge", "crates/browser-host"]
+members = [
+    "crates/core",
+    "crates/app",
+    "crates/browser-bridge",
+    "crates/browser-host",
+    "crates/ssh-agent",
+    "crates/gpg-tools",
+    "crates/cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -72,6 +80,20 @@ cbc = { version = "0.2.1", features = ["block-padding", "alloc"] }
 # default = [std, encoding(pkcs1/pkcs8/spki DER), getrandom]；OAEP 为泛型 Digest，
 # SHA-1 直接用本 workspace 的 sha1 0.11。
 rsa = "0.10.0"
+
+# Wave 2：开发者生态 & CLI / MCP（2026-12-25 冻结，全部 USTC 镜像核实存）。
+# ssh-agent-lib 0.6（UDS agent 服务端 + 回环客户端，纯 Rust，tokio）。
+# 注意：它依赖 ssh-key ^0.6，而 core 用 ssh-key 0.7.1——两个 major 并存是**有意的**：
+# 保险库里 SSH 密钥以 OpenSSH 字符串落盘，两版本仅在各自 crate 内解析同一格式，
+# 边界是字节而非 Rust 类型，无冲突（crates/ssh-agent 内部再声明本地 ssh-key 0.6 依赖）。
+ssh-agent-lib = "0.6.0"
+# rPGP（纯 Rust OpenPGP）：密钥生成 / Armor 导入导出 / 签名验签 / 加解密。
+# default 含 bzip2（后端 libbz2-rs-sys，纯 Rust）、flate2 走 zlib-rs——ldd 零新增动态库。
+pgp = "0.23.1"
+# CLI 参数解析（derive 宏）。
+clap = { version = "4.6.10", features = ["derive"] }
+# 异步运行时（ssh-agent UDS 监听）。特性面收敛为所需最小集。
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros"] }
 
 # 测试
 tempfile = "3.27.0"

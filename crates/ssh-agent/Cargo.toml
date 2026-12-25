@@ -1,0 +1,24 @@
+[package]
+name = "keyvault-ssh-agent"
+description = "SSH Agent 守护进程：向 ssh / git 暴露保险库内 Ed25519 密钥（UDS 0600）"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# workspace 统一钉版本（root Cargo.toml 已核实 USTC 镜像在库）。
+ssh-agent-lib = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+# 注意：此处刻意**不**走 workspace 的 ssh-key 0.7.1，而是本地钉 0.6——
+# ssh-agent-lib 0.6 的 Session / PublicCredential / Signature 全部基于 ssh-key 0.6
+# 的类型（KeyData / KeypairData / Signature），跨 major 无法互转；保险库内密钥以
+# OpenSSH 格式字符串落盘，两版本只在各自 crate 内解析同一字节格式，无边界冲突。
+# features 对齐 ssh-agent-lib 的用法（crypto 含 ed25519 签名，alloc 支持字符串）。
+ssh-key = { version = "0.6.7", features = ["crypto", "alloc"] }
+# 裸 Ed25519 签名（agent 协议）：与 ssh-key 0.6.7 内部使用的同一 2.x 版本统一，
+# 版本已在 Cargo.lock（经 ssh-agent-lib 传递引入），此处声明直连以使用其 API。
+ed25519-dalek = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
