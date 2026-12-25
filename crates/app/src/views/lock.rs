@@ -1,12 +1,12 @@
-//! 锁定 / 首次创建页：整窗居中的品牌卡片。
-//!
 //! 两个分支：
-//! - `first_run`：创建主密码（zxcvbn 强度条 + 确认密码 + 引导提示）；
-//! - 已有保险库：解锁（密码输入 + 保险库文件路径 + 浏览其他保险库文件）。
+//! - `first_run`：创建主密码（zxcvbn 强度条 + 确认密码 + 目标路径 + 更换位置 / 打开已有库）；
+//! - 已有保险库：解锁（密码输入 + 保险库文件路径 + 打开其他库 / 新建保险库）。
 //!
-//! 文件对话框铁律：`pick_vault_file` 的结果在 `render()` 顶部、任何 `if`
-//! 之外每帧无条件轮询（与密码库页共用同一 key）。
+//! 文件对话框铁律：`pick_vault_file` 与 `pick_new_vault_file` 的结果必须在
+//! `render()` 顶部、任何 `if` 之外每帧无条件轮询。
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use cpui::{Align, FileDialog, IconName, Style, Ui};
@@ -25,15 +25,71 @@ const DAEMON_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// zxcvbn 等级词（score 0..=4 依次对应）。
 const STRENGTH_WORDS: [&str; 5] = ["弱", "一般", "良好", "很强", "极佳"];
 
+/// 从解锁页点「新建保险库」切入创建页时记住原保险库路径，供「返回解锁」还原。
+static PREV_VAULT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn lock_prev_path() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
+    PREV_VAULT_PATH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 若用户在保存对话框未填后缀，自动补 `.kvlt`。
+fn ensure_kvlt_ext(mut path: PathBuf) -> PathBuf {
+    if path.extension().is_none() {
+        path.set_extension("kvlt");
+    }
+    path
+}
+
+/// 切入创建新保险库模式（仅在从解锁态切换时保存原路径，保留随时返回的退路）。
+fn enter_create_mode(
+    app: &mut KeyVaultApp,
+    prev: &mut Option<PathBuf>,
+    chosen: PathBuf,
+) {
+    if !app.first_run {
+        *prev = Some(app.vault_path.clone());
+    }
+    app.vault_path = ensure_kvlt_ext(chosen);
+    app.first_run = true;
+    app.lock_password.clear();
+    app.lock_confirm.clear();
+    app.lock_error = None;
+}
+
+/// 从新建模式取消并返回原保险库解锁页。
+fn return_to_unlock(app: &mut KeyVaultApp, prev: &mut Option<PathBuf>) {
+    if let Some(old_path) = prev.take() {
+        app.vault_path = old_path;
+        app.first_run = false;
+        app.lock_password.clear();
+        app.lock_confirm.clear();
+        app.lock_error = None;
+    }
+}
+
+/// 切换打开已有保险库文件（清掉残留密码与返回路径，防止串库）。
+fn switch_to_existing(app: &mut KeyVaultApp, prev: &mut Option<PathBuf>, chosen: PathBuf) {
+    *prev = None;
+    app.vault_path = chosen;
+    app.first_run = false;
+    app.lock_password.clear();
+    app.lock_confirm.clear();
+    app.lock_error = None;
+}
+
 /// 渲染锁定 / 首次创建页（`app.locked` 时由 `app_run` 调用）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 文件对话框轮询（铁律：render 顶部、任何 if 之外、每帧无条件）。
     if let Some(paths) = ui.file_dialog_result("pick_vault_file")
-        && let Some(p) = paths.first() {
-            app.vault_path = p.clone();
-            app.first_run = false;
-            app.lock_error = None;
-        }
+        && let Some(p) = paths.first().cloned()
+    {
+        switch_to_existing(app, &mut lock_prev_path(), p);
+    }
+    if let Some(paths) = ui.file_dialog_result("pick_new_vault_file")
+        && let Some(p) = paths.first().cloned()
+    {
+        enter_create_mode(app, &mut lock_prev_path(), p);
+    }
 
     let t = ui.theme();
     let background = t.background;
@@ -137,6 +193,17 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 密码强度条 + 等级词。
     strength_bar(app, ui);
 
+    // 目标保存路径（明示即将写入的文件位置，避免误覆盖）。
+    ui.column().gap(4).w_fill().children(|ui| {
+        ui.text("保险库文件").text_sm().muted();
+        ui.text(app.vault_path.display())
+            .text_sm()
+            .mono()
+            .muted()
+            .truncate()
+            .w_fill();
+    });
+
     // 引导提示。
     ui.text("主密码用于派生加密密钥，遗失无法找回，请牢记。")
         .text_sm()
@@ -159,6 +226,7 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if submit && can_create {
         match app.try_create(&password) {
             Ok(()) => {
+                *lock_prev_path() = None;
                 app.lock_error = None;
                 app.lock_password.clear();
                 app.lock_confirm.clear();
@@ -168,11 +236,28 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     }
 
-    // 次按钮：浏览已有保险库文件。
-    browse_button(ui);
+    // 次按钮行：打开已有库 / 更换新建位置。
+    let current_path = app.vault_path.clone();
+    ui.row().w_fill().gap(8).children(|ui| {
+        open_vault_button(ui, "打开已有库");
+        new_vault_button(ui, "更换位置", &current_path);
+    });
 
-    // 演示数据（仅首次创建页提供——已有保险库时绝不提供静默覆盖入口）。
-    demo_button(app, ui);
+    // 从已有库切来 → 提供「返回解锁」；真正首次创建且目标不存在 → 提供「载入演示数据」。
+    let has_prev = lock_prev_path().is_some();
+    if has_prev {
+        if ui
+            .button("返回解锁原保险库")
+            .ghost()
+            .w_fill()
+            .icon(IconName::Unlock)
+            .clicked()
+        {
+            return_to_unlock(app, &mut lock_prev_path());
+        }
+    } else {
+        demo_button(app, ui);
+    }
 
     // 错误条。
     error_bar(app, ui);
@@ -261,8 +346,12 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     }
 
-    // 次按钮：浏览其他保险库文件。
-    browse_button(ui);
+    // 次按钮行：打开其他库 / 新建保险库（并排均衡布局）。
+    let current_path = app.vault_path.clone();
+    ui.row().w_fill().gap(8).children(|ui| {
+        open_vault_button(ui, "打开其他库");
+        new_vault_button(ui, "新建保险库", &current_path);
+    });
 
     // 错误条。
     error_bar(app, ui);
@@ -401,10 +490,10 @@ fn strength_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.text(format!("密码强度：{word}")).text_sm().muted();
 }
 
-/// 「浏览已有保险库文件」次按钮（打开系统文件选择框）。
-fn browse_button(ui: &mut Ui<'_>) {
+/// 「打开已有库 / 打开其他库」次按钮（打开系统文件选择框）。
+fn open_vault_button(ui: &mut Ui<'_>, label: &str) {
     if ui
-        .button("浏览已有保险库文件")
+        .button(label)
         .outline()
         .w_fill()
         .icon(IconName::FolderOpen)
@@ -419,11 +508,32 @@ fn browse_button(ui: &mut Ui<'_>) {
     }
 }
 
-/// 「载入演示数据」ghost 按钮（**仅首次创建页**显示——Wave 8 P0-1：
-/// 已有保险库的解锁页绝不提供该入口，`seed_demo` 会静默覆盖既有
-/// `vault.kvlt`，对存量用户是数据破坏路径）。
+/// 「新建保险库 / 更换位置」次按钮（保存对话框选择新 `.kvlt` 文件位置）。
+fn new_vault_button(ui: &mut Ui<'_>, label: &str, current_path: &Path) {
+    if ui
+        .button(label)
+        .outline()
+        .w_fill()
+        .icon(IconName::Plus)
+        .clicked()
+    {
+        let mut dialog = FileDialog::save_file()
+            .title("新建保险库文件")
+            .file_name("vault-new.kvlt")
+            .filter("KeyVault 保险库", &["kvlt"]);
+        if let Some(dir) = current_path.parent()
+            && dir.is_dir()
+        {
+            dialog = dialog.directory(dir);
+        }
+        ui.show_file_dialog("pick_new_vault_file", dialog);
+    }
+}
+
+/// 「载入演示数据」ghost 按钮（**仅首次创建页且目标文件不存在**时显示——
+/// Wave 8 P0-1：绝不静默覆盖既有 `vault.kvlt`）。
 fn demo_button(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    if !app.first_run {
+    if !app.first_run || app.vault_path.exists() {
         return;
     }
     if ui
@@ -444,4 +554,79 @@ fn error_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         && ui.alert(&err).danger().closable().closed() {
             app.lock_error = None;
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Tab;
+    use crate::visual_tests::make_demo_app;
+
+    #[test]
+    fn ensure_kvlt_ext_appends_only_when_missing() {
+        assert_eq!(
+            ensure_kvlt_ext(PathBuf::from("/tmp/work")),
+            PathBuf::from("/tmp/work.kvlt")
+        );
+        assert_eq!(
+            ensure_kvlt_ext(PathBuf::from("/tmp/work.kvlt")),
+            PathBuf::from("/tmp/work.kvlt")
+        );
+        assert_eq!(
+            ensure_kvlt_ext(PathBuf::from("/tmp/custom.db")),
+            PathBuf::from("/tmp/custom.db")
+        );
+    }
+
+    #[test]
+    fn enter_create_and_return_to_unlock_roundtrip() {
+        let mut app = make_demo_app(Tab::Vault, false);
+        let original = PathBuf::from("/tmp/original.kvlt");
+        app.vault_path = original.clone();
+        app.first_run = false;
+        app.locked = true;
+        app.lock_password = "stale".to_owned();
+        app.lock_error = Some("旧错误".to_owned());
+
+        let mut prev = None;
+        enter_create_mode(&mut app, &mut prev, PathBuf::from("/tmp/work"));
+        assert!(app.first_run);
+        assert_eq!(app.vault_path, PathBuf::from("/tmp/work.kvlt"));
+        assert_eq!(prev, Some(original.clone()));
+        assert!(app.lock_password.is_empty());
+        assert!(app.lock_error.is_none());
+
+        // 二次更换位置不应覆盖原解锁路径。
+        enter_create_mode(&mut app, &mut prev, PathBuf::from("/tmp/personal.kvlt"));
+        assert_eq!(app.vault_path, PathBuf::from("/tmp/personal.kvlt"));
+        assert_eq!(prev, Some(original.clone()));
+
+        // 返回解锁恢复原路径并清密码。
+        app.lock_password = "new-draft".to_owned();
+        app.lock_confirm = "new-draft".to_owned();
+        return_to_unlock(&mut app, &mut prev);
+        assert!(!app.first_run);
+        assert_eq!(app.vault_path, original);
+        assert!(prev.is_none());
+        assert!(app.lock_password.is_empty());
+        assert!(app.lock_confirm.is_empty());
+    }
+
+    #[test]
+    fn switch_to_existing_clears_prev_and_stale_inputs() {
+        let mut app = make_demo_app(Tab::Vault, false);
+        app.first_run = true;
+        app.lock_password = "draft".to_owned();
+        app.lock_confirm = "draft".to_owned();
+        app.lock_error = Some("err".to_owned());
+        let mut prev = Some(PathBuf::from("/tmp/old.kvlt"));
+
+        switch_to_existing(&mut app, &mut prev, PathBuf::from("/tmp/picked.kvlt"));
+        assert!(!app.first_run);
+        assert_eq!(app.vault_path, PathBuf::from("/tmp/picked.kvlt"));
+        assert!(prev.is_none());
+        assert!(app.lock_password.is_empty());
+        assert!(app.lock_confirm.is_empty());
+        assert!(app.lock_error.is_none());
+    }
 }
