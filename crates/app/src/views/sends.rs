@@ -1,6 +1,7 @@
-//! 安全发送页：本地加密临时分享草稿的列表、空态与新建表单。
+//! 安全发送页：本地加密临时分享草稿的列表、空态与新建表单 + 云端发送卡。
 //!
-//! 云端上传分享属后续路线图，本页只管理保险库内的 `sends` 草稿。
+//! 本页只管理保险库内的 `sends` 草稿（即存即用）；云端动作（拉取列表 /
+//! 上传草稿 / 删除）由 `sends_cloud.rs` 承担（Bitwarden 会话登录后可用）。
 //! 交互纪律：循环控件一律 `ui.key(条目ID)` 包裹，操作经 `pending_*` 收集、
 //! 在循环外统一派发；每次保险库变更后立即 `save_vault` 落盘。
 
@@ -10,29 +11,31 @@ use keyvault_core::model::{SecretString, SendItem, Vault};
 use crate::app::KeyVaultApp;
 use crate::edit::SendDraft;
 use crate::theme::{card_style, empty_state};
+use crate::views::sends_cloud::{dispatch_upload, render_cloud_card};
 
-/// 一条发送草稿的渲染快照（渲染前构造，循环内只读）。
-struct SendRow {
+/// 一条发送草稿的渲染快照（渲染前构造，循环内只读；云端行复用，见
+/// `sends_cloud.rs`）。
+pub(crate) struct SendRow {
     /// 条目 ID。
-    id: String,
+    pub(crate) id: String,
     /// 名称。
-    name: String,
+    pub(crate) name: String,
     /// 附注。
-    notes: String,
+    pub(crate) notes: String,
     /// 已访问次数。
-    accessed: u32,
+    pub(crate) accessed: u32,
     /// 最大访问次数（`None` = 不限）。
-    max_accesses: Option<u32>,
+    pub(crate) max_accesses: Option<u32>,
     /// 到期时间展示文案（如「24 小时后到期」）。
-    expires_disp: Option<String>,
+    pub(crate) expires_disp: Option<String>,
     /// 是否已过期。
-    expired: bool,
+    pub(crate) expired: bool,
     /// 是否停用。
-    disabled: bool,
+    pub(crate) disabled: bool,
 }
 
-/// 从领域对象构造渲染快照。
-fn into_row(send: &SendItem) -> SendRow {
+/// 从领域对象构造渲染快照（云端发送行同构复用）。
+pub(crate) fn into_row(send: &SendItem) -> SendRow {
     let (expired, expires_disp) = match send.expires_at {
         Some(at) => {
             let now = chrono::Utc::now();
@@ -66,7 +69,7 @@ fn into_row(send: &SendItem) -> SendRow {
 
 /// 安全发送页渲染：顶部说明 + 列表卡（或空态）+ 新建表单卡。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    ui.alert("发送草稿仅保存在本地保险库中；上传云端分享属后续路线图。").primary();
+    ui.alert("本地草稿即存即用；登录 Bitwarden 后可上传云端、生成分享链接。").primary();
 
     // 渲染快照：循环内不借用保险库可变引用。
     let rows: Vec<SendRow> = app
@@ -84,6 +87,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         );
     } else {
         let mut pending_copy: Option<String> = None;
+        let mut pending_upload: Option<String> = None;
         let mut pending_toggle: Option<String> = None;
         let mut pending_delete: Option<String> = None;
         let t = ui.theme();
@@ -95,13 +99,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
             for row in &rows {
                 let mut copy = false;
+                let mut upload = false;
                 let mut toggle = false;
                 let mut delete = false;
                 ui.key(&row.id, |ui| {
-                    render_row(row, ui, &mut copy, &mut toggle, &mut delete);
+                    render_row(row, ui, &mut copy, &mut upload, &mut toggle, &mut delete);
                 });
                 if copy {
                     pending_copy = Some(row.id.clone());
+                }
+                if upload {
+                    pending_upload = Some(row.id.clone());
                 }
                 if toggle {
                     pending_toggle = Some(row.id.clone());
@@ -113,8 +121,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 循环外统一派发（此处才可变借用保险库）=====
-        dispatch(app, pending_copy, pending_toggle, pending_delete);
+        dispatch(app, pending_copy, pending_upload, pending_toggle, pending_delete);
     }
+
+    // 云端发送卡（Bitwarden 会话登录后可拉取 / 上传 / 删除；见 sends_cloud.rs）。
+    render_cloud_card(app, ui);
 
     // 新建表单卡（始终展示）。
     render_new_form(app, ui);
@@ -124,9 +135,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn dispatch(
     app: &mut KeyVaultApp,
     pending_copy: Option<String>,
+    pending_upload: Option<String>,
     pending_toggle: Option<String>,
     pending_delete: Option<String>,
 ) {
+    if let Some(id) = pending_upload {
+        // 云端上传（会话 / 模式回退由 `dispatch_upload` 决定）。
+        dispatch_upload(app, id);
+    }
     if let Some(id) = pending_copy {
         let found = app
             .vault
@@ -172,6 +188,7 @@ fn render_row(
     row: &SendRow,
     ui: &mut Ui<'_>,
     copy: &mut bool,
+    upload: &mut bool,
     toggle: &mut bool,
     delete: &mut bool,
 ) {
@@ -210,6 +227,17 @@ fn render_row(
                 .clicked()
             {
                 *copy = true;
+            }
+            if ui
+                .button("")
+                .ghost()
+                .small()
+                .icon(IconName::Upload)
+                .icon_only()
+                .tooltip("上传云端（生成分享链接）")
+                .clicked()
+            {
+                *upload = true;
             }
             let (lock_icon, lock_tip) = if row.disabled {
                 (IconName::Unlock, "启用")

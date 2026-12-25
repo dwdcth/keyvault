@@ -4,10 +4,11 @@
 use cpui::{App, AppControl, Appearance, Ui, Window};
 use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
+use keyvault_core::bitwarden::{apply_sync, set_mapping};
 use keyvault_core::config::ThemeMode;
 
 use crate::app::KeyVaultApp;
-use crate::bus::{AppMsg, UiBus};
+use crate::bus::{AppMsg, CloudSendOutcome, SyncOutcome, UiBus};
 use crate::platform;
 use crate::theme::build_theme;
 use crate::toast_state::ToastTone;
@@ -185,6 +186,115 @@ impl App for KeyVaultApp {
                 AppMsg::Browser(request) => {
                     // 浏览器桥接：领域决策回到 UI 线程处理并就地/经弹窗回传。
                     crate::browser::on_browser_request(self, request);
+                }
+                // ===== HIBP 在线泄露检测完成：命中集回写 watchtower =====
+                AppMsg::HibpDone(result) => {
+                    self.cloud_busy = false;
+                    match result {
+                        Ok(ids) => {
+                            let hit_count = ids.len();
+                            self.wt_hibp_items = ids.into_iter().collect();
+                            self.refresh_watchtower();
+                            if hit_count == 0 {
+                                self.toast_ok("在线检测完成", "未发现已知泄露密码");
+                            } else {
+                                self.toast_ok(
+                                    "在线检测完成",
+                                    format!("命中 {hit_count} 条泄露密码（体检页「已泄露」类目）"),
+                                );
+                            }
+                        }
+                        Err(text) => self.toast_err("HIBP 在线检测失败", text),
+                    }
+                }
+                // ===== Bitwarden 拉取同步完成：会话常驻 + 合并 + 冲突入队 =====
+                AppMsg::BitwardenSyncDone { account_id, result } => {
+                    self.cloud_busy = false;
+                    match *result {
+                        Ok(SyncOutcome { client, sync }) => {
+                            // 登录会话常驻（推送 / Sends 复用）+ 合并远端载荷。
+                            self.bw_session = Some(client);
+                            self.bw_session_account = Some(account_id.clone());
+                            let mut report = self
+                                .vault
+                                .as_mut()
+                                .map(|vault| apply_sync(vault, &account_id, &sync));
+                            if let Some(report) = &mut report {
+                                if !report.conflicts.is_empty() {
+                                    let count = report.conflicts.len();
+                                    self.push_toast(
+                                        ToastTone::Error,
+                                        "检测到同步冲突",
+                                        format!("{count} 条云端冲突待处理，请逐条决策"),
+                                    );
+                                    self.sync_conflicts
+                                        .push_all(std::mem::take(&mut report.conflicts));
+                                }
+                                let (added, updated, conflicted) =
+                                    (report.added, report.updated, report.conflicted);
+                                // 账户同步时间推进 + 落盘 + 体检刷新。
+                                if let Some(vault) = self.vault.as_mut()
+                                    && let Some(account) = vault
+                                        .accounts
+                                        .iter_mut()
+                                        .find(|a| a.id == account_id)
+                                {
+                                    account.last_sync_at = Some(chrono::Utc::now());
+                                    account.updated_at = chrono::Utc::now();
+                                }
+                                let _ = self.save_vault();
+                                self.refresh_watchtower();
+                                self.toast_ok(
+                                    "Bitwarden 同步完成",
+                                    format!("新增 {added} / 更新 {updated} / 冲突 {conflicted}"),
+                                );
+                            }
+                        }
+                        Err(text) => self.toast_err("Bitwarden 同步失败", text),
+                    }
+                }
+                // ===== 推送写回完成：映射推进（cipher UUID 确认）+ 落盘 =====
+                AppMsg::BitwardenPushDone(result) => {
+                    self.cloud_busy = false;
+                    match result {
+                        Ok(acks) => {
+                            let count = acks.len();
+                            if let Some(vault) = self.vault.as_mut() {
+                                for (item_id, cipher_id) in acks {
+                                    set_mapping(vault, &item_id, &cipher_id, chrono::Utc::now());
+                                }
+                            }
+                            let _ = self.save_vault();
+                            self.refresh_watchtower();
+                            self.toast_ok("推送完成", format!("已推送 {count} 条本地修改到 Bitwarden"));
+                        }
+                        Err(text) => self.toast_err("Bitwarden 推送失败", text),
+                    }
+                }
+                // ===== 云端 Sends 动作完成：列表缓存 / 链接剪贴板 / 删除 =====
+                AppMsg::CloudSendDone(result) => {
+                    self.cloud_busy = false;
+                    match result {
+                        Ok(CloudSendOutcome::Listed(sends)) => {
+                            let count = sends.len();
+                            self.cloud_sends = sends;
+                            self.toast_ok("云端发送已同步", format!("共 {count} 条云端 Send"));
+                        }
+                        Ok(CloudSendOutcome::Uploaded(link)) => {
+                            // Send key 仅创建端可得：链接即本地拼出，复制后即弃。
+                            self.push_toast(
+                                ToastTone::Info,
+                                "云端 Send 已创建",
+                                format!("分享链接：{}", link.url),
+                            );
+                            self.copy_secret(&link.url, "分享链接");
+                        }
+                        Ok(CloudSendOutcome::Deleted(id)) => {
+                            self.cloud_sends.retain(|send| send.id != id);
+                            self.toast_ok("已删除云端发送", "远端 Send 已删除");
+                        }
+                        Err(text) => self.toast_err("云端发送操作失败", text),
+                    }
                 }
             }
         }

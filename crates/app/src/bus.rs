@@ -2,6 +2,10 @@
 
 use std::sync::mpsc;
 
+use keyvault_core::bitwarden::{BitwardenClient, DecryptedSync};
+use keyvault_core::model::SendItem;
+use keyvault_core::sends::SendLink;
+
 /// 后台线程与 UI 主循环之间的消息总线。
 ///
 /// 后台任务完成后 `send` 自动 `wake()`，由 `App::update` 统一 `try_recv` 消费。
@@ -24,6 +28,42 @@ pub enum AppMsg {
     /// 浏览器桥接请求（session 连接线程 → UI 线程；`reply` 必须回传结果，
     /// `ApprovePairing` 由配对审批弹窗在用户点击时回传）。
     Browser(BrowserRequest),
+    /// HIBP 在线泄露检测完成（命中条目 ID 列表 / 错误文本）。
+    HibpDone(Result<Vec<String>, String>),
+    /// Bitwarden 拉取同步完成（登录会话 + 解密远端载荷 / 错误文本）。
+    BitwardenSyncDone {
+        /// 同步的本地账户 ID。
+        account_id: String,
+        /// 会话 + 解密载荷（或错误文本；装箱避免拉高 `AppMsg` 栈尺寸）。
+        result: Box<Result<SyncOutcome, String>>,
+    },
+    /// Bitwarden 推送写回完成（本地条目 ID ↔ cipher UUID 确认对 / 错误文本）。
+    BitwardenPushDone(Result<Vec<(String, String)>, String>),
+    /// Bitwarden 云端 Sends 动作完成。
+    CloudSendDone(Result<CloudSendOutcome, String>),
+}
+
+/// 拉取同步 worker 的完成载荷：登录会话 + 解密后的远端状态。
+///
+/// `client` 的 `Debug` 遮蔽密钥材料；会话交由 UI 层常驻复用（推送 /
+/// Sends 云端动作，见 `KeyVaultApp::bw_session`）。
+#[derive(Debug)]
+pub struct SyncOutcome {
+    /// 登录后的 Bitwarden 会话（Bearer + 用户密钥 / RSA 私钥 / 组织密钥表）。
+    pub client: BitwardenClient,
+    /// 解密后的远端载荷（条目 / 文件夹 / cipher 映射，`apply_sync` 消费）。
+    pub sync: DecryptedSync,
+}
+
+/// 云端 Sends 动作结果（`CloudSendDone` 载荷）。
+#[derive(Debug)]
+pub enum CloudSendOutcome {
+    /// 拉取的云端发送列表（`list_remote_sends`）。
+    Listed(Vec<SendItem>),
+    /// 创建成功（分享链接；**Send key 仅创建端可得**，链接只此一条）。
+    Uploaded(SendLink),
+    /// 删除成功（Send UUID）。
+    Deleted(String),
 }
 
 /// 浏览器桥接回调请求：领域决策代理到 UI 线程。

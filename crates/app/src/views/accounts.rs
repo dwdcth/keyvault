@@ -4,9 +4,11 @@
 //! 删除账户会连同其名下条目一并移除并清理悬空选中。
 
 use cpui::{Color, IconName, Style, Ui};
-use keyvault_core::model::{Account, AccountKind};
+use keyvault_core::bitwarden::{BitwardenClient, dirty_items};
+use keyvault_core::model::{Account, AccountKind, VaultItem};
 
 use crate::app::{KeyVaultApp, ToastTone};
+use crate::bus::{AppMsg, SyncOutcome, UiBus};
 use crate::theme::{card_style, empty_state, fmt_rel_time};
 
 /// 账户类型标签（用于同步按钮的按类型文案派发）。
@@ -95,19 +97,24 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 
     let mut pending_sync: Vec<(String, CardKind)> = Vec::new();
+    let mut pending_push: Vec<(String, CardKind)> = Vec::new();
     let mut pending_lock: Vec<String> = Vec::new();
     let mut pending_delete: Vec<String> = Vec::new();
 
     ui.grid(300).gap(16).children(|ui| {
         for card in &cards {
             let mut sync = false;
+            let mut push = false;
             let mut lock = false;
             let mut delete = false;
             ui.key(&card.id, |ui| {
-                render_card(card, ui, &mut sync, &mut lock, &mut delete);
+                render_card(card, ui, &mut sync, &mut push, &mut lock, &mut delete);
             });
             if sync {
                 pending_sync.push((card.id.clone(), card.kind));
+            }
+            if push {
+                pending_push.push((card.id.clone(), card.kind));
             }
             if lock {
                 pending_lock.push(card.id.clone());
@@ -120,23 +127,24 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // ===== 循环外统一派发（此处才可变借用保险库）=====
     dispatch_sync(app, pending_sync);
+    dispatch_push(app, pending_push);
     dispatch_lock(app, pending_lock);
     dispatch_delete(app, pending_delete);
 }
 
-/// 同步按钮：本阶段按类型只弹说明 Toast（云端 / 重导入属路线图）。
+/// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
+/// 消费 `bw_sync_target`）；Kdbx 提示写回能力；Local 实时保存无需同步。
 fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
-    for (_id, kind) in pending {
+    for (id, kind) in pending {
         match kind {
-            CardKind::Bitwarden => app.push_toast(
-                ToastTone::Info,
-                "Bitwarden 同步",
-                "云端同步将在后续版本接入",
-            ),
+            CardKind::Bitwarden => {
+                // 打开同步口令弹窗（登录 + 拉取云端后建立会话）。
+                app.bw_sync_target = Some(id);
+            }
             CardKind::Kdbx => app.push_toast(
                 ToastTone::Info,
-                "KDBX 同步",
-                "重新导入 .kdbx 将在后续版本接入",
+                "KDBX 账户",
+                ".kdbx 条目已全量导入本地保险库（写回引擎在 core 层就绪）",
             ),
             CardKind::Local => app.push_toast(
                 ToastTone::Info,
@@ -147,6 +155,61 @@ fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
     }
 }
 
+/// 推送按钮：已有**该账户**的登录会话 → 直接推送；否则打开口令弹窗
+/// （登录并拉取云端后即可推送本地修改）。
+fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
+    for (id, kind) in pending {
+        if kind != CardKind::Bitwarden {
+            continue;
+        }
+        let session_ready =
+            app.bw_session.is_some() && app.bw_session_account.as_deref() == Some(id.as_str());
+        if !session_ready {
+            app.push_toast(
+                ToastTone::Info,
+                "需要先登录同步",
+                "将打开主密码弹窗：登录并拉取云端后即可推送本地修改",
+            );
+            app.bw_sync_target = Some(id);
+            continue;
+        }
+        let Some(bus) = app.bus.clone() else { continue };
+        let Some(client) = app.bw_session.clone() else { continue };
+        // 待推送快照：该账户已映射的存活脏条目（→ 更新）+ 未映射存活条目（→ 创建）。
+        let (dirty, unmapped): (Vec<(VaultItem, String)>, Vec<VaultItem>) = app
+            .vault
+            .as_ref()
+            .map(|vault| {
+                let dirty = dirty_items(vault, &id)
+                    .into_iter()
+                    .filter(|item| !item.deleted)
+                    .map(|item| {
+                        let cipher_id = vault
+                            .sync_state
+                            .mappings
+                            .get(&item.id)
+                            .map(|mapping| mapping.cipher_id.clone())
+                            .unwrap_or_default();
+                        (item, cipher_id)
+                    })
+                    .collect();
+                let unmapped = vault
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.account_id == id
+                            && !item.deleted
+                            && !vault.sync_state.mappings.contains_key(&item.id)
+                    })
+                    .cloned()
+                    .collect();
+                (dirty, unmapped)
+            })
+            .unwrap_or_default();
+        app.cloud_busy = true;
+        start_push_worker(&bus, client, dirty, unmapped);
+    }
+}
 /// 锁定 / 解锁切换 + 托盘刷新 + 落盘。
 fn dispatch_lock(app: &mut KeyVaultApp, pending: Vec<String>) {
     for id in pending {
@@ -195,7 +258,14 @@ fn dispatch_delete(app: &mut KeyVaultApp, pending: Vec<String>) {
 }
 
 /// 单张账户卡：头行（色点 + 名称 + 锁定徽章）/ 类型行 / 底行（同步时间 + 操作组）。
-fn render_card(card: &AccountCard, ui: &mut Ui<'_>, sync: &mut bool, lock: &mut bool, delete: &mut bool) {
+fn render_card(
+    card: &AccountCard,
+    ui: &mut Ui<'_>,
+    sync: &mut bool,
+    push: &mut bool,
+    lock: &mut bool,
+    delete: &mut bool,
+) {
     let t = ui.theme();
     let style = card_style(&t);
     ui.container(style).children(|ui| {
@@ -229,7 +299,7 @@ fn render_card(card: &AccountCard, ui: &mut Ui<'_>, sync: &mut bool, lock: &mut 
             ui.row().gap(2).items_center().children(|ui| {
                 let sync_tip = match card.kind {
                     CardKind::Local => "本地账户实时保存",
-                    CardKind::Bitwarden => "云端同步（路线图）",
+                    CardKind::Bitwarden => "从 Bitwarden 云端拉取同步",
                     CardKind::Kdbx => "重新导入 .kdbx（路线图）",
                 };
                 if ui
@@ -242,6 +312,19 @@ fn render_card(card: &AccountCard, ui: &mut Ui<'_>, sync: &mut bool, lock: &mut 
                     .clicked()
                 {
                     *sync = true;
+                }
+                // 推送按钮只在 Bitwarden 卡（无会话时点击走口令弹窗）。
+                if card.kind == CardKind::Bitwarden
+                    && ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(IconName::Upload)
+                        .tooltip("推送本地修改到 Bitwarden")
+                        .clicked()
+                {
+                    *push = true;
                 }
                 let (lock_icon, lock_tip) = if card.locked {
                     (IconName::Unlock, "解锁账户")
@@ -273,4 +356,76 @@ fn render_card(card: &AccountCard, ui: &mut Ui<'_>, sync: &mut bool, lock: &mut 
             });
         });
     });
+}
+
+// ===== 云端 worker（后台线程 → UiBus 回报；UI 线程零阻塞） =====
+
+/// 同步 worker：prelogin → 密码登录 → 拉取解密 → `BitwardenSyncDone` 回报。
+///
+/// 无 2FA UI：服务器要求两步验证时以错误文本回报（回调传 `None`）；
+/// `modals_sync::render_bw_sync` 确认后调用。
+pub fn start_sync_worker(
+    bus: &UiBus,
+    server_url: String,
+    email: String,
+    password: String,
+    account_id: String,
+) {
+    bus.spawn(move |bus| {
+        let result = Box::new(sync_worker_body(&server_url, &email, &password));
+        bus.send(AppMsg::BitwardenSyncDone { account_id, result });
+    });
+}
+
+/// 同步 worker 主体（错误文本统一带中文上下文）。
+fn sync_worker_body(server_url: &str, email: &str, password: &str) -> Result<SyncOutcome, String> {
+    let mut client = BitwardenClient::new(server_url)
+        .map_err(|e| format!("Bitwarden 客户端构建失败: {e}"))?;
+    let kdf = client
+        .prelogin(email)
+        .map_err(|e| format!("获取登录参数失败: {e}"))?;
+    client
+        .login_with_password(email, password, &kdf, None)
+        .map_err(|e| format!("Bitwarden 登录失败: {e}"))?;
+    let sync = client.sync().map_err(|e| format!("拉取云端数据失败: {e}"))?;
+    Ok(SyncOutcome { client, sync })
+}
+
+/// 推送 worker：已映射脏条目 `update_cipher` + 未映射条目 `create_cipher`
+/// → acks（`BitwardenPushDone`；映射推进由 UI 层 `set_mapping` 完成）。
+fn start_push_worker(
+    bus: &UiBus,
+    client: BitwardenClient,
+    dirty: Vec<(VaultItem, String)>,
+    unmapped: Vec<VaultItem>,
+) {
+    bus.spawn(move |bus| {
+        let result = push_worker_body(&client, dirty, unmapped);
+        bus.send(AppMsg::BitwardenPushDone(result));
+    });
+}
+
+/// 推送 worker 主体：逐条更新 / 创建；任一失败整体报错（已成功的不回滚，
+/// 重推幂等：已建映射的条目走更新路径）。
+fn push_worker_body(
+    client: &BitwardenClient,
+    dirty: Vec<(VaultItem, String)>,
+    unmapped: Vec<VaultItem>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut acks = Vec::new();
+    // 已映射脏条目 → PUT 更新（cipher UUID 已在映射中）。
+    for (item, cipher_id) in dirty {
+        client
+            .update_cipher(&cipher_id, &item)
+            .map_err(|e| format!("更新条目「{}」失败: {e}", item.name))?;
+        acks.push((item.id, cipher_id));
+    }
+    // 未映射条目 → POST 创建（新 cipher UUID 回填映射）。
+    for item in unmapped {
+        let cipher_id = client
+            .create_cipher(&item)
+            .map_err(|e| format!("创建条目「{}」失败: {e}", item.name))?;
+        acks.push((item.id, cipher_id));
+    }
+    Ok(acks)
 }

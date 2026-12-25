@@ -11,8 +11,9 @@ use std::time::Instant;
 use cpui::{Appearance, Options};
 use cpui_desktop::{GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
+use keyvault_core::bitwarden::BitwardenClient;
 use keyvault_core::config::ThemeMode;
-use keyvault_core::model::{AccountKind, ItemKindTag, SecretString, VaultItem};
+use keyvault_core::model::{AccountKind, ItemKindTag, SecretString, SendItem, VaultItem};
 use keyvault_core::watchtower::{self, Check, WatchtowerOptions, WatchtowerReport};
 use keyvault_core::{search::SearchFilter, store, CoreError};
 
@@ -21,6 +22,7 @@ use crate::edit::{AddAccountDraft, EditDraft, SendDraft};
 use crate::generator_state::{GenHistoryEntry, GenTab};
 use crate::platform;
 use crate::theme::build_theme;
+use crate::views::modals_sync::SyncConflictUi;
 
 pub use crate::toast_state::{ToastMsg, ToastTone};
 
@@ -163,8 +165,22 @@ pub struct KeyVaultApp {
     pub wt_weak_score_max: u8,
     /// 即将过期天数。
     pub wt_expiring_days: u64,
-    /// 已泄露哈希前缀集合（HIBP k-anonymity，5 位大写 hex）。
-    pub wt_compromised: std::collections::HashSet<String>,
+    /// HIBP 在线泄露检测命中的条目 ID 集（watchtower 在线模式）。
+    pub wt_hibp_items: std::collections::HashSet<String>,
+
+    // ===== 云端同步状态（Bitwarden / HIBP / Sends，Wave 1） =====
+    /// Bitwarden 同步口令弹窗目标账户 ID（`None` = 关闭）。
+    pub bw_sync_target: Option<String>,
+    /// Bitwarden 登录会话（同步后常驻内存；推送 / Sends 云端动作复用）。
+    pub bw_session: Option<BitwardenClient>,
+    /// `bw_session` 对应的本地账户 ID（会话与账户匹配依据）。
+    pub bw_session_account: Option<String>,
+    /// 云端发送列表缓存（`list_remote_sends` 回报）。
+    pub cloud_sends: Vec<SendItem>,
+    /// 云端动作进行中（HIBP / 同步 / 推送 / Sends），相关按钮禁用。
+    pub cloud_busy: bool,
+    /// 同步冲突队列 + 弹窗触发（见 `views::modals_sync`）。
+    pub sync_conflicts: SyncConflictUi,
 
     // ===== 安全发送视图状态 =====
     /// 新建 Send 表单。
@@ -324,7 +340,13 @@ impl KeyVaultApp {
             wt_focus: None,
             wt_weak_score_max: 2,
             wt_expiring_days: 30,
-            wt_compromised: std::collections::HashSet::new(),
+            wt_hibp_items: std::collections::HashSet::new(),
+            bw_sync_target: None,
+            bw_session: None,
+            bw_session_account: None,
+            cloud_sends: Vec::new(),
+            cloud_busy: false,
+            sync_conflicts: SyncConflictUi::default(),
             send_draft: SendDraft::default(),
             send_last_copied: None,
             set_theme: cfg.theme,
@@ -452,13 +474,18 @@ impl KeyVaultApp {
         }
     }
 
-    /// 立即锁定：擦除主密码与明文保险库。
+    /// 立即锁定：擦除主密码、明文保险库与 Bitwarden 云端会话。
     pub fn lock_now(&mut self) {
         self.locked = true;
         self.master_password = None;
         self.vault = None;
         self.vault_selected = None;
         self.vault_reveal_pw = false;
+        // 云端会话随锁定一并丢弃（Bearer + 用户密钥不再驻留内存）。
+        self.bw_session = None;
+        self.bw_session_account = None;
+        self.bw_sync_target = None;
+        self.sync_conflicts.clear();
         self.lock_password.clear();
         self.lock_confirm.clear();
         self.clear_clipboard_now();
@@ -551,15 +578,16 @@ impl KeyVaultApp {
         Ok(())
     }
 
-    /// 重跑安全体检（弱密码 zxcvbn + 已泄露前缀）。
+    /// 重跑安全体检（弱密码 zxcvbn + 在线 HIBP 命中集 + 已泄露前缀）。
     pub fn refresh_watchtower(&mut self) {
         if let Some(vault) = &self.vault {
             let opts = WatchtowerOptions {
                 weak_score_max: self.wt_weak_score_max,
                 expiring_days: self.wt_expiring_days,
-                // TODO(Wave 1 C 批次)：接线为 wt_hibp_items（HIBP 在线命中条目 ID 集）。
-                compromised_prefixes: self.wt_compromised.clone(),
-                compromised_items: Default::default(),
+                // 离线前缀模式（`compromised_prefixes`）保留字段，当前恒空。
+                compromised_prefixes: Default::default(),
+                // 在线 HIBP k-Anonymity 命中的条目 ID 集（`hibp` worker 回写）。
+                compromised_items: self.wt_hibp_items.clone(),
             };
             self.wt_report = Some(watchtower::scan(&vault.items, &opts));
         }
@@ -725,6 +753,9 @@ impl KeyVaultApp {
                     *item = self.edit_draft.to_item(&item.account_id.clone(), &id, created_at);
                     item.updated_at = now;
                 }
+                // Wave 1：编辑过的条目打本地脏标记（无 Bitwarden 映射时为
+                // 天然 no-op；有映射 → 下次同步推送覆盖远端）。
+                keyvault_core::bitwarden::sync::mark_dirty(vault, &id);
             }
             None => {
                 let account_id = self.edit_draft.account_id.clone();

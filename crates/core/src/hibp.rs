@@ -308,7 +308,7 @@ mod tests {
         // 小写命中的后缀行 + 空行 + BOM 干扰行 + 无冒号行 + count 非数字行。
         let suffix = sha1_hex_upper("123456")[5..].to_string();
         let lower = suffix.to_ascii_lowercase();
-        let bom_line = format!("\u{feff}00112233445566778899AABBCCDDEEFF00:1");
+        let bom_line = "\u{feff}00112233445566778899AABBCCDDEEFF00:1".to_owned();
         let body = format!("\r\n\r\n{lower}:5\r\n{bom_line}\r\nGARBAGE 没有 COLON\r\n{suffix}:not-a-count\r\n");
         let server = MockServer::start("200 OK", &body, 2);
         let client =

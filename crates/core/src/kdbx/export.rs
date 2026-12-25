@@ -218,10 +218,10 @@ fn add_item_entry(database: &mut Database, group_id: GroupId, item: &VaultItem) 
 /// 避免每次回写都改组内排序与 PreviousParentGroup 噪音）。
 fn move_entry_if_needed(database: &mut Database, entry_id: EntryId, target: GroupId) {
     let current = database.entry(entry_id).map(|entry| entry.parent().id());
-    if current != Some(target) {
-        if let Some(mut entry) = database.entry_mut(entry_id) {
-            let _ = entry.move_to(target);
-        }
+    if current != Some(target)
+        && let Some(mut entry) = database.entry_mut(entry_id)
+    {
+        let _ = entry.move_to(target);
     }
 }
 
@@ -393,12 +393,12 @@ mod tests {
 
     /// 主 fixture：登录条目（全字段）+ 子文件夹笔记 + 悬空父文件夹条目 + 回收站条目。
     fn fixture_vault() -> Vault {
-        let mut vault = Vault::default();
-        vault.folders = vec![
+        let folders = vec![
             folder("f-work", "工作", None),
             folder("f-sub", "子文件夹", Some("f-work")),
             folder("f-ghost", "幽灵父", Some(MISSING_PARENT)),
         ];
+        let mut vault = Vault { folders, ..Vault::default() };
 
         // 登录条目：中文标题 / 密码 / URL / 备注 / 标签 / TOTP / 自定义字段（明文 + 隐藏）。
         let mut bank = item("bank-1", "银行·社保");
@@ -589,11 +589,11 @@ mod tests {
     fn cycle_folders_break_to_root() {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let path = dir.path().join("环引用库.kdbx");
-        let mut vault = Vault::default();
-        vault.folders = vec![
+        let folders = vec![
             folder("f-ca", "环A", Some("f-cb")),
             folder("f-cb", "环B", Some("f-ca")),
         ];
+        let mut vault = Vault { folders, ..Vault::default() };
         let mut a = item("cyc-1", "环条目A");
         a.username = "user-a".into();
         a.password = SecretString::new("pw-a");

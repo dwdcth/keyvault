@@ -54,6 +54,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_export_backup(app, ui);
     render_hotkey_help(app, ui);
     super::modals_browser::render_pair(app, ui);
+    super::modals_sync::render(app, ui);
 
     // ===== 遮罩 / Esc 关闭后的状态清理（须在声明之后询问）=====
     if ui.dialog_dismissed("add_account") {
@@ -655,8 +656,8 @@ fn hotkey_row(ui: &mut Ui<'_>, label: &str, display: &str, registered: bool) {
 
 // ===== 共享小部件 =====
 
-/// 单行字段：固定宽 96 标签列 + 填充控件区。
-fn field(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
+/// 单行字段：固定宽 96 标签列 + 填充控件区（`modals_sync` 同构复用）。
+pub(crate) fn field(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.container(Style::row().w(96).items_center()).children(|ui| {
             ui.text(label).text_sm().muted();

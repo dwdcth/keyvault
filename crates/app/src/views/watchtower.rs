@@ -10,10 +10,12 @@
 
 use cpui::{IconName, Style, TableColumn, Tone, Ui};
 
+use keyvault_core::hibp::HibpClient;
 use keyvault_core::model::VaultItem;
 use keyvault_core::watchtower::Check;
 
 use crate::app::{KeyVaultApp, Tab};
+use crate::bus::AppMsg;
 use crate::theme::{card_style, empty_state, fmt_rel_time, stat_card};
 
 /// 8 项体检的固定顺序。
@@ -98,6 +100,43 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             Tone::Neutral,
         );
     });
+
+    // ===== HIBP 在线检测操作条（k-Anonymity：明文密码与完整哈希绝不出网） =====
+    let mut start_hibp = false;
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        let t = ui.theme();
+        ui.icon(IconName::Cloud).size(15).text_color(t.accent);
+        ui.text("HIBP 在线泄露检测（仅发送 SHA-1 前 5 位）")
+            .text_sm()
+            .muted()
+            .w_fill()
+            .truncate();
+        // 检测进行中：禁用 + 文案切换（防并发重复请求）。
+        let clicked = if app.cloud_busy {
+            ui.button("检测中…").outline().small().disabled(true).clicked()
+        } else {
+            ui.button("开始检测").outline().small().icon(IconName::Search).clicked()
+        };
+        start_hibp = clicked;
+    });
+    // 点击 → 快照 + 后台 worker（`HibpDone` 回报命中条目 ID 集）。
+    if start_hibp
+        && let Some(bus) = app.bus.clone()
+    {
+        // 快照在闭包外取：非回收站条目（HIBP 侧再过滤空密码并按唯一前缀合并）。
+        let items: Vec<VaultItem> = app
+            .vault
+            .as_ref()
+            .map(|v| v.items.iter().filter(|item| !item.deleted).cloned().collect())
+            .unwrap_or_default();
+        app.cloud_busy = true;
+        bus.spawn(move |bus| {
+            let result = HibpClient::new()
+                .and_then(|client| client.compromised_item_ids(&items))
+                .map_err(|e| e.to_string());
+            bus.send(AppMsg::HibpDone(result));
+        });
+    }
 
     // ===== 无风险：整体通过空态（不再渲染网格与下钻） =====
     if findings_total == 0 {
