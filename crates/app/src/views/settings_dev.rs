@@ -13,6 +13,20 @@ use cpui::{IconName, Style, Tone, Ui};
 use crate::app::KeyVaultApp;
 use crate::theme::card_style;
 
+/// SSH Agent 卡片副标题（Wave 7 平台分支：Unix socket / Windows 命名管道）。
+#[cfg(not(windows))]
+const SSH_CHANNEL_DESC: &str = "向 ssh / git 暴露保险库内 Ed25519 密钥（Unix Socket，权限 0600）。";
+/// Windows：命名管道监听（DACL 仅当前用户 SID 可访问）。
+#[cfg(windows)]
+const SSH_CHANNEL_DESC: &str = "向 ssh / git 暴露保险库内 Ed25519 密钥（Windows 命名管道，当前用户 SID 独占）。";
+
+/// Socket 路径输入框 placeholder（Wave 7 平台分支）。
+#[cfg(not(windows))]
+const SSH_SOCKET_PLACEHOLDER: &str = "留空使用 $XDG_RUNTIME_DIR/keyvault-ssh-agent.sock";
+/// Windows：命名管道路径（raw 字符串，反斜杠原样显示）。
+#[cfg(windows)]
+const SSH_SOCKET_PLACEHOLDER: &str = r"留空使用 \\.\pipe\keyvault-ssh-agent_<USERNAME>";
+
 /// 渲染「开发者工具」卡片（settings.rs 挂载）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_ssh_agent(app, ui);
@@ -26,9 +40,7 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut apply_socket = false;
     ui.container(card).children(|ui| {
         ui.heading("SSH Agent");
-        ui.text("向 ssh / git 暴露保险库内 Ed25519 密钥（Unix Socket，权限 0600）。")
-            .text_sm()
-            .muted();
+        ui.text(SSH_CHANNEL_DESC).text_sm().muted();
 
         // 启用开关：changed 即启停 + 持久化。
         form_row(ui, "守护进程", |ui| {
@@ -76,7 +88,7 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         form_row(ui, "Socket 路径", |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut app.cfg.ssh_agent.socket_path)
-                    .placeholder("留空使用 $XDG_RUNTIME_DIR/keyvault-ssh-agent.sock")
+                    .placeholder(SSH_SOCKET_PLACEHOLDER)
                     .w_fill()
                     .mono();
                 if ui.button("应用并重启监听").outline().small().clicked() {
@@ -145,8 +157,9 @@ fn render_gpg_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
         ui.text(
             "内置 Ed25519 / Curve25519 密钥生成、ASCII Armor 导入导出、指纹计算、\
-             文本签名验签与加解密（keyvault-gpg-tools）；不依赖系统 gpg / gpgme，\
-             完整能力经 keyvault-cli 与后续版本接入。",
+             文本签名验签与加解密（keyvault-gpg-tools，rPGP 纯 Rust 引擎，不依赖\
+             系统 gpg / gpgme）；已通过 keyvault-cli gpg 提供命令行入口\
+             （keygen / fingerprint / sign / verify / encrypt / decrypt）。",
         )
         .text_sm()
         .muted();

@@ -130,6 +130,30 @@ impl SessionHandler for ProxyHandler {
         }
     }
 
+    fn passkeys_register(
+        &self,
+        req: &bridge::passkeys::PasskeysPayload,
+    ) -> Result<bridge::passkeys::PasskeysResponse, String> {
+        match self.ask(BrowserRequestKind::PasskeysRegister { request: req.clone() }) {
+            Some(BrowserReply::PasskeysOk(resp)) => Ok(resp),
+            Some(BrowserReply::PasskeysErr(err)) => Err(err),
+            Some(_) => Err("UI 回复类型不符".to_owned()),
+            None => Err("UI 回复超时".to_owned()),
+        }
+    }
+
+    fn passkeys_get(
+        &self,
+        req: &bridge::passkeys::PasskeysPayload,
+    ) -> Result<bridge::passkeys::PasskeysResponse, String> {
+        match self.ask(BrowserRequestKind::PasskeysGet { request: req.clone() }) {
+            Some(BrowserReply::PasskeysOk(resp)) => Ok(resp),
+            Some(BrowserReply::PasskeysErr(err)) => Err(err),
+            Some(_) => Err("UI 回复类型不符".to_owned()),
+            None => Err("UI 回复超时".to_owned()),
+        }
+    }
+
     fn lock(&self) {
         let _ = self.ask(BrowserRequestKind::Lock);
     }
@@ -252,6 +276,14 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             app.lock_now();
             let _ = reply.send(BrowserReply::LockedOk);
         }
+        BrowserRequestKind::PasskeysRegister { request } => {
+            let answer = passkeys_register(app, &request);
+            let _ = reply.send(answer);
+        }
+        BrowserRequestKind::PasskeysGet { request } => {
+            let answer = passkeys_get(app, &request);
+            let _ = reply.send(answer);
+        }
     }
 }
 
@@ -341,7 +373,7 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
                 .to_owned();
             LoginEntry {
                 login: item.username.clone(),
-                password: item.password.as_str().to_owned(),
+                password: expand_template(item.password.as_str(), item, vault),
                 name: item.name.clone(),
                 uuid: item.id.clone(),
                 group,
@@ -350,12 +382,113 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
                     .iter()
                     .map(|f| bridge::protocol::StringField {
                         key: f.label.clone(),
-                        value: f.value.as_str().to_owned(),
+                        value: expand_template(f.value.as_str(), item, vault),
                     })
                     .collect(),
             }
         })
         .collect()
+}
+
+/// 安全占位符展开（浏览器填充路径）：值含 `{` 才尝试展开，失败保留原串，
+/// 绝不阻断正常填充、不打印明文（Wave 4 `placeholders` 契约）。
+fn expand_template(
+    template: &str,
+    item: &keyvault_core::model::VaultItem,
+    vault: &keyvault_core::model::Vault,
+) -> String {
+    if !template.contains('{') {
+        return template.to_owned();
+    }
+    keyvault_core::placeholders::expand(template, item, vault, unix_now())
+        .unwrap_or_else(|_| template.to_owned())
+}
+
+/// `passkeys-register`：锁定 / 黑名单校验后注册凭据并保存保险库。
+///
+/// 保存失败时回滚刚压入的凭据（不让浏览器侧收到错误但内存库残留幽灵凭据）。
+fn passkeys_register(
+    app: &mut KeyVaultApp,
+    req: &bridge::passkeys::PasskeysPayload,
+) -> BrowserReply {
+    if app.locked || app.vault.is_none() {
+        return BrowserReply::PasskeysErr("Database not opened".to_owned());
+    }
+    if req.url.as_deref().is_some_and(|u| {
+        keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, u)
+    }) {
+        return BrowserReply::PasskeysErr("Site is blocked".to_owned());
+    }
+    let Some(vault) = app.vault.as_mut() else {
+        return BrowserReply::PasskeysErr("Database not opened".to_owned());
+    };
+    match bridge::passkeys::register_into(&mut vault.passkeys, req) {
+        Ok(resp) => match app.save_vault() {
+            Ok(()) => BrowserReply::PasskeysOk(resp),
+            Err(e) => {
+                // 回滚：register_into 成功时新凭据必在 store 末尾。
+                if let Some(vault) = app.vault.as_mut() {
+                    vault.passkeys.pop();
+                }
+                BrowserReply::PasskeysErr(e.to_string())
+            }
+        },
+        Err(err) => BrowserReply::PasskeysErr(err),
+    }
+}
+
+/// `passkeys-get`：锁定 / 黑名单校验后签发断言（sign_count +1）并保存。
+///
+/// 保存失败时回滚 sign_count（按 rp_id + 新计数定位断言凭据）。
+fn passkeys_get(app: &mut KeyVaultApp, req: &bridge::passkeys::PasskeysPayload) -> BrowserReply {
+    if app.locked || app.vault.is_none() {
+        return BrowserReply::PasskeysErr("Database not opened".to_owned());
+    }
+    if req.url.as_deref().is_some_and(|u| {
+        keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, u)
+    }) {
+        return BrowserReply::PasskeysErr("Site is blocked".to_owned());
+    }
+    let Some(vault) = app.vault.as_mut() else {
+        return BrowserReply::PasskeysErr("Database not opened".to_owned());
+    };
+    match bridge::passkeys::assert_from(&mut vault.passkeys, req) {
+        Ok(resp) => match app.save_vault() {
+            Ok(()) => BrowserReply::PasskeysOk(resp),
+            Err(e) => {
+                rollback_sign_count(app, req, resp.sign_count.unwrap_or(0));
+                BrowserReply::PasskeysErr(e.to_string())
+            }
+        },
+        Err(err) => BrowserReply::PasskeysErr(err),
+    }
+}
+
+/// 断言保存失败的 sign_count 回滚：按请求 rp_id + 新计数定位首条命中凭据 -1。
+fn rollback_sign_count(
+    app: &mut KeyVaultApp,
+    req: &bridge::passkeys::PasskeysPayload,
+    new_count: u32,
+) {
+    let Some(rp) = req
+        .rp_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    else {
+        return;
+    };
+    let Some(vault) = app.vault.as_mut() else {
+        return;
+    };
+    let target = vault
+        .passkeys
+        .iter_mut()
+        .find(|c| c.rp_id.eq_ignore_ascii_case(&rp) && c.sign_count == new_count);
+    if let Some(cred) = target {
+        cred.sign_count = cred.sign_count.wrapping_sub(1);
+    }
 }
 
 /// `set-login`：按 uuid 更新或新建条目并保存保险库。

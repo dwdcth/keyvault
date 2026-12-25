@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 keyvault-core = { path = "../core" }
 keyvault-browser-bridge = { path = "../browser-bridge" }
+keyvault-gpg-tools = { path = "../gpg-tools" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

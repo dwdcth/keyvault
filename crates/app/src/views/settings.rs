@@ -36,6 +36,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     super::settings_service::render(app, ui);
     // URL 规则（黑名单 / 覆盖改写）与自动备份策略卡片（Wave 5.6；独立文件）。
     super::settings_rules::render(app, ui);
+    // 多源导入卡片（Bitwarden / 1Password / Chrome / Firefox，Wave 7；独立文件）。
+    super::settings_import::render(app, ui);
 }
 
 /// 三个文件选择器的结果轮询：git-ssh / 浏览器路径 / JSON 导出。
@@ -471,16 +473,19 @@ fn render_browser(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 /// 一键安装 Native Messaging 清单：全部受支持浏览器逐个写入
 /// （`install_manifest` 幂等覆盖写），host 二进制取与本应用同目录的
-/// `keyvault-browser-host`。
+/// `keyvault-browser-host`（Windows 为 `.exe`，见 `host_binary_name`）。
 fn install_manifests(app: &mut KeyVaultApp) {
-    // Host 二进制路径：与当前可执行文件同目录的 keyvault-browser-host。
+    // Host 二进制路径：与当前可执行文件同目录。
     let host = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("keyvault-browser-host")));
+        .and_then(|p| p.parent().map(|d| d.join(host_binary_name())));
     let Some(exe) = host.filter(|h| h.is_file()) else {
         app.toast_err(
             "找不到宿主二进制",
-            "keyvault-browser-host 需与本应用同目录（先构建 keyvault-browser-host）",
+            format!(
+                "{} 需与本应用同目录（先构建 keyvault-browser-host）",
+                host_binary_name()
+            ),
         );
         return;
     };
@@ -531,9 +536,39 @@ fn uninstall_manifests(app: &mut KeyVaultApp) {
 }
 
 /// home 目录（浏览器 Native Messaging 清单所在配置目录的基）：
-/// `$HOME` 缺失时回退当前目录 `.`，保证路径永远可计算（禁 unwrap）。
+/// Unix 读 `$HOME`（缺失回退 `.`）；Windows 读 `%LOCALAPPDATA%`（空 /
+/// 缺失回退 `%USERPROFILE%`，再缺失回退 `.`，与 `manifest::windows_manifest_path`
+/// 的 `local_app_data` 语义一致），保证路径永远可计算（禁 unwrap）。
+#[cfg(not(windows))]
 fn home_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_owned()))
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Windows home 目录：`LOCALAPPDATA` → `USERPROFILE` → `.`（空串视为缺失）。
+#[cfg(windows)]
+fn home_dir() -> std::path::PathBuf {
+    let pick = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    pick("LOCALAPPDATA")
+        .or_else(|| pick("USERPROFILE"))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// 宿主二进制文件名（Windows 带 `.exe` 后缀）。
+fn host_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "keyvault-browser-host.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "keyvault-browser-host"
+    }
 }
 
 /// 节 6 备份与导出：明文 JSON 导出 / 加密备份弹窗 / 保险库路径。
@@ -597,9 +632,16 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         );
     }
     if open_vault_dir {
-        // xdg-open 打开父目录；失败静默（无桌面环境的测试环境安全无副作用）。
+        // 跨平台打开目录：Linux/BSD xdg-open、macOS open、Windows explorer；
+        // 失败静默（无桌面环境的测试环境安全无副作用）。
+        #[cfg(target_os = "macos")]
+        let launcher = "open";
+        #[cfg(windows)]
+        let launcher = "explorer";
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let launcher = "xdg-open";
         if let Some(dir) = app.vault_path.parent().map(|p| p.to_path_buf()) {
-            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            let _ = std::process::Command::new(launcher).arg(&dir).spawn();
         }
     }
 }

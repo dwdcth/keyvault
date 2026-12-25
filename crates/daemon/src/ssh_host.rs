@@ -129,6 +129,7 @@ mod tests {
             items,
             sends: Vec::new(),
             sync_state: Default::default(),
+            passkeys: Vec::new(),
         }
     }
 

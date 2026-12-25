@@ -292,6 +292,59 @@ impl DaemonState {
         self.save_vault()
     }
 
+    /// Passkey 注册（浏览器桥接）：写 `vault.passkeys` 并保存（Wave 7）。
+    ///
+    /// 未解锁 → `Err("Database not opened")`（浏览器协议契约文案）；保存
+    /// 失败时回滚刚压入的凭据并透传错误（不谎报成功）。
+    pub fn passkeys_register(
+        &self,
+        req: &keyvault_browser_bridge::passkeys::PasskeysPayload,
+    ) -> Result<keyvault_browser_bridge::passkeys::PasskeysResponse, String> {
+        let registered = {
+            let mut guard = lock(&self.inner);
+            let vault = guard.vault.as_mut().ok_or("Database not opened")?;
+            keyvault_browser_bridge::passkeys::register_into(&mut vault.passkeys, req)
+        };
+        // 锁已释放（`save_vault` 自身会再拿锁，绝不持锁调用）。
+        match registered {
+            Ok(resp) => {
+                if let Err(e) = self.save_vault() {
+                    if let Some(vault) = lock(&self.inner).vault.as_mut() {
+                        vault.passkeys.pop(); // 回滚：新凭据必在末尾。
+                    }
+                    return Err(e);
+                }
+                Ok(resp)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Passkey 认证断言（浏览器桥接）：sign_count +1 回写并保存（Wave 7）。
+    ///
+    /// 保存失败时回滚 sign_count（按 rp_id + 新计数定位断言凭据）。
+    pub fn passkeys_get(
+        &self,
+        req: &keyvault_browser_bridge::passkeys::PasskeysPayload,
+    ) -> Result<keyvault_browser_bridge::passkeys::PasskeysResponse, String> {
+        let asserted = {
+            let mut guard = lock(&self.inner);
+            let vault = guard.vault.as_mut().ok_or("Database not opened")?;
+            keyvault_browser_bridge::passkeys::assert_from(&mut vault.passkeys, req)
+        };
+        // 锁已释放（`save_vault` 自身会再拿锁，绝不持锁调用）。
+        match asserted {
+            Ok(resp) => {
+                if let Err(e) = self.save_vault() {
+                    rollback_sign_count(&self.inner, req, resp.sign_count.unwrap_or(0));
+                    return Err(e);
+                }
+                Ok(resp)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// 按页面 URL 匹配登录条目（blocked 前置过滤由调用方完成）。
     pub fn with_vault<R>(&self, f: impl FnOnce(Option<&Vault>) -> R) -> R {
         let guard = lock(&self.inner);
@@ -484,4 +537,164 @@ fn backup_dir(cfg: &BackupConfig, vault_path: &Path) -> PathBuf {
 /// 当前 Unix 秒（TOTP 计算；时钟回拨钳为 0）。
 fn unix_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// 断言保存失败的 sign_count 回滚：按请求 rp_id + 新计数定位首条命中凭据 -1。
+fn rollback_sign_count(
+    inner: &Mutex<Inner>,
+    req: &keyvault_browser_bridge::passkeys::PasskeysPayload,
+    new_count: u32,
+) {
+    let Some(rp) = req
+        .rp_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    else {
+        return;
+    };
+    let mut guard = lock(inner);
+    let Some(vault) = guard.vault.as_mut() else {
+        return;
+    };
+    let target = vault
+        .passkeys
+        .iter_mut()
+        .find(|c| c.rp_id.eq_ignore_ascii_case(&rp) && c.sign_count == new_count);
+    if let Some(cred) = target {
+        cred.sign_count = cred.sign_count.wrapping_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keyvault_browser_bridge::passkeys::PasskeysPayload;
+    use keyvault_core::config::BackupConfig;
+    use keyvault_core::model::{Account, AccountKind, Vault};
+
+    /// 最小可解锁保险库（一个本地账户，零条目）。
+    fn minimal_vault() -> Vault {
+        let now = Utc::now();
+        Vault {
+            accounts: vec![Account {
+                id: "acct-local".to_owned(),
+                label: "本地保险库".to_owned(),
+                kind: AccountKind::Local,
+                color_seed: 7,
+                locked: false,
+                created_at: now,
+                updated_at: now,
+                last_sync_at: None,
+            }],
+            folders: Vec::new(),
+            items: Vec::new(),
+            sends: Vec::new(),
+            sync_state: Default::default(),
+            passkeys: Vec::new(),
+        }
+    }
+
+    /// 注册请求载荷（example.com / alice）。
+    fn register_payload() -> PasskeysPayload {
+        PasskeysPayload {
+            url: Some("https://example.com".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            user_name: Some("alice".to_owned()),
+            ..PasskeysPayload::default()
+        }
+    }
+
+    /// 断言请求载荷（credential_ids 空 = 该 RP 首条）。
+    fn get_payload() -> PasskeysPayload {
+        PasskeysPayload {
+            url: Some("https://example.com".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            ..PasskeysPayload::default()
+        }
+    }
+
+    /// 临时目录里建一个最小保险库并返回路径。
+    fn make_vault(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("passkeys.kvlt");
+        store::create(&path, "pw", &minimal_vault()).expect("建库失败");
+        path
+    }
+
+    #[test]
+    fn passkeys_register_get_and_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir 失败");
+        let path = make_vault(dir.path());
+        let state = DaemonState::new(&path, 15, BackupConfig::default()).expect("状态构建失败");
+
+        // 未解锁：register / get 均拒绝且文案为协议契约的 "Database not opened"。
+        assert_eq!(
+            state.passkeys_register(&register_payload()).unwrap_err(),
+            "Database not opened"
+        );
+        assert_eq!(
+            state.passkeys_get(&get_payload()).unwrap_err(),
+            "Database not opened"
+        );
+
+        // 解锁后注册成功。
+        state.unlock("pw").expect("解锁失败");
+        let reg = state.passkeys_register(&register_payload()).expect("注册失败");
+        assert!(!reg.credential_id.is_empty());
+        assert!(reg.attestation_object.is_some());
+        assert!(reg.client_data_json.is_some());
+
+        // 断言成功且 sign_count 逐次递增（1 → 2）。
+        let got1 = state.passkeys_get(&get_payload()).expect("断言 1 失败");
+        assert_eq!(got1.sign_count, Some(1));
+        assert!(got1.signature.is_some());
+        let got2 = state.passkeys_get(&get_payload()).expect("断言 2 失败");
+        assert_eq!(got2.sign_count, Some(2));
+
+        // 持久化：重开保险库文件解锁后仍能看到该 passkey。
+        drop(state);
+        let vault = store::open(&path)
+            .expect("重开保险库失败")
+            .unlock("pw")
+            .expect("二次解锁失败");
+        assert_eq!(vault.passkeys.len(), 1);
+        assert_eq!(vault.passkeys[0].rp_id, "example.com");
+        assert_eq!(vault.passkeys[0].user_name, "alice");
+        // 断言计数也已落盘（最后一次 get 为 2）。
+        assert_eq!(vault.passkeys[0].sign_count, 2);
+    }
+
+    #[test]
+    fn passkeys_handler_blocks_blacklisted_origin() {
+        use keyvault_browser_bridge::SessionHandler;
+
+        use crate::browser_host::DaemonBridgeHandler;
+        use crate::prompt::{PromptHub, SpawnConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir 失败");
+        let path = make_vault(dir.path());
+        let state = std::sync::Arc::new(
+            DaemonState::new(&path, 15, BackupConfig::default()).expect("状态构建失败"),
+        );
+        let handler = DaemonBridgeHandler::new(
+            state,
+            std::sync::Arc::new(PromptHub::new()),
+            SpawnConfig::default(),
+            vec!["https://example.com".to_owned()],
+        );
+        // 黑名单 origin → "Site is blocked"（先于解锁态检查）。
+        let mut req = register_payload();
+        req.url = Some("https://example.com/login".to_owned());
+        assert_eq!(handler.passkeys_register(&req).unwrap_err(), "Site is blocked");
+        assert_eq!(handler.passkeys_get(&req).unwrap_err(), "Site is blocked");
+        // 非黑名单 origin → 不被黑名单拦截（此时未解锁 → Database not opened）。
+        let mut ok_req = register_payload();
+        ok_req.url = Some("https://other.org".to_owned());
+        ok_req.rp_id = Some("other.org".to_owned());
+        assert_eq!(
+            handler.passkeys_register(&ok_req).unwrap_err(),
+            "Database not opened"
+        );
+    }
 }

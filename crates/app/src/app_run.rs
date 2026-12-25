@@ -1,6 +1,9 @@
 //! `App` trait 实现：主题注入、自动锁定检测、Toast 弹出、
 //! 托盘 / 热键 / 通知 / 单实例生命周期与常驻判定。
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use cpui::{App, AppControl, Appearance, Ui, Window};
 use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
@@ -12,6 +15,35 @@ use crate::bus::{AppMsg, CloudSendOutcome, SyncOutcome, UiBus};
 use crate::platform;
 use crate::theme::build_theme;
 use crate::toast_state::ToastTone;
+
+/// keyvaultd 心跳间隔：每 30 秒一次 `attach()` + `prompt_list()` 轮询。
+const DAEMON_HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// 上次心跳触发时刻（模块级节流，不往 `app.rs` 加字段；`None` = 尚未
+/// 触发过 → 首次 update 立即触发一次，尽早声明 UI 在场抑制 `--prompt` 拉起）。
+static LAST_HEARTBEAT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 上次回报的待决审批摘要（与 `AppMsg::DaemonPrompts` 载荷比对，仅列表
+/// 变化时 Toast，避免每 30 秒重复刷同一条提醒）。
+static LAST_PROMPTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// 外部浏览器打开命令探测列表（Wave 7 跨平台）：Linux 及其它 Unix
+/// `xdg-open`、macOS `open`、Windows `explorer.exe`（`ToolDetected` 的
+/// tool 字段仍统一为 `"browser"`）。
+fn browser_open_tools() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["explorer.exe"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["open"]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        &["xdg-open"]
+    }
+}
 
 impl App for KeyVaultApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -146,9 +178,48 @@ impl App for KeyVaultApp {
             bus.spawn(|bus| {
                 let git = platform::probe_tool(&["git"]);
                 bus.send(AppMsg::ToolDetected { tool: "git", path: git });
-                let browser = platform::probe_tool(&["xdg-open"]);
+                let browser = platform::probe_tool(browser_open_tools());
                 bus.send(AppMsg::ToolDetected { tool: "browser", path: browser });
             });
+        }
+
+        // ===== keyvaultd 心跳（Wave 7 Track C）：服务模式启用时每 30 秒后台
+        // `attach()` 声明 UI 在场（抑制 daemon 重复拉起 `--prompt`）+
+        // `prompt_list()` 轮询待决审批。节流用模块级 static（不往 app.rs
+        // 加字段）；服务不在场时 connect 快速失败 → 静默返回不发消息。
+        if self.cfg.daemon.enabled {
+            let due = {
+                let mut last =
+                    LAST_HEARTBEAT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let elapsed = last.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
+                if elapsed >= DAEMON_HEARTBEAT {
+                    *last = Some(Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
+                let bus = self.bus.clone().expect("总线已初始化");
+                bus.spawn(|bus| {
+                    let Ok(mut client) = crate::daemon_client::DaemonClient::connect(
+                        &crate::daemon_client::default_socket_path(),
+                    ) else {
+                        // 服务不在场属正常状态：静默返回，不打扰用户。
+                        return;
+                    };
+                    // UI 在场声明（120 秒）；失败容忍（老版本 daemon 无此 op）。
+                    let _ = client.attach();
+                    // 待决审批列表：成功 → 回报 UI；失败静默（服务不可达正常）。
+                    if let Ok(prompts) = client.prompt_list() {
+                        let list: Vec<String> = prompts
+                            .into_iter()
+                            .map(|p| format!("[{}] {}", p.kind, p.summary))
+                            .collect();
+                        bus.send(AppMsg::DaemonPrompts(list));
+                    }
+                });
+            }
         }
 
         // ===== 单实例二次启动 → 唤窗（Wayland activation token） =====
@@ -339,6 +410,28 @@ impl App for KeyVaultApp {
                 // ===== SSH Agent 服务事件：状态回写 / 签名审批弹窗触发 =====
                 AppMsg::SshAgent(event) => {
                     crate::ssh_agent_ui::on_event(self, event);
+                }
+                // ===== keyvaultd 待决审批回报（Wave 7 Track C）：空列表静默；
+                // 列表相对上次变化且非空才 Toast（模块级去重，避免 30 秒轮询
+                // 重复刷同一条提醒）。摘要仅进 Toast，不打到 stdout/stderr。
+                AppMsg::DaemonPrompts(prompts) => {
+                    let changed = {
+                        let mut last = LAST_PROMPTS
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let changed = last.as_ref() != Some(&prompts);
+                        *last = Some(prompts.clone());
+                        changed
+                    };
+                    if changed && !prompts.is_empty() {
+                        let n = prompts.len();
+                        let first = prompts[0].as_str();
+                        self.push_toast(
+                            ToastTone::Warning,
+                            "keyvaultd 有待决审批",
+                            format!("共 {n} 条待审批（首条：{first}；请到后台服务页处理）"),
+                        );
+                    }
                 }
             }
         }

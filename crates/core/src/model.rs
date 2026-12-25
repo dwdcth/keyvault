@@ -465,6 +465,9 @@ pub struct Vault {
     /// Bitwarden 云端同步状态（旧版本保险库文件无此字段，逐字段补默认）。
     #[serde(default)]
     pub sync_state: SyncState,
+    /// WebAuthn 软件 Passkeys（Wave 7；旧保险库缺省为空 vec，向后兼容）。
+    #[serde(default)]
+    pub passkeys: Vec<crate::passkeys::PasskeyCredential>,
 }
 
 impl Vault {

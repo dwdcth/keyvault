@@ -3162,6 +3162,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "url",
  "uuid",
 ]
 
@@ -3201,6 +3202,7 @@ dependencies = [
  "clap",
  "keyvault-browser-bridge",
  "keyvault-core",
+ "keyvault-gpg-tools",
  "serde",
  "serde_json",
  "tempfile",

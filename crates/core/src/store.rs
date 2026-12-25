@@ -105,22 +105,46 @@ pub fn open(path: &Path) -> Result<VaultFile, CoreError> {
     })
 }
 
-/// 默认保险库文件路径（`$XDG_DATA_HOME/keyvault/vault.kvlt`）。
+/// 默认保险库文件路径（Unix：`$XDG_DATA_HOME/keyvault/vault.kvlt`；
+/// Windows：`%APPDATA%\keyvault\vault.kvlt`）。
 pub fn vault_default_path() -> PathBuf {
-    data_home().join("keyvault").join("vault.kvlt")
+    vault_path_for(&data_home())
 }
 
-/// XDG 数据目录（`$XDG_DATA_HOME`，回退 `$HOME/.local/share`）。
-fn data_home() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    let home = std::env::var_os("HOME")
+/// 保险库默认路径的纯函数形式（给定数据目录基，便于单测）。
+pub fn vault_path_for(data_home: &Path) -> PathBuf {
+    data_home.join("keyvault").join("vault.kvlt")
+}
+
+/// 从候选环境变量值中取第一个非空者（平台目录解析的纯函数核心，便于单测）。
+fn first_nonempty_dir(candidates: impl IntoIterator<Item = Option<std::ffi::OsString>>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_default();
+}
+
+/// 数据目录基：Unix 读 `$XDG_DATA_HOME`，回退 `$HOME/.local/share`；
+/// Windows 依次读 `%APPDATA%` → `%LOCALAPPDATA%` → `%USERPROFILE%`。
+#[cfg(not(windows))]
+fn data_home() -> PathBuf {
+    if let Some(dir) = first_nonempty_dir([std::env::var_os("XDG_DATA_HOME")]) {
+        return dir;
+    }
+    let home = first_nonempty_dir([std::env::var_os("HOME")]).unwrap_or_default();
     home.join(".local").join("share")
+}
+
+/// Windows 数据目录基（见 [`first_nonempty_dir`]）。
+#[cfg(windows)]
+fn data_home() -> PathBuf {
+    first_nonempty_dir([
+        std::env::var_os("APPDATA"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("USERPROFILE"),
+    ])
+    .unwrap_or_default()
 }
 
 impl VaultFile {
@@ -294,6 +318,7 @@ mod tests {
             items: vec![item],
             sends: vec![],
             sync_state: Default::default(),
+            passkeys: Vec::new(),
         }
     }
 
@@ -479,5 +504,34 @@ mod tests {
         // 不强设环境变量，仅断言路径结构。
         let p = vault_default_path();
         assert!(p.ends_with(Path::new("keyvault/vault.kvlt")) || p.ends_with("vault.kvlt"));
+    }
+
+    #[test]
+    fn vault_path_for_is_pure() {
+        assert_eq!(
+            vault_path_for(Path::new("/data")),
+            Path::new("/data").join("keyvault").join("vault.kvlt")
+        );
+        assert_eq!(
+            vault_path_for(Path::new(r"C:\Users\a\AppData\Roaming")),
+            Path::new(r"C:\Users\a\AppData\Roaming").join("keyvault").join("vault.kvlt")
+        );
+    }
+
+    #[test]
+    fn first_nonempty_dir_skips_missing_and_empty() {
+        use std::ffi::OsString;
+        // 全缺失 / 空串 → None。
+        assert_eq!(first_nonempty_dir([None, Some(OsString::from(""))]), None);
+        // 取第一个非空值（优先序由调用方决定）。
+        assert_eq!(
+            first_nonempty_dir([
+                None,
+                Some(OsString::from("")),
+                Some(OsString::from(r"C:\Roaming")),
+                Some(OsString::from(r"C:\Local")),
+            ]),
+            Some(PathBuf::from(r"C:\Roaming"))
+        );
     }
 }

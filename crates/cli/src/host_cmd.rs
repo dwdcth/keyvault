@@ -22,9 +22,27 @@ pub fn dispatch(cmd: &HostCmd) -> Result<String, CliError> {
 }
 
 /// 用户主目录（浏览器清单目录的基）。
+///
+/// Unix：`HOME`（缺失回退 `.`）；Windows：`LOCALAPPDATA`（空 / 缺失回退
+/// `USERPROFILE`，再缺失回退 `.`）——与 `manifest::windows_manifest_path`
+/// 的 `local_app_data` 语义一致。
+#[cfg(not(windows))]
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Windows 主目录：`LOCALAPPDATA` → `USERPROFILE` → `.`（空串视为缺失）。
+#[cfg(windows)]
+fn home_dir() -> PathBuf {
+    let pick = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    pick("LOCALAPPDATA")
+        .or_else(|| pick("USERPROFILE"))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -46,15 +64,30 @@ pub fn status(home: &Path) -> String {
 /// 安装全部浏览器清单（host 二进制 = 本命令同目录的 keyvault-browser-host）。
 fn install(home: &Path) -> Result<String, CliError> {
     let exe = host_exe_path().ok_or_else(|| {
-        CliError::Message("找不到宿主二进制：keyvault-browser-host 需与本命令同目录".into())
+        CliError::Message(format!(
+            "找不到宿主二进制：{} 需与本命令同目录",
+            host_binary_name()
+        ))
     })?;
     install_at(home, &exe)
+}
+
+/// 宿主二进制文件名（Windows 带 `.exe` 后缀）。
+pub fn host_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "keyvault-browser-host.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "keyvault-browser-host"
+    }
 }
 
 /// host 二进制路径（不存在 → None）。
 fn host_exe_path() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let exe = dir.join("keyvault-browser-host");
+    let exe = dir.join(host_binary_name());
     exe.is_file().then_some(exe)
 }
 

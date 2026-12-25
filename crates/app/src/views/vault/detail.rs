@@ -37,15 +37,15 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         header_row(app, ui, &d);
         // 用户名。
         if !d.username.is_empty() {
-            labeled_copy_row(app, ui, "用户名", &d.username, "用户名");
+            labeled_copy_row(app, ui, &d, "用户名", &d.username, "用户名");
         }
         // 密码（显隐 / 复制 / 编辑 / 恢复 / 删除）。
         password_row(app, ui, &d);
         // 动态验证码。
         totp_row(app, ui, &d);
-        // 主 URL。
+        // 主 URL（复制 + 打开：URL Overrides 改写 + 安全校验后拉起浏览器）。
         if !d.url.is_empty() {
-            labeled_copy_row(app, ui, "网址", &d.url, "网址");
+            url_row(app, ui, &d);
         }
         // 类型化字段（按 kind 只读展示）。
         kind_fields(app, ui, &d);
@@ -57,6 +57,8 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         notes_row(ui, &d);
         // 附件区块（Wave 3：上传 / 下载 / 删除 / 预览，独立文件实现）。
         super::attachments::render(app, ui);
+        // Passkeys 区块（Wave 7：与本条目 URL 域名匹配的 WebAuthn 凭据）。
+        super::passkeys::render(app, ui, &d.url);
     });
 }
 
@@ -145,7 +147,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .tooltip("复制密码")
             .clicked()
         {
-            app.copy_secret(&d.password, "密码");
+            copy_expanding(app, &d.password, "密码", &d.id);
         }
         if ui
             .button("")
@@ -244,7 +246,7 @@ fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     match &d.kind {
         KindView::Login { app_hint } => {
             if !app_hint.is_empty() {
-                labeled_copy_row(app, ui, "应用提示", app_hint, "应用提示");
+                labeled_copy_row(app, ui, d, "应用提示", app_hint, "应用提示");
             }
         }
         KindView::Card {
@@ -254,11 +256,11 @@ fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             expiry,
             cvv,
         } => {
-            labeled_copy_row(app, ui, "持卡人", cardholder, "持卡人");
-            secret_row(app, ui, "卡号", "卡号", number);
-            labeled_copy_row(app, ui, "卡组织", brand, "卡组织");
-            labeled_copy_row(app, ui, "有效期", expiry, "有效期");
-            secret_row(app, ui, "安全码", "安全码", cvv);
+            labeled_copy_row(app, ui, d, "持卡人", cardholder, "持卡人");
+            secret_row(app, ui, d, "卡号", "卡号", number);
+            labeled_copy_row(app, ui, d, "卡组织", brand, "卡组织");
+            labeled_copy_row(app, ui, d, "有效期", expiry, "有效期");
+            secret_row(app, ui, d, "安全码", "安全码", cvv);
         }
         KindView::Identity {
             full_name,
@@ -267,11 +269,11 @@ fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             address,
             document,
         } => {
-            labeled_copy_row(app, ui, "姓名", full_name, "姓名");
-            labeled_copy_row(app, ui, "邮箱", email, "邮箱");
-            labeled_copy_row(app, ui, "电话", phone, "电话");
-            labeled_copy_row(app, ui, "地址", address, "地址");
-            labeled_copy_row(app, ui, "证件号", document, "证件号");
+            labeled_copy_row(app, ui, d, "姓名", full_name, "姓名");
+            labeled_copy_row(app, ui, d, "邮箱", email, "邮箱");
+            labeled_copy_row(app, ui, d, "电话", phone, "电话");
+            labeled_copy_row(app, ui, d, "地址", address, "地址");
+            labeled_copy_row(app, ui, d, "证件号", document, "证件号");
         }
         KindView::Note => {
             // 笔记内容由「备注」行承载。
@@ -298,17 +300,17 @@ fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                     app.copy_secret(public_key, "SSH 公钥");
                 }
             });
-            labeled_copy_row(app, ui, "指纹", fingerprint, "SSH 指纹");
+            labeled_copy_row(app, ui, d, "指纹", fingerprint, "SSH 指纹");
             if !comment.is_empty() {
-                labeled_copy_row(app, ui, "注释", comment, "密钥注释");
+                labeled_copy_row(app, ui, d, "注释", comment, "密钥注释");
             }
-            secret_row(app, ui, "私钥", "SSH 私钥", private_key);
+            secret_row(app, ui, d, "私钥", "SSH 私钥", private_key);
         }
         KindView::Env { vars } => {
             for (key, value) in vars {
                 let copy_label = key2(key);
                 ui.key(key, |ui| {
-                    secret_row(app, ui, key, &copy_label, value);
+                    secret_row(app, ui, d, key, &copy_label, value);
                 });
             }
         }
@@ -320,9 +322,9 @@ fn custom_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     for (label, value, hidden) in &d.fields {
         ui.key(label, |ui| {
             if *hidden {
-                secret_row(app, ui, label, label, value);
+                secret_row(app, ui, d, label, label, value);
             } else {
-                labeled_copy_row(app, ui, label, value, label);
+                labeled_copy_row(app, ui, d, label, value, label);
             }
         });
     }
@@ -356,10 +358,11 @@ fn notes_row(ui: &mut Ui<'_>, d: &DetailView) {
     });
 }
 
-/// 「label + 值 + 复制」只读行。
+/// 「label + 值 + 复制」只读行（值含 `{` 时先展开安全占位符）。
 fn labeled_copy_row(
     app: &mut KeyVaultApp,
     ui: &mut Ui<'_>,
+    d: &DetailView,
     label: &str,
     value: &str,
     copy_label: &str,
@@ -376,13 +379,21 @@ fn labeled_copy_row(
             .tooltip(format!("复制{copy_label}"))
             .clicked()
         {
-            app.copy_secret(value, copy_label);
+            copy_expanding(app, value, copy_label, &d.id);
         }
     });
 }
 
-/// 「label + 遮蔽值 + 显隐切换 + 复制」机密行（共用 `app.vault_reveal_pw`）。
-fn secret_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, label: &str, copy_label: &str, value: &str) {
+/// 「label + 遮蔽值 + 显隐切换 + 复制」机密行（共用 `app.vault_reveal_pw`；
+/// 值含 `{` 时复制先展开安全占位符）。
+fn secret_row(
+    app: &mut KeyVaultApp,
+    ui: &mut Ui<'_>,
+    d: &DetailView,
+    label: &str,
+    copy_label: &str,
+    value: &str,
+) {
     let revealed = app.vault_reveal_pw;
     let shown: String = if revealed {
         value.to_owned()
@@ -421,9 +432,129 @@ fn secret_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, label: &str, copy_label: &
             .tooltip(format!("复制{copy_label}"))
             .clicked()
         {
-            app.copy_secret(value, copy_label);
+            copy_expanding(app, value, copy_label, &d.id);
         }
     });
+}
+
+/// 网址行：复制 + 「打开」（URL Overrides 改写 → 安全校验 → 默认浏览器）。
+fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.text("网址").text_sm().muted().w(LABEL_W);
+        ui.text(&d.url).text_sm().mono().truncate().w_fill();
+        if ui
+            .button("")
+            .ghost()
+            .small()
+            .icon_only()
+            .icon(IconName::Copy)
+            .tooltip("复制网址")
+            .clicked()
+        {
+            app.copy_secret(&d.url, "网址");
+        }
+        if ui
+            .button("")
+            .ghost()
+            .small()
+            .icon_only()
+            .icon(IconName::Globe)
+            .tooltip("在默认浏览器中打开")
+            .clicked()
+        {
+            open_url(app, &d.url);
+        }
+    });
+}
+
+/// 复制带安全占位符的值：值含 `{` 时先 `placeholders::expand` 展开；
+/// 展开失败 Toast 提示并回退复制原值（不崩溃、不向 stdout/stderr 打明文）。
+fn copy_expanding(app: &mut KeyVaultApp, value: &str, label: &str, item_id: &str) {
+    // 先在不可变借用内算出 owned 结果，释放后再可变借用 app 复制。
+    let expanded: Option<Result<String, ()>> = if value.contains('{') {
+        match (app.item(Some(item_id)), app.vault.as_ref()) {
+            (Some(item), Some(vault)) => Some(
+                keyvault_core::placeholders::expand(value, item, vault, unix_now())
+                    .map_err(|_| ()),
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match expanded {
+        Some(Ok(text)) => app.copy_secret(&text, label),
+        Some(Err(())) => {
+            app.toast_err("占位符展开失败", format!("{label}含无法解析的占位符，已复制原值"));
+            app.copy_secret(value, label);
+        }
+        None => app.copy_secret(value, label),
+    }
+}
+
+/// 当前 Unix 秒（`{TOTP}` 占位符计算；时钟回拨钳为 0）。
+fn unix_now() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// 外部打开 URL：URL Overrides 改写（未命中用原 URL）→ 安全校验 → 拉起浏览器。
+fn open_url(app: &mut KeyVaultApp, url: &str) {
+    let target = keyvault_core::url_match::resolve_override(&app.cfg.url_rules.url_overrides, url)
+        .unwrap_or_else(|| url.to_owned());
+    if !is_safe_external_url(&target) {
+        app.toast_err("拒绝打开链接", "仅支持 http/https 且不含控制字符的网址");
+        return;
+    }
+    if let Err(e) = spawn_browser(&target) {
+        app.toast_err("打开链接失败", e.to_string());
+    }
+}
+
+/// 外部 URL 安全校验（红线）：优先 `url::Url::parse` 解析，要求 scheme 为
+/// `http` / `https` 且 host 非空、不以 `-` 开头；同时拒绝控制字符与空白
+/// （防 `file://` / `javascript:` 与命令行参数注入；解析失败即拒绝）。
+fn is_safe_external_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    parsed.host_str().is_some_and(|host| !host.starts_with('-'))
+}
+
+/// 按平台拉起系统默认浏览器（校验已由调用方完成）。
+#[cfg(target_os = "linux")]
+fn spawn_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+}
+
+/// 按平台拉起系统默认浏览器（校验已由调用方完成）。
+#[cfg(target_os = "macos")]
+fn spawn_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("open").arg(url).spawn().map(|_| ())
+}
+
+/// 按平台拉起系统默认浏览器（不经 `cmd.exe` shell 解析：查询串中的
+/// `&` / `|` / `%` 等元字符不会被二次解释，防命令注入）。
+#[cfg(target_os = "windows")]
+fn spawn_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .map(|_| ())
+}
+
+/// 其余平台占位（保持跨目标可编译）。
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn spawn_browser(_url: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "当前平台未实现外部打开",
+    ))
 }
 
 /// 「label + 值」普通行（无复制按钮）。

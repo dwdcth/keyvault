@@ -56,7 +56,7 @@ pub enum PasskeyAlg {
 }
 
 /// 一个 WebAuthn 软件凭据（serde 可序列化，供后续持久化入保险库）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyCredential {
     /// credential id（UUID 字符串）。
     pub id: String,

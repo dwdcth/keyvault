@@ -280,27 +280,56 @@ impl Default for AppConfig {
     }
 }
 
-/// 默认配置文件路径（`$XDG_CONFIG_HOME/keyvault/config.toml`）。
+/// 默认配置文件路径（Unix：`$XDG_CONFIG_HOME/keyvault/config.toml`；
+/// Windows：`%APPDATA%\keyvault\config.toml`）。
 ///
 /// `XDG_CONFIG_HOME` 未设置时回退 `$HOME/.config`；`HOME` 也缺失时以当前
 /// 目录 `.` 为基（相对路径），保证路径永远可计算（与 `store::vault_default_path`
 /// 的 XDG 语义一致）。
 pub fn config_default_path() -> PathBuf {
-    config_home().join("keyvault").join("config.toml")
+    config_path_for(&config_home())
 }
 
-/// 配置目录基（`$XDG_CONFIG_HOME`，回退 `$HOME/.config`）。
+/// 配置默认路径的纯函数形式（给定配置目录基，便于单测）。
+pub fn config_path_for(config_home: &Path) -> PathBuf {
+    config_home.join("keyvault").join("config.toml")
+}
+
+/// 纯函数：按候选环境变量值的优先序解析目录基（跳过缺失 / 空串），
+/// 全缺失时回退 `fallback`（默认 `.`，保证路径永远可计算）。
+pub fn default_dir_from_env(
+    candidates: impl IntoIterator<Item = Option<std::ffi::OsString>>,
+    fallback: &Path,
+) -> PathBuf {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// 配置目录基：Unix 读 `$XDG_CONFIG_HOME`，回退 `$HOME/.config`；
+/// Windows 依次读 `%APPDATA%` → `%LOCALAPPDATA%` → `%USERPROFILE%`。
+#[cfg(not(windows))]
 fn config_home() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
-        && !dir.is_empty()
-    {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config")
+    default_dir_from_env([std::env::var_os("HOME")], Path::new(".")).join(".config")
+}
+
+/// Windows 配置目录基（见 [`default_dir_from_env`]）。
+#[cfg(windows)]
+fn config_home() -> PathBuf {
+    default_dir_from_env(
+        [
+            std::env::var_os("APPDATA"),
+            std::env::var_os("LOCALAPPDATA"),
+            std::env::var_os("USERPROFILE"),
+        ],
+        Path::new("."),
+    )
 }
 
 /// 加载配置：文件不存在 / 不可读 / TOML 解析失败一律回退默认值
@@ -572,5 +601,40 @@ mod tests {
         assert_eq!(normalize_hotkey("ctrl+nonsense+k").as_deref(), None);
         assert_eq!(normalize_hotkey("Ctrl+Meta+!").as_deref(), None);
         assert_eq!(normalize_hotkey("中").as_deref(), None);
+    }
+
+    #[test]
+    fn config_path_for_is_pure() {
+        assert_eq!(
+            config_path_for(Path::new("/cfg")),
+            Path::new("/cfg").join("keyvault").join("config.toml")
+        );
+        assert_eq!(
+            config_path_for(Path::new(r"C:\Users\a\AppData\Roaming")),
+            Path::new(r"C:\Users\a\AppData\Roaming").join("keyvault").join("config.toml")
+        );
+    }
+
+    #[test]
+    fn default_dir_from_env_priority_and_fallback() {
+        use std::ffi::OsString;
+        // 跳过缺失与空串，取第一个非空候选。
+        assert_eq!(
+            default_dir_from_env(
+                [
+                    None,
+                    Some(OsString::from("")),
+                    Some(OsString::from(r"C:\Roaming")),
+                    Some(OsString::from(r"C:\Local")),
+                ],
+                Path::new("."),
+            ),
+            PathBuf::from(r"C:\Roaming")
+        );
+        // 全缺失 → 回退 fallback。
+        assert_eq!(
+            default_dir_from_env([None, Some(OsString::from(""))], Path::new(".")),
+            PathBuf::from(".")
+        );
     }
 }

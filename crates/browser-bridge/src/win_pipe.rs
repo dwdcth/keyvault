@@ -277,6 +277,11 @@ fn overlapped_read(
     if buf.is_empty() {
         return Ok(0);
     }
+    // 半关闭 EOF 已置位：直接返回 0，消除 `close_for_eof()` 恰好落在
+    // 两次 `read_frame()` 间隙时的竞态阻塞（此时没有未决读可供 `CancelIoEx` 打断）。
+    if closed.load(Ordering::Acquire) {
+        return Ok(0);
+    }
     let event = create_op_event()?;
     // RAII 关闭事件（本帧操作完成即关；下划线前缀 = 有意不直接引用）。
     let _event_guard = HandleGuard(event);

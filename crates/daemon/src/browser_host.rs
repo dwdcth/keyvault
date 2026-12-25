@@ -121,7 +121,7 @@ impl SessionHandler for DaemonBridgeHandler {
                         .to_owned();
                     LoginEntry {
                         login: item.username.clone(),
-                        password: item.password.as_str().to_owned(),
+                        password: expand_template(item.password.as_str(), item, vault),
                         name: item.name.clone(),
                         uuid: item.id.clone(),
                         group,
@@ -130,7 +130,7 @@ impl SessionHandler for DaemonBridgeHandler {
                             .iter()
                             .map(|f| bridge::protocol::StringField {
                                 key: f.label.clone(),
-                                value: f.value.as_str().to_owned(),
+                                value: expand_template(f.value.as_str(), item, vault),
                             })
                             .collect(),
                     }
@@ -152,7 +152,47 @@ impl SessionHandler for DaemonBridgeHandler {
         self.state.set_login(req)
     }
 
+    fn passkeys_register(
+        &self,
+        req: &bridge::passkeys::PasskeysPayload,
+    ) -> Result<bridge::passkeys::PasskeysResponse, String> {
+        // 黑名单先行（Wave 4 契约：命中 origin 永不放行 passkeys 流程）。
+        if req.url.as_deref().is_some_and(|u| url_match::is_blocked(&self.blocked_uris, u)) {
+            return Err("Site is blocked".to_owned());
+        }
+        self.state.passkeys_register(req)
+    }
+
+    fn passkeys_get(
+        &self,
+        req: &bridge::passkeys::PasskeysPayload,
+    ) -> Result<bridge::passkeys::PasskeysResponse, String> {
+        if req.url.as_deref().is_some_and(|u| url_match::is_blocked(&self.blocked_uris, u)) {
+            return Err("Site is blocked".to_owned());
+        }
+        self.state.passkeys_get(req)
+    }
+
     fn lock(&self) {
         self.state.lock_now();
     }
+}
+
+/// 安全占位符展开（浏览器填充路径）：值含 `{` 才尝试展开，失败保留原串，
+/// 绝不阻断正常填充、不打印明文（Wave 4 `placeholders` 契约）。
+fn expand_template(
+    template: &str,
+    item: &keyvault_core::model::VaultItem,
+    vault: &keyvault_core::model::Vault,
+) -> String {
+    if !template.contains('{') {
+        return template.to_owned();
+    }
+    keyvault_core::placeholders::expand(template, item, vault, unix_now())
+        .unwrap_or_else(|_| template.to_owned())
+}
+
+/// 当前 Unix 秒（`{TOTP}` 占位符计算；时钟回拨钳为 0）。
+fn unix_now() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
 }

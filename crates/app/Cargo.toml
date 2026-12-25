@@ -24,6 +24,9 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+# Wave 7：detail.rs 外部打开 URL 的 scheme/host 安全校验（workspace 既有依赖，
+# 零新增外部 crate；core::url_match 内部同源使用）。
+url = { workspace = true }
 # Wave 5：daemon_client 控制协议（行分帧 JSON）与设置卡片载荷解析。
 serde = { workspace = true }
 serde_json = { workspace = true }

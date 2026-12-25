@@ -23,8 +23,6 @@ mod visual_tests;
 #[cfg(test)]
 mod visual_wave5_tests;
 
-use std::path::PathBuf;
-
 use cpui_desktop::{Acquired, SingleInstance};
 use keyvault_core::config;
 
@@ -54,24 +52,15 @@ fn main() -> Result<(), cpui::Error> {
         let _ = std::fs::create_dir_all(dir);
     }
     let cfg = config::load(&cfg_path);
-    let vault_path = store_default_path();
+    // Wave 7：路径解析统一走 core（Unix `$XDG_DATA_HOME` / Windows
+    // `%APPDATA%` → `%LOCALAPPDATA%` → `%USERPROFILE%`）。
+    let vault_path = keyvault_core::store::vault_default_path();
     if let Some(dir) = vault_path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
 
     let app = KeyVaultApp::new(instance, cfg, cfg_path, vault_path);
     cpui::run(app.main_window_options(), app)
-}
-
-/// 保险库默认路径：`$XDG_DATA_HOME/keyvault/vault.kvlt`（缺省 `~/.local/share`）。
-fn store_default_path() -> PathBuf {
-    let data = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|home| PathBuf::from(home).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    data.join("keyvault").join("vault.kvlt")
 }
 
 /// 解析 `--prompt <id>` 参数（存在即返回审批 ID；无则 `None` 走正常启动）。

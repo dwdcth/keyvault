@@ -350,6 +350,7 @@ pub fn demo_vault() -> Vault {
         ],
         sends,
         sync_state: Default::default(),
+        passkeys: Vec::new(),
     }
 }
 

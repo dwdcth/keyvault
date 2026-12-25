@@ -291,6 +291,7 @@ mod tests {
             items: vec![login, note],
             sends: vec![],
             sync_state: Default::default(),
+            passkeys: Vec::new(),
         }
     }
 

@@ -43,6 +43,8 @@ pub enum AppMsg {
     CloudSendDone(Result<CloudSendOutcome, String>),
     /// SSH Agent 服务事件（服务线程 → UI 线程；Wave 2）。
     SshAgent(SshAgentEvent),
+    /// keyvaultd 待决审批摘要（Track C 心跳轮询 `prompt_list()` 的回报；空 vec = 无待决）。
+    DaemonPrompts(Vec<String>),
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。
@@ -135,6 +137,16 @@ pub enum BrowserRequestKind {
     },
     /// 锁定保险库。
     Lock,
+    /// WebAuthn 注册 Passkey（Wave 7）。
+    PasskeysRegister {
+        /// 请求负载（浏览器协议形态）。
+        request: keyvault_browser_bridge::passkeys::PasskeysPayload,
+    },
+    /// WebAuthn 断言登录 Passkey（Wave 7）。
+    PasskeysGet {
+        /// 请求负载（浏览器协议形态）。
+        request: keyvault_browser_bridge::passkeys::PasskeysPayload,
+    },
 }
 
 /// 回复（UI 线程 → session 连接线程）。
@@ -164,6 +176,10 @@ pub enum BrowserReply {
     SetLoginErr(String),
     /// 锁定完成（`lock-database` 回复）。
     LockedOk,
+    /// Passkey 注册 / 断言成功（协议响应）。
+    PasskeysOk(keyvault_browser_bridge::passkeys::PasskeysResponse),
+    /// Passkey 注册 / 断言错误文本。
+    PasskeysErr(String),
 }
 
 impl UiBus {

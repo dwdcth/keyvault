@@ -96,6 +96,7 @@ fn test_vault() -> Vault {
         items: vec![with_totp, plain],
         sends: Vec::new(),
         sync_state: Default::default(),
+        passkeys: Vec::new(),
     }
 }
 

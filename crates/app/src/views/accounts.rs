@@ -77,7 +77,11 @@ fn server_domain(url: &str) -> String {
 
 /// 多账户管理页渲染：顶部说明 + 卡片网格（或空态）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    ui.alert("账户在此集中管理；Bitwarden 云端同步与 .kdbx 全量写回在后续路线图中。").primary();
+    ui.alert(
+        "账户在此集中管理；Bitwarden 支持云端拉取同步与推送写回，KeePass .kdbx \
+         支持全量导入与导出 .kdbx4。",
+    )
+    .primary();
 
     // 渲染快照：循环内不借用保险库可变引用。
     let cards: Vec<AccountCard> = app
@@ -100,6 +104,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut pending_push: Vec<(String, CardKind)> = Vec::new();
     let mut pending_lock: Vec<String> = Vec::new();
     let mut pending_delete: Vec<String> = Vec::new();
+    let mut pending_kdbx_export: Vec<(String, String)> = Vec::new();
 
     ui.grid(300).gap(16).children(|ui| {
         for card in &cards {
@@ -107,8 +112,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut push = false;
             let mut lock = false;
             let mut delete = false;
+            let mut export_kdbx = false;
             ui.key(&card.id, |ui| {
-                render_card(card, ui, &mut sync, &mut push, &mut lock, &mut delete);
+                render_card(
+                    card,
+                    ui,
+                    &mut sync,
+                    &mut push,
+                    &mut lock,
+                    &mut delete,
+                    &mut export_kdbx,
+                );
             });
             if sync {
                 pending_sync.push((card.id.clone(), card.kind));
@@ -122,6 +136,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             if delete {
                 pending_delete.push(card.id.clone());
             }
+            if export_kdbx {
+                pending_kdbx_export.push((card.id.clone(), card.label.clone()));
+            }
         }
     });
 
@@ -130,6 +147,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     dispatch_push(app, pending_push);
     dispatch_lock(app, pending_lock);
     dispatch_delete(app, pending_delete);
+    // KeePass 账户「导出 .kdbx4」：转 modals_kdbx 弹窗收集路径与口令。
+    for (id, label) in pending_kdbx_export {
+        super::modals_kdbx::request_export(&id, &label);
+    }
 }
 
 /// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
@@ -265,6 +286,7 @@ fn render_card(
     push: &mut bool,
     lock: &mut bool,
     delete: &mut bool,
+    export_kdbx: &mut bool,
 ) {
     let t = ui.theme();
     let style = card_style(&t);
@@ -325,6 +347,19 @@ fn render_card(
                         .clicked()
                 {
                     *push = true;
+                }
+                // 导出 .kdbx4 只在 KeePass 卡（Wave 7：弹窗收集路径与口令）。
+                if card.kind == CardKind::Kdbx
+                    && ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(IconName::Download)
+                        .tooltip("导出 .kdbx4（该账户全部条目）")
+                        .clicked()
+                {
+                    *export_kdbx = true;
                 }
                 let (lock_icon, lock_tip) = if card.locked {
                     (IconName::Unlock, "解锁账户")

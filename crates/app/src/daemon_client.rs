@@ -283,7 +283,6 @@ impl DaemonClient {
     }
 
     /// 待决审批提示列表。
-    #[allow(dead_code)] // 接线预留：主代理 / 后续 UI 接线后自然消除
     pub fn prompt_list(&mut self) -> Result<Vec<PromptSummary>, String> {
         from_value(self.request(json!({ "op": "prompt", "action": "list" }))?)
     }
@@ -304,7 +303,6 @@ impl DaemonClient {
     }
 
     /// UI 在场声明（抑制 daemon `--prompt` 拉起 120 秒）。
-    #[allow(dead_code)] // 接线预留：主代理接线后自然消除
     pub fn attach(&mut self) -> Result<(), String> {
         self.request(json!({ "op": "attach" })).map(|_| ())
     }

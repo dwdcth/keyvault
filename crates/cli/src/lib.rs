@@ -10,14 +10,17 @@
 //! - `ctx.rs`：`CliCtx`（vault 路径 / 密码来源 / secrets 策略 / 打开解锁）
 //!   与 `CliError`（统一单行 `[错误] …`）；
 //! - `vault_cmd.rs` / `gen_cmd.rs` / `watchtower_cmd.rs` / `kdbx_cmd.rs` /
-//!   `host_cmd.rs`：各命令实现（人读文本；`--json` 走 serde_json）；
+//!   `host_cmd.rs` / `import_cmd.rs` / `gpg_cmd.rs`：各命令实现（人读文本；
+//!   `--json` 走 serde_json；gpg 组纯 Rust OpenPGP、零外部进程）；
 //! - `mcp.rs`：MCP stdio 服务（`serve_stdio` 主循环 + 可单测的
 //!   `handle_request` 行级处理器）。
 
 pub mod ctx;
 pub mod env_cmd;
 pub mod gen_cmd;
+pub mod gpg_cmd;
 pub mod host_cmd;
+pub mod import_cmd;
 pub mod kdbx_cmd;
 pub mod mcp;
 pub mod vault_cmd;
@@ -25,7 +28,7 @@ pub mod watchtower_cmd;
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use keyvault_core::store;
 
 use env_cmd::EnvCmd;
@@ -85,6 +88,20 @@ pub enum Commands {
     Env {
         #[command(subcommand)]
         cmd: EnvCmd,
+    },
+    /// 多源导入（Bitwarden / 1Password / Chrome / Firefox，Wave 7）
+    Import {
+        /// 导入来源
+        #[arg(value_enum)]
+        kind: ImportKind,
+        /// 导出文件路径
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// OpenPGP 密钥与操作（纯 Rust rPGP，零外部 gpg 进程，Wave 7）
+    Gpg {
+        #[command(subcommand)]
+        cmd: GpgCmd,
     },
     /// MCP stdio Server
     Mcp {
@@ -239,6 +256,112 @@ pub enum McpCmd {
     },
 }
 
+/// 导入来源（`keyvault-cli import <kind> <FILE>` 的 `<kind>`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ImportKind {
+    /// Bitwarden 未加密 JSON 导出
+    Bitwarden,
+    /// 1Password CSV 导出
+    #[value(name = "1password", alias = "onepassword")]
+    OnePassword,
+    /// Chrome 密码 CSV 导出
+    Chrome,
+    /// Firefox 密码 CSV 导出
+    Firefox,
+}
+
+impl ImportKind {
+    /// 人读名称（汇总 / 错误文案用）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            ImportKind::Bitwarden => "Bitwarden",
+            ImportKind::OnePassword => "1Password",
+            ImportKind::Chrome => "Chrome",
+            ImportKind::Firefox => "Firefox",
+        }
+    }
+}
+
+/// `gpg` 子命令（全部复用 `keyvault-gpg-tools`，零外部 gpg 进程）。
+#[derive(Debug, Subcommand)]
+pub enum GpgCmd {
+    /// 生成 Ed25519 + Curve25519 密钥对（Armor；--out 缺省打印到 stdout）
+    Keygen {
+        /// 用户 ID（"Name <email>" 形态）
+        #[arg(long, value_name = "STR")]
+        user_id: String,
+        /// 私钥口令（缺省生成无口令私钥）
+        #[arg(long, value_name = "STR")]
+        password: Option<String>,
+        /// 公钥 Armor 输出文件
+        #[arg(long, value_name = "FILE")]
+        out_pub: Option<PathBuf>,
+        /// 私钥 Armor 输出文件
+        #[arg(long, value_name = "FILE")]
+        out_sec: Option<PathBuf>,
+    },
+    /// 计算公钥 Armor 文件的主键指纹（40 位大写 hex）
+    Fingerprint {
+        /// 公钥文件
+        #[arg(value_name = "PUB_FILE")]
+        pub_file: PathBuf,
+    },
+    /// 对文本文件做 detached ASCII Armor 签名
+    Sign {
+        /// 私钥文件
+        #[arg(long, value_name = "SEC_FILE")]
+        key: PathBuf,
+        /// 私钥口令（无口令私钥可省）
+        #[arg(long, value_name = "STR")]
+        password: Option<String>,
+        /// 待签名的明文文件
+        #[arg(long = "in", value_name = "FILE")]
+        input: PathBuf,
+        /// 签名输出文件（缺省打印 Armor 到 stdout）
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// 验证 detached 签名（失败 → 退出码 1）
+    Verify {
+        /// 签名者公钥文件
+        #[arg(long = "pub", value_name = "PUB_FILE")]
+        pub_key: PathBuf,
+        /// 签名文件（Armor）
+        #[arg(long, value_name = "SIG_FILE")]
+        sig: PathBuf,
+        /// 被签名的明文文件
+        #[arg(long = "in", value_name = "FILE")]
+        input: PathBuf,
+    },
+    /// 加密给一个或多个收件人公钥（--pub 可多次）
+    Encrypt {
+        /// 收件人公钥文件（可出现多次）
+        #[arg(long = "pub", required = true, value_name = "PUB_FILE")]
+        pub_keys: Vec<PathBuf>,
+        /// 待加密的明文文件
+        #[arg(long = "in", value_name = "FILE")]
+        input: PathBuf,
+        /// 密文输出文件（缺省打印 Armor 到 stdout）
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// 用私钥解密（口令缺省视为无口令私钥）
+    Decrypt {
+        /// 私钥文件
+        #[arg(long, value_name = "SEC_FILE")]
+        key: PathBuf,
+        /// 私钥口令（无口令私钥可省）
+        #[arg(long, value_name = "STR")]
+        password: Option<String>,
+        /// 密文文件（Armor）
+        #[arg(long = "in", value_name = "FILE")]
+        input: PathBuf,
+        /// 明文输出文件（缺省打印到 stdout）
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+}
+
 /// dispatch：执行命令。错误由 `main` 统一转单行 `[错误] …` + 退出码 1。
 pub fn run(cli: &Cli) -> Result<(), CliError> {
     let vault_path = cli
@@ -267,6 +390,16 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
         Commands::Kdbx { cmd } => {
             let ctx = CliCtx::resolve(vault_path, cli.password.as_deref(), false)?;
             let out = kdbx_cmd::dispatch(&ctx, cmd)?;
+            println!("{out}");
+        }
+        Commands::Import { kind, file } => {
+            let ctx = CliCtx::resolve(vault_path, cli.password.as_deref(), false)?;
+            let out = import_cmd::dispatch(&ctx, *kind, file)?;
+            println!("{out}");
+        }
+        Commands::Gpg { cmd } => {
+            // gpg 组命令不涉及 vault / 主密码，无需 CliCtx。
+            let out = gpg_cmd::dispatch(cmd)?;
             println!("{out}");
         }
         Commands::Env { cmd } => {
