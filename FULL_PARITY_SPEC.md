@@ -214,11 +214,24 @@
 ## Wave 5.5：长期维护基线与自动化 CI 门禁
 - **`UPSTREAM_BASELINE.md`**：记录三大上游基准锚点（`AChep/keyguard-app v3.15.0 / 2026-12-22`、`KeePassXC-Browser protocol 2.7.0`、`Bitwarden / Vaultwarden API`）、`cargo update` / `cargo audit` 升级检查清单、新增功能按小模块接入流程。
 - **`.github/workflows/ci.yml`**：自动执行全仓 `wc -l <= 800` 检查、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、Release 构建 + 全部二进制 `ldd` 零 WebKitGTK/GTK/OpenSSL/gpgme/libdbus/libusb 审计，以及可选定期 `cargo audit`。
-- **`README.md` 终版对齐**：汇总 Wave 0 → Wave 5.5 全部已实现能力、构建运行与低内存服务部署指引。
+- **`README.md` 终版对齐**：汇总 Wave 0 → Wave 5.6 全部已实现能力、构建运行与低内存服务部署指引。
+
+## Wave 5.6：终版体验打磨、性能优化与全界面视觉验收
+- **UI 筛选完善**：密码库搜索条补齐 **标签 (`tag`)** 与 **账户 (`account`)** 下拉框（对齐 `filter_items_named`），以及高级搜索限定词语法提示气泡。
+- **规则与备份可视化管理**（新独立文件 `crates/app/src/views/settings_rules.rs`）：**Blocked URIs** 黑名单增删、**URL Overrides** 增删、**自动备份策略**（保留份数 / 间隔 / 目录 / 一键恢复）可视化配置。
+- **界面更人性化（UX）**：
+  - 暗色主题输入框边框对比度微调（解决首轮 PNG 复核指出的偏弱问题）；
+  - 收藏列表头与星标对齐统一、空态快捷操作引导、更直观的复制/锁定/报错提示；
+  - `SSH Agent` 密钥快照监听 `vault_rev` 自动刷新（修复解锁态原地修改密钥内容不触发重刷的已知边界）。
+- **性能优化 & 内存实测**：
+  - 仅在主题/强调色/紧凑模式变化时调用 `ui.set_themes` / 减少热路径冗余克隆；
+  - 1,000+ 条目过滤与渲染基准自测；
+  - Argon2id 解锁/保存后统一 `malloc_trim(0)`（Linux），实测 `keyvaultd`（目标 `< 10 MB`）与 `keyvault-app` 1× 稳态 PSS（目标 `~30 MB`）。
+- **离屏 PNG 全界面补拍与肉眼复核**：补拍 `quick_search`、`vault_bulk`、`generator_relay`、`settings_service`、`settings_rules`、`sync_conflict` 弹窗（明/暗主题），核查无截断/重叠/发灰。
 
 ---
 
 ## 推进顺序
-1. 当前：`wG:p2` 完成 **Wave 4**（规则引擎 + 高级搜索 + 导入/备份/Env + UI 高级交互）。
-2. 派发 **Wave 5**（`keyvaultd` 后台常驻服务 + 局域网 HTTPS 共享 + 低内存实测门禁，按 A/B/C 三轨并行）。
-3. 执行 **Wave 5.5**（`UPSTREAM_BASELINE.md` + `.github/workflows/ci.yml` + `README.md` 终版汇总）。
+1. 当前：`wG:p2` 完成 **Wave 5**（`keyvaultd` 后台常驻服务 + 局域网 HTTPS 共享 + 低内存实测门禁）。
+2. 执行 **Wave 5.5**（`UPSTREAM_BASELINE.md` + `.github/workflows/ci.yml` + `README.md` 终版汇总）。
+3. 执行 **Wave 5.6**（UI 筛选/规则可视化/人性化打磨/性能优化 + 全界面离屏 PNG 补拍验收）。

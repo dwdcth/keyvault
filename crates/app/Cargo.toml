@@ -24,6 +24,9 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+# Wave 5：daemon_client 控制协议（行分帧 JSON）与设置卡片载荷解析。
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 png = { workspace = true }

@@ -1,0 +1,17 @@
+[Unit]
+Description=KeyVault headless daemon (browser bridge / SSH agent / backups)
+Documentation=https://keyguard.dev/docs
+After=network-online.target
+
+[Service]
+Type=simple
+# 以用户实例运行（systemctl --user enable --now keyvaultd）；
+# XDG_RUNTIME_DIR 由 user session 提供。
+ExecStart=%h/.local/bin/keyvaultd
+Restart=on-failure
+RestartSec=3
+# 无 GUI、无字体：纯无头服务（目标稳态内存 < 10 MB）。
+Environment=KEYVAULTD_HEADLESS=1
+
+[Install]
+WantedBy=default.target

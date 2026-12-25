@@ -32,6 +32,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     super::settings_dev::render(app, ui);
     // 安全增强卡片（系统密钥环快捷解锁 / 硬件密钥，Wave 3；独立文件）。
     super::settings_security::render(app, ui);
+    // 后台服务与局域网共享卡片（Wave 5；独立文件）。
+    super::settings_service::render(app, ui);
 }
 
 /// 三个文件选择器的结果轮询：git-ssh / 浏览器路径 / JSON 导出。

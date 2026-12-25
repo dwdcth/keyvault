@@ -35,6 +35,8 @@ fn demo_cfg() -> AppConfig {
         url_rules: Default::default(),
         backup: Default::default(),
         email_relay: Default::default(),
+        daemon: Default::default(),
+        lan: Default::default(),
     }
 }
 

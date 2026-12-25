@@ -1,0 +1,37 @@
+[package]
+name = "keyvault-lan-server"
+description = "KeyVault 局域网 HTTPS 共享服务（axum + tokio-rustls + rcgen 自签 TLS，零安装 Web UI 内嵌）"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# 可选 mDNS 局域网发现（`_keyvault._tcp.local` 广播；默认关闭）。
+mdns-sd = { workspace = true, optional = true }
+
+[features]
+default = []
+mdns = ["dep:mdns-sd"]
+
+[dev-dependencies]
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

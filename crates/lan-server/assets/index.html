@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>KeyVault LAN</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<!-- 配对登录页 -->
+<section id="view-login" class="view hidden">
+  <div class="login-card">
+    <h1 class="brand">KeyVault</h1>
+    <p class="muted">在主机 KeyVault 窗口点击「新配对码」，输入显示的 6 位数字</p>
+    <form id="pair-form" autocomplete="off">
+      <input id="pair-code" class="code-input" type="text" inputmode="numeric"
+             maxlength="6" placeholder="000000" autofocus>
+      <button type="submit" class="btn primary">配对</button>
+    </form>
+    <p id="login-error" class="error" role="alert"></p>
+    <p class="muted small">仅信任自己局域网内的主机指纹时继续</p>
+  </div>
+</section>
+
+<!-- 主界面 -->
+<section id="view-main" class="view hidden">
+  <header class="topbar">
+    <h1 class="brand">KeyVault</h1>
+    <span id="device-name" class="muted small"></span>
+    <span class="spacer"></span>
+    <button id="btn-gen" class="btn" type="button">生成器</button>
+    <button id="btn-export" class="btn" type="button" hidden>导出</button>
+    <button id="btn-logout" class="btn" type="button">登出</button>
+  </header>
+
+  <div class="toolbar">
+    <input id="search" class="search" type="search" placeholder="搜索名称 / 用户名…" autocomplete="off">
+  </div>
+
+  <!-- 密码生成器面板 -->
+  <section id="generator" class="card hidden" aria-label="密码生成器">
+    <h2>生成强密码</h2>
+    <div class="gen-controls">
+      <label>长度 <output id="gen-len-out">20</output>
+        <input id="gen-len" type="range" min="8" max="64" value="20">
+      </label>
+      <label><input id="gen-upper" type="checkbox" checked> A-Z</label>
+      <label><input id="gen-lower" type="checkbox" checked> a-z</label>
+      <label><input id="gen-digits" type="checkbox" checked> 0-9</label>
+      <label><input id="gen-symbols" type="checkbox" checked> 符号</label>
+      <label><input id="gen-ambig" type="checkbox" checked> 排除易混淆</label>
+      <button id="btn-generate" class="btn primary" type="button">生成</button>
+    </div>
+    <div class="gen-result">
+      <output id="gen-value" class="mono"></output>
+      <button id="btn-gen-copy" class="btn" type="button">复制</button>
+    </div>
+  </section>
+
+  <main class="split">
+    <ul id="item-list" class="item-list" aria-label="条目列表"></ul>
+    <section id="detail" class="card detail" aria-label="条目详情"></section>
+  </main>
+</section>
+
+<script src="/app.js"></script>
+</body>
+</html>

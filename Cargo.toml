@@ -8,6 +8,8 @@ members = [
     "crates/ssh-agent",
     "crates/gpg-tools",
     "crates/cli",
+    "crates/lan-server",
+    "crates/daemon",
 ]
 
 [workspace.package]
@@ -95,7 +97,43 @@ pgp = "0.23.1"
 # CLI 参数解析（derive 宏）。
 clap = { version = "4.6.10", features = ["derive"] }
 # 异步运行时（ssh-agent UDS 监听）。特性面收敛为所需最小集。
-tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros"] }
+# Wave 5 追加 time / signal 特性（daemon 自动锁定心跳与 SIGTERM 优雅退出）。
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "time", "signal"] }
+
+# Wave 5：后台常驻服务与局域网 HTTPS 共享（2026-12-25 冻结，USTC 镜像核实存）。
+# axum 0.8 默认特性（http1/json/query/tokio）即够用；TLS 走 tokio-rustls。
+axum = "0.8.9"
+# rustls 0.23：default 是 aws-lc-rs（需 cmake 构建 C）——显式 default-features = false
+# 改用 ring（纯构建期 C、运行期零动态库），与 reqwest 侧 rustls 后端一致。
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "logging",
+    "std",
+    "tls12",
+] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
+    "ring",
+    "logging",
+    "tls12",
+] }
+# 自签证书生成（default = crypto+pem+ring，恰好所需；不开 aws-lc-rs 路径）。
+rcgen = { version = "0.14.12", default-features = false, features = [
+    "crypto",
+    "ring",
+    "pem",
+] }
+# TLS 服务逐连接分发（hyper-util auto Builder + TowerToHyperService 官方模式）。
+hyper = { version = "1", features = ["http1"] }
+hyper-util = { version = "0.1", default-features = false, features = [
+    "tokio",
+    "http1",
+    "server",
+    "service",
+] }
+# 可选 mDNS 局域网发现（默认关闭，lan-server 的 `mdns` feature 才引入）。
+mdns-sd = "0.23.1"
+# malloc_trim（daemon 在 KDF 完成后归还 64 MiB Argon2id 临时 arena 给内核）。
+libc = "0.2"
 
 # Wave 3：附件 / 快捷解锁 / Passkeys / 硬件边界（2026-12-25 冻结，全部 USTC 镜像核实存）。
 # OS 密钥环：default = ["v1"]（apple-native + windows-native + zbus-secret-service）。

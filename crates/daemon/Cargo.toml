@@ -1,0 +1,31 @@
+[package]
+name = "keyvault-daemon"
+description = "KeyVault 后台常驻服务 keyvaultd（无 UI / 无字体，current_thread 运行时，托管浏览器桥接 / SSH Agent / 自动锁定 / 定时备份）"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "keyvaultd"
+path = "src/bin/keyvaultd.rs"
+
+[dependencies]
+keyvault-core = { path = "../core" }
+keyvault-browser-bridge = { path = "../browser-bridge" }
+keyvault-ssh-agent = { path = "../ssh-agent" }
+keyvault-lan-server = { path = "../lan-server" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+libc = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

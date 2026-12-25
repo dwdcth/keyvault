@@ -131,6 +131,54 @@ pub struct EmailRelayConfig {
     pub base_url: String,
 }
 
+/// 后台服务配置（`[daemon]` 段，Wave 5）。app 侧「服务模式」提示与 keyvaultd
+/// 托管开关；keyvaultd 独立运行时不依赖本段存在（缺省全关，向后兼容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonSettings {
+    /// 是否偏好「keyvaultd 服务模式」（app 启动时探测 socket 并提示）。
+    pub enabled: bool,
+    /// keyvaultd 是否托管浏览器桥接（UDS）。
+    pub browser_bridge: bool,
+    /// keyvaultd 是否托管 SSH Agent（UDS）。
+    pub ssh_agent: bool,
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        Self { enabled: false, browser_bridge: true, ssh_agent: true }
+    }
+}
+
+/// 局域网共享配置（`[lan]` 段，Wave 5）。**默认关闭**——仅在用户显式启用并
+/// 选定监听地址后 keyvaultd 才会启动 lan-server（避免误暴露）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LanSettings {
+    /// 是否启用局域网 HTTPS 共享。
+    pub enabled: bool,
+    /// 监听地址（`ip:port`；空串 = 未配置，不启动）。
+    pub bind: String,
+    /// 新配对设备默认只读模式。
+    pub read_only: bool,
+    /// 新配对设备默认隐藏导出。
+    pub hide_export: bool,
+    /// mDNS 局域网发现广播（需 lan-server `mdns` feature；默认关）。
+    pub mdns: bool,
+}
+
+impl Default for LanSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: String::new(),
+            read_only: true,
+            hide_export: false,
+            mdns: false,
+        }
+    }
+}
+
 /// 应用配置（`config.toml` 的完整形状）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -166,6 +214,12 @@ pub struct AppConfig {
     /// 邮箱别名转发（Wave 4；API Key 不落盘）。
     #[serde(default)]
     pub email_relay: EmailRelayConfig,
+    /// 后台常驻服务（`[daemon]` 段，Wave 5）。
+    #[serde(default)]
+    pub daemon: DaemonSettings,
+    /// 局域网共享（`[lan]` 段，Wave 5）。
+    #[serde(default)]
+    pub lan: LanSettings,
 }
 
 /// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
@@ -220,6 +274,8 @@ impl Default for AppConfig {
             url_rules: UrlRulesConfig::default(),
             backup: BackupConfig::default(),
             email_relay: EmailRelayConfig::default(),
+            daemon: DaemonSettings::default(),
+            lan: LanSettings::default(),
         }
     }
 }
@@ -375,6 +431,18 @@ mod tests {
             email_relay: EmailRelayConfig {
                 provider: "addy".to_owned(),
                 base_url: String::new(),
+            },
+            daemon: DaemonSettings {
+                enabled: true,
+                browser_bridge: true,
+                ssh_agent: false,
+            },
+            lan: LanSettings {
+                enabled: true,
+                bind: "192.168.1.5:8443".to_owned(),
+                read_only: false,
+                hide_export: true,
+                mdns: true,
             },
         }
     }

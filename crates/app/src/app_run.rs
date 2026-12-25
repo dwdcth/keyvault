@@ -82,6 +82,20 @@ impl App for KeyVaultApp {
             if self.locked && !self.first_run {
                 crate::keyring_unlock::try_auto_unlock(self);
             }
+            // Wave 5：启动一次性探测 keyvaultd 服务模式（socket 不存在时
+            // connect 立刻 ENOENT，零阻塞；仅提示，不改变本进程行为）。
+            if let Some(status) = crate::daemon_client::probe_default() {
+                let state = if status.locked {
+                    "已锁定".to_owned()
+                } else {
+                    format!("已解锁 · {} 条条目", status.item_count)
+                };
+                self.push_toast(
+                    ToastTone::Info,
+                    "检测到后台服务 keyvaultd",
+                    format!("服务模式运行中（{state}）；设置 → 后台服务可管理"),
+                );
+            }
         }
         if let Some(inst) = &self.instance {
             inst.wake_with(app.waker());

@@ -7,6 +7,7 @@ mod app;
 mod app_run;
 mod browser;
 mod bus;
+mod daemon_client;
 mod demo;
 mod edit;
 mod generator_state;
@@ -29,6 +30,15 @@ use crate::app::KeyVaultApp;
 use crate::platform::{APP_ID, APP_NAME};
 
 fn main() -> Result<(), cpui::Error> {
+    // Wave 5：`keyvault-app --prompt <id>` 轻量审批窗（keyvaultd 在 UI 不在场时
+    // 拉起）；独立于主实例流，先于单实例锁处理。
+    if let Some(id) = prompt_arg() {
+        if let Err(e) = daemon_client::run_prompt_dialog(&id) {
+            eprintln!("[keyvault-app] 审批窗失败：{e}");
+        }
+        return Ok(());
+    }
+
     // 单实例：二次启动直接唤窗后退出。
     let instance = match SingleInstance::acquire(APP_ID) {
         Ok(Acquired::Held(inst)) => Some(inst),
@@ -60,6 +70,19 @@ fn store_default_path() -> PathBuf {
         .or_else(|| std::env::var("HOME").ok().map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     data.join("keyvault").join("vault.kvlt")
+}
+
+/// 解析 `--prompt <id>` 参数（存在即返回审批 ID；无则 `None` 走正常启动）。
+fn prompt_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut index = 1;
+    while index + 1 < args.len() {
+        if args[index] == "--prompt" {
+            return Some(args[index + 1].clone());
+        }
+        index += 1;
+    }
+    None
 }
 
 /// `.desktop` 文件内容模板（热键 Portal 依赖；供安装脚本/文档使用）。
