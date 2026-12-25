@@ -83,13 +83,19 @@
 //! 直接构造 OpenSSH 字符串亦可：ssh-key 0.6 的 `Ed25519Keypair::random`）。
 pub mod approve;
 pub mod keys;
+pub mod push;
 pub mod service;
 #[cfg(windows)]
 pub mod win_sec;
 
 pub use approve::{AlwaysApprove, SignApproval, SignRequestInfo};
 pub use keys::{fingerprint_of, KeySnapshot, SshKeyEntry};
+pub use push::{default_push_socket, push_keys, remove_tracked, resolve_push_socket};
 pub use service::{default_socket_path, resolve_socket_path, serve, AgentHandle};
+
+/// `ssh-key` 0.6 门面重导出（app 层 `tracked: Vec<ssh_key::PublicKey>` 等
+/// 类型引用走本 crate，免向 app 增加直连依赖）。
+pub use ssh_key;
 
 /// 本 crate 错误类型（thiserror；对 UI 层只呈现字符串文案）。
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +106,9 @@ pub enum AgentError {
     /// 签名失败。
     #[error("签名失败：{0}")]
     Sign(String),
+    /// 与系统 SSH Agent 的连接 / 协议交互失败（Push 模式）。
+    #[error("Agent 交互失败：{0}")]
+    Agent(String),
     /// 监听 / IO 失败。
     #[error("IO 错误：{0}")]
     Io(#[from] std::io::Error),

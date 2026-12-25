@@ -9,6 +9,7 @@
 //! - 借用冲突规避：先 `let t = ui.theme();` 提取颜色值再调 `ui.text(...)`。
 
 pub mod accounts;
+pub mod daemon_vault;
 pub mod generator;
 pub mod generator_relay;
 pub mod lock;
@@ -22,6 +23,7 @@ pub mod sends;
 pub mod sends_cloud;
 pub mod settings;
 pub mod settings_dev;
+pub mod settings_gpg;
 pub mod settings_import;
 pub mod settings_rules;
 pub mod settings_security;

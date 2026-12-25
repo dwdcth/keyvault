@@ -8,6 +8,7 @@ mod app_run;
 mod browser;
 mod bus;
 mod daemon_client;
+mod daemon_ops;
 mod demo;
 mod edit;
 mod generator_state;

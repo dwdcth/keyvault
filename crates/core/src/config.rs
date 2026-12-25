@@ -234,6 +234,18 @@ pub struct BrowserConfig {
     pub socket_path: String,
 }
 
+/// SSH Agent 工作模式（Wave 7.5）。
+/// `#[serde(rename_all = "lowercase")]`：TOML 中写 `listen` / `push`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAgentMode {
+    /// 独立监听本机 socket/pipe（支持每次签名弹窗确认；默认）。
+    #[default]
+    Listen,
+    /// 推送密钥到已有系统 SSH Agent（如 Windows `\\.\pipe\openssh-ssh-agent`；免设 SSH_AUTH_SOCK）。
+    Push,
+}
+
 /// SSH Agent 集成配置（`[ssh_agent]` 段，Wave 2；`#[serde(default)]` 保证旧配置兼容）。
 /// Default：`enabled: false` / `socket_path: ""` / `require_confirm: false`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +259,12 @@ pub struct SshAgentConfig {
     /// 每次签名请求需桌面弹窗确认。
     #[serde(default)]
     pub require_confirm: bool,
+    /// 工作模式：独立监听 / 推送到系统 Agent（Wave 7.5）。
+    #[serde(default)]
+    pub mode: SshAgentMode,
+    /// Push 模式目标系统 Agent 管道/Socket（空串 = `default_push_socket()`）。
+    #[serde(default)]
+    pub push_socket: String,
 }
 
 impl AppConfig {
@@ -443,6 +461,8 @@ mod tests {
                 enabled: true,
                 socket_path: "/tmp/kv-agent.sock".to_owned(),
                 require_confirm: true,
+                mode: SshAgentMode::Push,
+                push_socket: "/run/user/1000/agent.sock".to_owned(),
             },
             url_rules: UrlRulesConfig {
                 blocked_uris: vec!["https://evil.example.com".to_owned()],
@@ -516,6 +536,42 @@ mod tests {
         assert!(cfg.close_to_tray);
         assert_eq!(cfg.hotkeys, Hotkeys::default());
         assert_eq!(cfg.tools, ExternalTools::default());
+    }
+
+    #[test]
+    fn ssh_agent_old_toml_falls_back_to_listen_defaults() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("config.toml");
+        // Wave 7.5 之前的旧配置：无 mode / push_socket 字段。
+        fs::write(
+            &path,
+            "[ssh_agent]\nenabled = true\nsocket_path = \"/tmp/kv.sock\"\nrequire_confirm = true\n",
+        )
+        .expect("写入失败");
+        let cfg = load(&path);
+        assert!(cfg.ssh_agent.enabled);
+        assert_eq!(cfg.ssh_agent.socket_path, "/tmp/kv.sock");
+        assert!(cfg.ssh_agent.require_confirm);
+        // 缺省回退：Listen 模式 + 空 push_socket。
+        assert_eq!(cfg.ssh_agent.mode, SshAgentMode::Listen);
+        assert_eq!(cfg.ssh_agent.push_socket, "");
+    }
+
+    #[test]
+    fn ssh_agent_mode_serde_lowercase_roundtrip() {
+        // TOML 里 mode = "push"（小写）往返。
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[ssh_agent]\nmode = \"push\"\npush_socket = \"\\\\\\\\.\\\\pipe\\\\openssh-ssh-agent\"\n",
+        )
+        .expect("写入失败");
+        let cfg = load(&path);
+        assert_eq!(cfg.ssh_agent.mode, SshAgentMode::Push);
+        assert_eq!(cfg.ssh_agent.push_socket, "\\\\.\\pipe\\openssh-ssh-agent");
+        save(&cfg, &path).expect("保存失败");
+        assert_eq!(load(&path), cfg);
     }
 
     #[test]

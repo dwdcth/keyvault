@@ -84,7 +84,11 @@ impl App for KeyVaultApp {
             self.touch_auto_lock();
         }
 
-        if self.locked {
+        // Wave 7.5 Track C：服务代理模式激活时整窗接管（不进本地锁定 /
+        // 壳层渲染流；「切换本地模式」deactivate 后自然回落本地锁定页）。
+        if crate::views::daemon_vault::is_active() {
+            crate::views::daemon_vault::render(self, ui);
+        } else if self.locked {
             crate::views::lock::render(self, ui);
         } else {
             crate::shell::render(self, ui);
@@ -127,23 +131,38 @@ impl App for KeyVaultApp {
             if self.cfg.browser.enabled {
                 crate::browser::start_bridge(self);
             }
-            // Wave 3：启动一次性尝试系统密钥环快捷解锁（未启用 / 未存凭据为 no-op）。
-            if self.locked && !self.first_run {
-                crate::keyring_unlock::try_auto_unlock(self);
-            }
-            // Wave 5：启动一次性探测 keyvaultd 服务模式（socket 不存在时
-            // connect 立刻 ENOENT，零阻塞；仅提示，不改变本进程行为）。
+            // Wave 7.5 Track C：服务模式无感探测——`cfg.daemon.enabled` 且
+            // keyvaultd 已解锁时直接 activate 接管主界面，跳过输主密码
+            // （本进程零解密副本）。**先于**本地密钥环快捷解锁执行，避免
+            // 服务模式下产生无谓的本地解密副本。
+            let mut daemon_took_over = false;
             if let Some(status) = crate::daemon_client::probe_default() {
-                let state = if status.locked {
-                    "已锁定".to_owned()
+                if self.cfg.daemon.enabled && !status.locked {
+                    daemon_took_over = true;
+                    crate::views::daemon_vault::activate(status);
+                    self.push_toast(
+                        ToastTone::Info,
+                        "已进入服务代理模式",
+                        "keyvaultd 已在后台解锁，本窗口未解密本地保险库",
+                    );
                 } else {
-                    format!("已解锁 · {} 条条目", status.item_count)
-                };
-                self.push_toast(
-                    ToastTone::Info,
-                    "检测到后台服务 keyvaultd",
-                    format!("服务模式运行中（{state}）；设置 → 后台服务可管理"),
-                );
+                    // Wave 5：仅提示，不改变本进程行为。
+                    let state = if status.locked {
+                        "已锁定".to_owned()
+                    } else {
+                        format!("已解锁 · {} 条条目", status.item_count)
+                    };
+                    self.push_toast(
+                        ToastTone::Info,
+                        "检测到后台服务 keyvaultd",
+                        format!("服务模式运行中（{state}）；设置 → 后台服务可管理"),
+                    );
+                }
+            }
+            // Wave 3：启动一次性尝试系统密钥环快捷解锁（未启用 / 未存凭据为
+            // no-op；服务模式已接管时跳过，保持零本地解密副本）。
+            if self.locked && !self.first_run && !daemon_took_over {
+                crate::keyring_unlock::try_auto_unlock(self);
             }
         }
         if let Some(inst) = &self.instance {

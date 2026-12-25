@@ -7,13 +7,28 @@
 //! 文件对话框铁律：`pick_vault_file` 的结果在 `render()` 顶部、任何 `if`
 //! 之外每帧无条件轮询（与密码库页共用同一 key）。
 
+use std::time::{Duration, Instant};
+
 use cpui::{Align, FileDialog, IconName, Style, Ui};
 
 use crate::app::KeyVaultApp;
+use crate::daemon_client::{self, DaemonClient, StatusInfo};
 use crate::theme::brand_logo;
 
 /// 居中主卡片宽度。
 const CARD_W: f32 = 420.0;
+
+/// 锁定页 keyvaultd 探测节流间隔（probe 是 socket 连接，严禁每帧探测）。
+const DAEMON_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 锁定页 keyvaultd 探测缓存（`ui.local_mut` 承载，跨帧持久）。
+#[derive(Debug, Clone, Default)]
+struct DaemonProbe {
+    /// 最近一次探测结果（`None` = 服务未运行 / 连接失败）。
+    status: Option<StatusInfo>,
+    /// 最近探测时刻（`None` = 尚未探测 → 首帧探测一次）。
+    at: Option<Instant>,
+}
 
 /// zxcvbn 等级词（score 0..=4 依次对应）。
 const STRENGTH_WORDS: [&str; 5] = ["弱", "一般", "良好", "很强", "极佳"];
@@ -224,6 +239,78 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // 错误条。
     error_bar(app, ui);
+
+    // Wave 7.5 Track C：检测到 keyvaultd 在跑且已锁定 → 服务模式入口。
+    daemon_entry(app, ui);
+}
+
+/// 锁定页底部服务模式入口：keyvaultd 在跑且已锁定时，输入主密码
+/// `client.unlock` 成功后直接 `daemon_vault::activate` 进入轻量代理视图
+/// （本进程零解密副本）。探测经 `ui.local_mut` 缓存 10s 节流，严禁每帧
+/// socket 连接。
+fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // 探测节流：未探测过或距上次 >10s 才真正 connect（~500ms 预算）。
+    let mut probe: DaemonProbe =
+        ui.local_mut("lock_daemon_probe", DaemonProbe::default, |s| s.clone());
+    if probe.at.is_none_or(|t| t.elapsed() > DAEMON_PROBE_INTERVAL) {
+        probe.status = daemon_client::probe_default();
+        probe.at = Some(Instant::now());
+        ui.local_mut("lock_daemon_probe", DaemonProbe::default, |s| *s = probe.clone());
+    }
+    // 仅「运行中且已锁定」展示入口（已解锁的接管由启动流程负责）。
+    if !matches!(&probe.status, Some(status) if status.locked) {
+        return;
+    }
+
+    let border = ui.theme().border;
+    let mut pw: String = ui.local_mut("lock_daemon_pw", String::new, |s| s.clone());
+    let mut want_unlock = false;
+    ui.container(Style::column().w_fill().gap(8).pt(6)).children(|ui| {
+        // 1px 分割线。
+        ui.container(Style::row().h(1).w_fill().bg(border)).children(|_| {});
+        ui.text("检测到后台服务 keyvaultd（已锁定）——可不解锁本地库，直接进入服务模式：")
+            .text_sm()
+            .muted()
+            .line_clamp(2);
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut pw)
+                .placeholder("主密码（解锁后台服务）")
+                .password()
+                .revealable()
+                .mono()
+                .w_fill();
+            if ui
+                .button("解锁后台服务并进入")
+                .outline()
+                .small()
+                .icon(IconName::Server)
+                .disabled(pw.is_empty())
+                .clicked()
+            {
+                want_unlock = true;
+            }
+        });
+    });
+    let password = pw.clone();
+    ui.local_mut("lock_daemon_pw", String::new, |s| *s = pw);
+    if !want_unlock {
+        return;
+    }
+    // 新连接：unlock → status → activate 进入服务代理视图。
+    match DaemonClient::connect(&daemon_client::default_socket_path())
+        .and_then(|mut c| c.unlock(&password).map(|_| c))
+        .and_then(|mut c| c.status())
+    {
+        Ok(status) => {
+            crate::views::daemon_vault::activate(status);
+            ui.local_mut("lock_daemon_pw", String::new, |s| s.clear());
+            app.toast_ok(
+                "已进入服务代理模式",
+                "本窗口未解密本地库；全部数据经 keyvaultd 现取",
+            );
+        }
+        Err(e) => app.toast_err("解锁服务失败", e),
+    }
 }
 
 /// zxcvbn 密码强度条（canvas 按百分比填充）+ 等级词。

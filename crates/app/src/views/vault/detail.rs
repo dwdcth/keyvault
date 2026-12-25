@@ -59,6 +59,10 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         super::attachments::render(app, ui);
         // Passkeys 区块（Wave 7：与本条目 URL 域名匹配的 WebAuthn 凭据）。
         super::passkeys::render(app, ui, &d.url);
+        // `.env` 导入 / 导出区块（Wave 7.5：仅环境变量条目）。
+        if matches!(&d.kind, KindView::Env { .. }) {
+            super::env_io::render(app, ui, &d.id);
+        }
     });
 }
 

@@ -19,6 +19,7 @@ use crate::theme::{empty_state, fmt_rel_time, stat_card};
 mod attachments;
 mod bulk;
 mod detail;
+mod env_io;
 mod passkeys;
 
 /// 类型过滤候选（含「全部」）。

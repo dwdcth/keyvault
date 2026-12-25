@@ -1,14 +1,21 @@
-//! 设置页「开发者工具」节：SSH Agent / GPG 工具卡片（Wave 2）。
+//! 设置页「开发者工具」节：SSH Agent / GPG 工具卡片（Wave 2；Wave 7.5
+//! Track B 增加工作模式选择器与 Push 模式表单，GPG 卡片委托
+//! `settings_gpg.rs`）。
 //!
 //! 从 `settings.rs::render` 末尾一行挂载；本文件独立维护，不撑爆 settings.rs。
 //! 交互模型：
-//! - 启用开关 changed 即启停守护进程并立即持久化（与浏览器集成卡同款，
-//!   监听生命周期必须与开关一致，不走页头「保存设置」草稿流）；
-//! - Socket 路径编辑后点「应用并重启监听」生效（路径输入不做每键保存）；
-//! - `export SSH_AUTH_SOCK=…` 一键复制走剪贴板自动清空倒计时；
-//! - 「签名需确认」changed 即持久化，`ssh_agent_ui::poll` 每帧同步进服务共享开关。
+//! - 工作模式选择器 changed 即「停旧（按旧模式）→ 持久化 → 起新」
+//!   （监听 / 推送两套生命周期互斥，不走页头「保存设置」草稿流）；
+//! - 启用开关 changed 即启停并立即持久化（监听生命周期必须与开关一致）；
+//! - Listen 模式：Socket 路径编辑后点「应用并重启监听」生效；
+//!   `export SSH_AUTH_SOCK=…` 一键复制走剪贴板自动清空倒计时；
+//! - Push 模式：目标管道/Socket 输入框（空 = `default_push_socket()`，
+//!   改动即被内容指纹捕捉自动重同步）+「立即同步」手动重试按钮；
+//! - 「签名需确认」仅 Listen 模式有意义（Push 模式下签名由系统 Agent
+//!   策略控制），changed 即持久化，`ssh_agent_ui::poll` 每帧同步进服务共享开关。
 
 use cpui::{IconName, Style, Tone, Ui};
+use keyvault_core::config::SshAgentMode;
 
 use crate::app::KeyVaultApp;
 use crate::theme::card_style;
@@ -27,25 +34,65 @@ const SSH_SOCKET_PLACEHOLDER: &str = "留空使用 $XDG_RUNTIME_DIR/keyvault-ssh
 #[cfg(windows)]
 const SSH_SOCKET_PLACEHOLDER: &str = r"留空使用 \\.\pipe\keyvault-ssh-agent_<USERNAME>";
 
+/// Push 模式目标输入框 placeholder（平台分支）。
+#[cfg(not(windows))]
+const PUSH_SOCKET_PLACEHOLDER: &str = "留空使用系统默认（$SSH_AUTH_SOCK）";
+/// Windows：系统 OpenSSH Agent 管道。
+#[cfg(windows)]
+const PUSH_SOCKET_PLACEHOLDER: &str = r"留空使用 \\.\pipe\openssh-ssh-agent";
+
 /// 渲染「开发者工具」卡片（settings.rs 挂载）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_ssh_agent(app, ui);
     render_gpg_tools(app, ui);
 }
 
-/// SSH Agent 卡片：开关 / Socket 路径 / export 复制 / 密钥数徽章 / 签名确认。
+/// SSH Agent 卡片：工作模式 / 开关 / （模式分支）监听或推送表单。
 fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
+    let push_mode = app.cfg.ssh_agent.mode == SshAgentMode::Push;
     let mut apply_socket = false;
+    let mut sync_now = false;
     ui.container(card).children(|ui| {
         ui.heading("SSH Agent");
         ui.text(SSH_CHANNEL_DESC).text_sm().muted();
 
+        // 工作模式选择器：changed 即「停旧 → 持久化 → 起新」
+        // （stop/start 按**切换前**的 cfg.mode 分派，先停再改，防串台）。
+        let mut mode_val = match app.cfg.ssh_agent.mode {
+            SshAgentMode::Listen => "listen".to_owned(),
+            SshAgentMode::Push => "push".to_owned(),
+        };
+        let mode_options = [
+            ("listen".to_owned(), "独立监听（支持每次签名弹窗）"),
+            ("push".to_owned(), "推送到系统 OpenSSH Agent（免设 SSH_AUTH_SOCK）"),
+        ];
+        form_row(ui, "工作模式", |ui| {
+            if ui.select(&mut mode_val, &mode_options).w_fill().changed() {
+                let new_mode = if mode_val == "push" {
+                    SshAgentMode::Push
+                } else {
+                    SshAgentMode::Listen
+                };
+                if new_mode != app.cfg.ssh_agent.mode {
+                    crate::ssh_agent_ui::stop(app); // 按旧模式停（含 Push 逐钥移除）
+                    app.cfg.ssh_agent.mode = new_mode;
+                    app.save_cfg();
+                    if app.cfg.ssh_agent.enabled {
+                        crate::ssh_agent_ui::start(app); // 按新模式起
+                    }
+                }
+            }
+        });
+
         // 启用开关：changed 即启停 + 持久化。
         form_row(ui, "守护进程", |ui| {
             if ui
-                .switch(&mut app.cfg.ssh_agent.enabled, "启用 SSH Agent")
+                .switch(
+                    &mut app.cfg.ssh_agent.enabled,
+                    if push_mode { "启用密钥推送" } else { "启用 SSH Agent" },
+                )
                 .changed()
             {
                 if app.cfg.ssh_agent.enabled {
@@ -57,84 +104,14 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
-        // 监听状态徽章 + 实际（或预览）socket 路径。
-        let socket_disp: String = if app.ssh_agent.socket_path.is_empty() {
-            keyvault_ssh_agent::resolve_socket_path(&app.cfg.ssh_agent.socket_path)
-                .display()
-                .to_string()
+        if push_mode {
+            render_push_form(app, ui, &mut sync_now);
         } else {
-            app.ssh_agent.socket_path.clone()
-        };
-        form_row(ui, "监听状态", |ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                match app.ssh_agent.status.as_deref() {
-                    Some("监听中") => {
-                        ui.badge("监听中").success();
-                    }
-                    Some(detail) => {
-                        ui.badge(detail).danger();
-                    }
-                    None => {
-                        ui.badge("未启动").tone(Tone::Neutral);
-                    }
-                }
-                // 已加载密钥数徽章。
-                ui.badge(format!("{} 把密钥", app.ssh_agent.loaded_keys));
-                ui.text(&socket_disp).text_sm().mono().truncate().w_fill();
-            });
-        });
-
-        // Socket 路径编辑 + 应用重启。
-        form_row(ui, "Socket 路径", |ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text_input(&mut app.cfg.ssh_agent.socket_path)
-                    .placeholder(SSH_SOCKET_PLACEHOLDER)
-                    .w_fill()
-                    .mono();
-                if ui.button("应用并重启监听").outline().small().clicked() {
-                    apply_socket = true;
-                }
-            });
-        });
-
-        // export SSH_AUTH_SOCK 一键复制（走剪贴板自动清空倒计时）。
-        form_row(ui, "环境变量", |ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text(format!("export SSH_AUTH_SOCK={socket_disp}"))
-                    .text_sm()
-                    .mono()
-                    .truncate()
-                    .w_fill();
-                if ui
-                    .button("复制 export")
-                    .outline()
-                    .small()
-                    .icon(IconName::Copy)
-                    .clicked()
-                {
-                    app.copy_secret(
-                        &format!("export SSH_AUTH_SOCK={socket_disp}"),
-                        "SSH_AUTH_SOCK 导出语句",
-                    );
-                }
-            });
-        });
-
-        // 每次签名需桌面确认。
-        form_row(ui, "签名审批", |ui| {
-            if ui
-                .switch(
-                    &mut app.cfg.ssh_agent.require_confirm,
-                    "每次签名需弹窗确认（30 秒未决策自动拒绝）",
-                )
-                .changed()
-            {
-                app.save_cfg();
-            }
-        });
+            render_listen_form(app, ui, &mut apply_socket);
+        }
     });
 
-    // 路径应用：保存配置 + 重启监听（开着才重启；关着只存配置）。
+    // Listen：路径应用 = 保存配置 + 重启监听（开着才重启；关着只存配置）。
     if apply_socket {
         app.save_cfg();
         if app.cfg.ssh_agent.enabled {
@@ -142,28 +119,153 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             crate::ssh_agent_ui::start(app);
         }
     }
+    // Push：「立即同步」= 保存目标配置 + 手动触发一次推送（也是失败后的重试入口）。
+    if sync_now {
+        app.save_cfg();
+        crate::ssh_agent_ui::request_push_sync();
+    }
 }
 
-/// GPG 工具卡片：OpenPGP 能力说明（rPGP 纯 Rust 引擎，无系统 gpg 依赖）。
-fn render_gpg_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let _ = app;
-    let t = ui.theme();
-    let card = card_style(&t);
-    ui.container(card).children(|ui| {
-        ui.heading("GPG 工具");
+/// Listen 模式表单：监听状态徽章 / Socket 路径 / export 复制 / 签名审批。
+fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut bool) {
+    // 监听状态徽章 + 实际（或预览）socket 路径。
+    let socket_disp: String = if app.ssh_agent.socket_path.is_empty() {
+        keyvault_ssh_agent::resolve_socket_path(&app.cfg.ssh_agent.socket_path)
+            .display()
+            .to_string()
+    } else {
+        app.ssh_agent.socket_path.clone()
+    };
+    form_row(ui, "监听状态", |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("OpenPGP 引擎").text_sm().muted();
-            ui.badge("rPGP · 纯 Rust").success();
+            match app.ssh_agent.status.as_deref() {
+                Some("监听中") => {
+                    ui.badge("监听中").success();
+                }
+                Some(detail) => {
+                    ui.badge(detail).danger();
+                }
+                None => {
+                    ui.badge("未启动").tone(Tone::Neutral);
+                }
+            }
+            // 已加载密钥数徽章。
+            ui.badge(format!("{} 把密钥", app.ssh_agent.loaded_keys));
+            ui.text(&socket_disp).text_sm().mono().truncate().w_fill();
         });
-        ui.text(
-            "内置 Ed25519 / Curve25519 密钥生成、ASCII Armor 导入导出、指纹计算、\
-             文本签名验签与加解密（keyvault-gpg-tools，rPGP 纯 Rust 引擎，不依赖\
-             系统 gpg / gpgme）；已通过 keyvault-cli gpg 提供命令行入口\
-             （keygen / fingerprint / sign / verify / encrypt / decrypt）。",
-        )
-        .text_sm()
-        .muted();
     });
+
+    // Socket 路径编辑 + 应用重启。
+    form_row(ui, "Socket 路径", |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.cfg.ssh_agent.socket_path)
+                .placeholder(SSH_SOCKET_PLACEHOLDER)
+                .w_fill()
+                .mono();
+            if ui.button("应用并重启监听").outline().small().clicked() {
+                *apply_socket = true;
+            }
+        });
+    });
+
+    // export SSH_AUTH_SOCK 一键复制（走剪贴板自动清空倒计时）。
+    form_row(ui, "环境变量", |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(format!("export SSH_AUTH_SOCK={socket_disp}"))
+                .text_sm()
+                .mono()
+                .truncate()
+                .w_fill();
+            if ui
+                .button("复制 export")
+                .outline()
+                .small()
+                .icon(IconName::Copy)
+                .clicked()
+            {
+                app.copy_secret(
+                    &format!("export SSH_AUTH_SOCK={socket_disp}"),
+                    "SSH_AUTH_SOCK 导出语句",
+                );
+            }
+        });
+    });
+
+    // 每次签名需桌面确认。
+    form_row(ui, "签名审批", |ui| {
+        if ui
+            .switch(
+                &mut app.cfg.ssh_agent.require_confirm,
+                "每次签名需弹窗确认（30 秒未决策自动拒绝）",
+            )
+            .changed()
+        {
+            app.save_cfg();
+        }
+    });
+}
+
+/// Push 模式表单：同步状态徽章 / 目标 Agent 输入 + 立即同步 / 策略注脚。
+fn render_push_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sync_now: &mut bool) {
+    // 解析后的推送目标（未配置时给出提示文案）。
+    let target = keyvault_ssh_agent::resolve_push_socket(&app.cfg.ssh_agent.push_socket);
+    let target_disp = if target.as_os_str().is_empty() {
+        "（未配置：请设置 $SSH_AUTH_SOCK 或填写下方路径）".to_owned()
+    } else {
+        target.display().to_string()
+    };
+
+    // 同步状态徽章（后台线程回写的文案）+ 已推送密钥数。
+    form_row(ui, "同步状态", |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            match app.ssh_agent.status.as_deref() {
+                Some(text) if !text.contains("失败") && !text.contains("未配置") => {
+                    ui.badge(text).success();
+                }
+                Some(text) => {
+                    ui.badge(text).danger();
+                }
+                None => {
+                    ui.badge("待同步").tone(Tone::Neutral);
+                }
+            }
+            ui.badge(format!("{} 把密钥", app.ssh_agent.loaded_keys));
+            ui.text(&target_disp).text_sm().mono().truncate().w_fill();
+        });
+    });
+
+    // 目标系统管道 / Socket 输入（空 = 平台默认）+「立即同步」。
+    form_row(ui, "目标 Agent", |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.cfg.ssh_agent.push_socket)
+                .placeholder(PUSH_SOCKET_PLACEHOLDER)
+                .w_fill()
+                .mono();
+            if ui
+                .button("立即同步")
+                .outline()
+                .small()
+                .icon(IconName::Sync)
+                .clicked()
+            {
+                *sync_now = true;
+            }
+        });
+    });
+
+    // 推送模式策略注脚（免设 SSH_AUTH_SOCK 的代价：确认策略不在本应用）。
+    ui.text(
+        "推送模式下签名确认由系统 Agent 策略控制（不支持本应用弹窗确认）；\
+         锁定 / 停用 / 退出时将自动从系统 Agent 逐钥移除已推送密钥\
+         （不影响您自己加载的其他密钥）。",
+    )
+    .text_sm()
+    .muted();
+}
+
+/// GPG 工具卡片（Wave 7.5 Track A 实装，此处一行委托挂载）。
+fn render_gpg_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    super::settings_gpg::render(app, ui);
 }
 
 /// 表单行：固定宽 156 标签列 + 填充控件区（与 settings.rs 同款布局约定）。

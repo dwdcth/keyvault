@@ -3,8 +3,16 @@
 //! 职责边界：
 //! - 本文件持 UI 状态（`app.ssh_agent`）与 start / stop / poll / on_event 生命周期；
 //! - 守护进程本体在 `keyvault-ssh-agent` crate（快照 + SignApproval 可插拔审批）；
-//! - 设置卡片在 `views/settings_dev.rs`（主代理），审批弹窗在 `views/modals_ssh.rs`；
+//! - 设置卡片在 `views/settings_dev.rs`，审批弹窗在 `views/modals_ssh.rs`；
 //! - 服务事件（状态变化 / 签名审批请求）经 `UiBus::SshAgent` 消息驱动（保证唤醒重绘）。
+//!
+//! **工作模式（`cfg.ssh_agent.mode`，Wave 7.5）**：
+//! - `Listen`（默认）：本地 `serve()` 常驻监听，支持每次签名弹窗审批（原行为不变）；
+//! - `Push`：不起本地服务，把保险库 Ed25519 密钥**增量推送**到已有系统
+//!   Agent（Windows `\\.\pipe\openssh-ssh-agent` / Unix `$SSH_AUTH_SOCK`）；
+//!   同步在短生命周期后台线程执行（防阻塞 UI），基线公钥记录在本模块
+//!   `static Mutex`，锁定 / 停用 / 退出时逐钥精确移除（**严禁全清**）。
+//!   推送模式下签名确认由系统 Agent 策略控制，本应用不弹窗。
 //!
 //! **冻结契约（保持公共字段与四函数签名；私有实现自由）：**
 //! - 公共字段：`status` / `socket_path` / `loaded_keys` / `pending_sign`
@@ -16,10 +24,12 @@
 //!   require_confirm 同步进服务共享 AtomicBool；
 //! - `on_event(app, event)`：Status → 状态文案 + 徽章刷新；SignRequested → 弹窗置位。
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
+use keyvault_core::config::SshAgentMode;
 use keyvault_core::model::ItemKind;
 use keyvault_ssh_agent::{AgentHandle, KeySnapshot, SshKeyEntry, SignApproval, SignRequestInfo};
 
@@ -82,8 +92,123 @@ impl SignApproval for UiApproval {
     }
 }
 
-/// 启动 SSH Agent 守护进程（配置开启时 / 设置页开关打开时调用；幂等）。
+// ===== Push 模块级共享态（后台同步线程 ↔ UI 线程；零改动 app.rs）=====
+// UI 状态本体（SshAgentUiState）不属于本线程独占——后台线程无法直接写，
+// 故经模块级 static 承载：tracked 基线 / 上次同步指纹 / 状态文案，
+// poll 每帧回读进 app.ssh_agent（try_lock，绝不卡 UI 帧）。
+
+/// 推送基线公钥类型（ssh-key 0.6，经 keyvault-ssh-agent 门面重导出）。
+type PushKey = keyvault_ssh_agent::ssh_key::PublicKey;
+
+/// Push 模式共享态。
+struct PushShared {
+    /// 本应用已推入系统 Agent 的公钥记录（逐钥精确移除的依据；**严禁全清**）。
+    tracked: Vec<PushKey>,
+    /// 上次**发起**同步时的内容指纹（`u64::MAX` = 从未同步；失败也置位，
+    /// 防每帧重试风暴——重试经「立即同步」手动触发）。
+    last_synced: u64,
+    /// 后台线程回写的状态文案（poll 回读进 `app.ssh_agent.status`）。
+    status: Option<String>,
+}
+
+/// Push 模式共享单例（Mutex 中毒按取回内部数据恢复——推送不值得拖垮 UI）。
+static PUSH_SHARED: Mutex<PushShared> = Mutex::new(PushShared {
+    tracked: Vec::new(),
+    last_synced: u64::MAX,
+    status: None,
+});
+/// 是否有同步线程在途（防每帧重复开线程）。
+static PUSH_INFLIGHT: AtomicBool = AtomicBool::new(false);
+/// 手动触发标记（设置页「立即同步」按钮置位；poll 消费）。
+static PUSH_FORCE: AtomicBool = AtomicBool::new(false);
+
+/// 取 Push 共享态锁（中毒恢复，惯用法同 service.rs `read_snapshot`）。
+fn lock_push() -> MutexGuard<'static, PushShared> {
+    PUSH_SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 是否处于 Push 工作模式。
+fn is_push_mode(app: &KeyVaultApp) -> bool {
+    app.cfg.ssh_agent.mode == SshAgentMode::Push
+}
+
+/// 推送内容指纹 = 条目内容指纹 + 目标 socket（任一变化都应重新同步）。
+fn push_fingerprint(entries_fp: u64, socket: &std::path::Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    entries_fp.hash(&mut hasher);
+    socket.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 连接失败的追加提示（Windows：系统 ssh-agent 服务常未默认启动）。
+fn push_hint() -> &'static str {
+    if cfg!(windows) {
+        "（请确认系统 ssh-agent 服务已启动）"
+    } else {
+        ""
+    }
+}
+
+/// 「立即同步」按钮入口：置手动触发标记，poll 下一帧发起推送。
+pub fn request_push_sync() {
+    PUSH_FORCE.store(true, Ordering::Release);
+}
+
+/// 启动 SSH Agent（配置开启时 / 设置页开关打开时调用；幂等）。
+/// 按工作模式分派：Listen 起本地服务；Push 仅置状态与同步基线。
 pub fn start(app: &mut KeyVaultApp) {
+    if is_push_mode(app) {
+        start_push(app);
+    } else {
+        start_listen(app);
+    }
+}
+
+/// 停止 SSH Agent（开关关闭 / 模式切换 / 退出时调用；幂等）。
+/// Push 模式：同步逐个移除已推入密钥（有界，连接失败快速返回）。
+pub fn stop(app: &mut KeyVaultApp) {
+    if is_push_mode(app) {
+        stop_push(app);
+    } else {
+        stop_listen(app);
+    }
+}
+
+/// Push 模式启动：无常驻服务线程，仅置目标显示并复位同步基线，
+/// 实际推送由 `poll` 下一帧检测「从未同步」后调度。
+fn start_push(app: &mut KeyVaultApp) {
+    app.ssh_agent.socket_path = keyvault_ssh_agent::resolve_push_socket(&app.cfg.ssh_agent.push_socket)
+        .display()
+        .to_string();
+    app.ssh_agent.status = None;
+    app.ssh_agent.loaded_keys = 0;
+    lock_push().last_synced = u64::MAX; // 从未同步 → 触发首次全量推送
+}
+
+/// Push 模式停止：逐钥移除已推入密钥（**严禁 remove_all_identities**，
+/// 系统 Agent 里用户自己的其他密钥绝不能动）。
+fn stop_push(app: &mut KeyVaultApp) {
+    let socket = keyvault_ssh_agent::resolve_push_socket(&app.cfg.ssh_agent.push_socket);
+    let mut shared = lock_push();
+    if shared.tracked.is_empty() {
+        shared.status = Some("推送已停止".to_owned());
+    } else {
+        match keyvault_ssh_agent::remove_tracked(&socket, &mut shared.tracked) {
+            Ok(n) => shared.status = Some(format!("已从系统 Agent 移除 {n} 把密钥")),
+            Err(e) => shared.status = Some(format!(
+                "移除失败（密钥可能残留在系统 Agent 中）：{e}{}",
+                push_hint()
+            )),
+        }
+    }
+    shared.last_synced = u64::MAX; // 再次启用时重新全量同步
+    app.ssh_agent.status = shared.status.clone();
+    app.ssh_agent.loaded_keys = shared.tracked.len();
+}
+
+/// Listen 模式启动（原 start 主体，行为不变）。
+fn start_listen(app: &mut KeyVaultApp) {
     // 幂等：已在运行（句柄存活）→ 忽略重复 start。
     if let Some(handle) = &app.ssh_agent.server
         && !handle.is_finished() {
@@ -122,8 +247,8 @@ pub fn start(app: &mut KeyVaultApp) {
     app.ssh_agent.status = None;
 }
 
-/// 停止 SSH Agent 守护进程（开关关闭 / 退出时调用；幂等）。
-pub fn stop(app: &mut KeyVaultApp) {
+/// Listen 模式停止（原 stop 主体，行为不变）。
+fn stop_listen(app: &mut KeyVaultApp) {
     // 先丢弃待审批：reply Sender drop → 服务侧阻塞中的 approve 立即返回
     // 拒绝，避免句柄 join 等待审批超时。
     app.ssh_agent.pending_sign = None;
@@ -149,6 +274,11 @@ pub fn poll(app: &mut KeyVaultApp) {
         }
         return;
     }
+    // Push 模式分支：状态回读 + 增量同步调度（Listen 逻辑全不走）。
+    if is_push_mode(app) {
+        poll_push(app);
+        return;
+    }
     // ② 锁定↔解锁迁移或 SSH 条目内容变化（数量 / 注释 / 密钥材料长度等，
     //    经轻量指纹检测——原「条目数变化」检测对"数量不变、内容已变"的
     //    原地编辑不敏感）→ 重刷快照（锁定 → 清空为 0 条）。
@@ -164,6 +294,92 @@ pub fn poll(app: &mut KeyVaultApp) {
     // ③ require_confirm 同步进服务共享开关（运行中每帧生效）。
     if let Some(flag) = &app.ssh_agent.require_flag {
         flag.store(app.cfg.ssh_agent.require_confirm, Ordering::Relaxed);
+    }
+}
+
+/// Push 模式每帧调度：回读后台状态 → 变化 / 手动触发时后台线程增量同步。
+fn poll_push(app: &mut KeyVaultApp) {
+    // 回读后台线程结果（try_lock：同步进行中宁可跳过本帧也不卡 UI）。
+    if let Ok(shared) = PUSH_SHARED.try_lock() {
+        app.ssh_agent.status = shared.status.clone();
+        app.ssh_agent.loaded_keys = shared.tracked.len();
+        drop(shared);
+    }
+    if !app.cfg.ssh_agent.enabled {
+        return;
+    }
+    // 目标未配置（Unix 无 $SSH_AUTH_SOCK 且未手填）→ 配置提示，不空跑连接。
+    let socket = keyvault_ssh_agent::resolve_push_socket(&app.cfg.ssh_agent.push_socket);
+    if socket.as_os_str().is_empty() {
+        let mut shared = lock_push();
+        shared.status =
+            Some("未配置推送目标：请设置 $SSH_AUTH_SOCK 或填写系统 Agent socket 路径".to_owned());
+        app.ssh_agent.status = shared.status.clone();
+        return;
+    }
+    let fp = push_fingerprint(app.ssh_agent.key_fp, &socket);
+    let force = PUSH_FORCE.swap(false, Ordering::AcqRel);
+    let need = {
+        let mut shared = lock_push();
+        let need = force || shared.last_synced != fp;
+        if need {
+            // 先占位（失败也置位）：防连接失败后每帧重试风暴；手动重试走 FORCE。
+            shared.last_synced = fp;
+        }
+        need
+    };
+    if need && !PUSH_INFLIGHT.load(Ordering::Acquire) {
+        // 锁定 → 空集（等效全部移除）；解锁 / 条目变化 → 当前全集。
+        let entries = if app.locked {
+            Vec::new()
+        } else {
+            collect_entries(app)
+        };
+        spawn_push_sync(socket, entries, fp);
+    }
+}
+
+/// 起后台线程执行一次增量推送（短生命周期，完成即退出；不常驻）。
+/// tracked 基线在 PUSH_SHARED 内由 push_keys 原地更新（锁内同步，天然串行）。
+fn spawn_push_sync(socket: PathBuf, entries: Vec<SshKeyEntry>, fp: u64) {
+    if PUSH_INFLIGHT.swap(true, Ordering::AcqRel) {
+        return; // 已有同步在途：其完成后指纹对比会自动补拍最新状态
+    }
+    let spawned = std::thread::Builder::new()
+        .name("keyvault-ssh-push".to_owned())
+        .spawn(move || {
+            // 持锁执行（IO 有界：连接快速失败 + 少量协议往返），
+            // 与 stop_push 的移除天然互斥，tracked 无并发写。
+            let result = {
+                let mut shared = lock_push();
+                keyvault_ssh_agent::push_keys(&socket, &entries, &mut shared.tracked)
+            };
+            let mut shared = lock_push();
+            match result {
+                Ok(added) => {
+                    shared.last_synced = fp;
+                    shared.status = Some(if entries.is_empty() {
+                        "已从系统 Agent 移除全部已推送密钥".to_owned()
+                    } else if added == 0 {
+                        format!("系统 Agent 密钥已是最新（共 {} 把）", shared.tracked.len())
+                    } else {
+                        format!(
+                            "已推送 {added} 把密钥到系统 Agent（共 {} 把）",
+                            shared.tracked.len()
+                        )
+                    });
+                }
+                Err(e) => {
+                    // last_synced 已在调度时占位，这里不再回退（防重试风暴）。
+                    shared.status = Some(format!("推送失败：{e}{}", push_hint()));
+                }
+            }
+            drop(shared);
+            PUSH_INFLIGHT.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        // 线程创建失败：复位在途标志，别把推送能力永久卡死。
+        PUSH_INFLIGHT.store(false, Ordering::Release);
     }
 }
 
@@ -238,11 +454,9 @@ fn ssh_key_items(app: &KeyVaultApp) -> Vec<&keyvault_core::model::VaultItem> {
         .collect()
 }
 
-/// 重刷服务侧密钥快照：锁定 → 清空；解锁 → 全量重建（含指纹兜底计算）。
-fn refresh_snapshot(app: &mut KeyVaultApp) {
-    let Some(snapshot) = app.ssh_agent.snapshot.clone() else {
-        return;
-    };
+/// 收集保险库内全部 SSH 密钥条目（Listen 快照与 Push 推送共用；
+/// 锁定 → 空；含旧数据缺失指纹的现场兜底计算）。
+fn collect_entries(app: &KeyVaultApp) -> Vec<SshKeyEntry> {
     let mut entries = Vec::new();
     for item in ssh_key_items(app) {
         let ItemKind::SshKey(data) = &item.kind else {
@@ -265,6 +479,15 @@ fn refresh_snapshot(app: &mut KeyVaultApp) {
             fingerprint,
         });
     }
+    entries
+}
+
+/// 重刷服务侧密钥快照：锁定 → 清空；解锁 → 全量重建（含指纹兜底计算）。
+fn refresh_snapshot(app: &mut KeyVaultApp) {
+    let Some(snapshot) = app.ssh_agent.snapshot.clone() else {
+        return;
+    };
+    let entries = collect_entries(app);
     let count = entries.len();
     if let Ok(mut guard) = snapshot.write() {
         *guard = entries;
