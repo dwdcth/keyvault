@@ -701,6 +701,7 @@ pub fn render_tag_suggest(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .map(|v| {
             v.items
                 .iter()
+                .filter(|i| !i.deleted)
                 .flat_map(|i| i.tags.iter().cloned())
                 .collect::<BTreeSet<_>>()
         })
@@ -713,22 +714,30 @@ pub fn render_tag_suggest(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if suggestions.is_empty() {
         return;
     }
-    ui.flow().gap(6).children(|ui| {
-        let mut picked: Option<String> = None;
-        for tag in &suggestions {
-            ui.key(("tag_suggest", tag.as_str()), |ui| {
-                if ui.button(tag.as_str()).ghost().small().clicked() {
-                    picked = Some(tag.clone());
-                }
-            });
-        }
-        if let Some(tag) = picked {
-            let draft = &mut app.edit_draft.tags;
-            let sep = if draft.trim_end().is_empty() { "" } else { ", " };
-            draft.push_str(sep);
-            draft.push_str(&tag);
-        }
+    let mut picked: Option<String> = None;
+    super::modals::label_row(ui, "常用标签", |ui| {
+        ui.flow().gap(6).children(|ui| {
+            for tag in &suggestions {
+                ui.key(("tag_suggest", tag.as_str()), |ui| {
+                    if ui
+                        .button(format!("+ {tag}"))
+                        .outline()
+                        .small()
+                        .tooltip("点击追加已有标签")
+                        .clicked()
+                    {
+                        picked = Some(tag.clone());
+                    }
+                });
+            }
+        });
     });
+    if let Some(tag) = picked {
+        let draft = &mut app.edit_draft.tags;
+        let sep = if draft.trim_end().is_empty() { "" } else { ", " };
+        draft.push_str(sep);
+        draft.push_str(&tag);
+    }
 }
 
 #[cfg(test)]
