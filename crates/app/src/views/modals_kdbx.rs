@@ -50,6 +50,30 @@ static EXPORT_BUSY: AtomicBool = AtomicBool::new(false);
 /// 加密备份导出在途标志（busy 门控；`BackupExported` 到达时复位）。
 static BACKUP_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// 锁屏后需在下帧关闭残留对话框的标志（`clear_on_lock` 置位）。
+static CLEAR_DIALOGS: AtomicBool = AtomicBool::new(false);
+
+/// 锁定清理钩子（`app_security::lock_now` 调用）：清空草稿口令与备份路径，
+/// 并在下帧关闭残留的导出 / 备份弹窗，避免解锁后自动重开或残留口令。
+pub fn clear_on_lock() {
+    if let Some(mut draft) = lock_draft().take() {
+        draft.password.clear();
+    }
+    *lock_backup_path() = None;
+    CLEAR_DIALOGS.store(true, Ordering::Release);
+}
+
+/// 导出 / 备份口令统一校验：拒绝空 / 全空白以及首尾空白字符。
+fn validate_export_password(pw: &str) -> Result<(), &'static str> {
+    if pw.trim().is_empty() {
+        Err("口令必填：不能留空或仅含空白字符。")
+    } else if pw != pw.trim() {
+        Err("口令不能包含首尾空白字符，请检查后重试。")
+    } else {
+        Ok(())
+    }
+}
+
 /// `AppMsg::KdbxOpDone` 到达时复位导出 busy（app_run.rs 调用）。
 pub fn on_kdbx_op_done() {
     EXPORT_BUSY.store(false, Ordering::Release);
@@ -77,6 +101,14 @@ pub fn request_export(account_id: &str, account_label: &str) {
 
 /// 弹窗渲染（`modals.rs::render_all` 每帧无条件调用；无草稿时只做对话框轮询）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    if CLEAR_DIALOGS.swap(false, Ordering::AcqRel) {
+        if lock_draft().is_none() && ui.is_dialog_open("kdbx_export") {
+            ui.close_dialog("kdbx_export");
+        }
+        if !app.modal_export_open && ui.is_dialog_open("export_backup") {
+            ui.close_dialog("export_backup");
+        }
+    }
     render_export(app, ui);
     render_backup(app, ui);
 }
@@ -152,15 +184,14 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .response()
                     .submitted();
             });
-            if draft.password.is_empty() {
-                ui.alert("口令必填：.kdbx4 需要加密口令保护，空口令不导出。")
-                    .warning();
+            let pw_check = validate_export_password(&draft.password);
+            if let Err(msg) = pw_check {
+                ui.alert(msg).warning();
             }
 
             // 底部操作行（busy 门控：导出在途时禁用，防重复触发）。
-            let pw_ready = !draft.password.trim().is_empty();
             let busy = EXPORT_BUSY.load(Ordering::Acquire);
-            let can_go = draft.path.is_some() && pw_ready && !busy;
+            let can_go = draft.path.is_some() && pw_check.is_ok() && !busy;
             let mut cancel = false;
             let mut go = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -192,8 +223,18 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 if EXPORT_BUSY.swap(true, Ordering::AcqRel) {
                     return; // 已有导出在途（按钮门控下的纯防御）。
                 }
-                let password = draft.password.trim().to_owned();
-                let vault = app.vault.clone();
+                let password = draft.password.clone();
+                // 仅克隆目标账户条目与文件夹（不克隆其他账户、sends、passkeys 与 sync_state）。
+                let vault = app.vault.as_ref().map(|v| keyvault_core::model::Vault {
+                    items: v
+                        .items
+                        .iter()
+                        .filter(|item| item.account_id == draft.account_id)
+                        .cloned()
+                        .collect(),
+                    folders: v.folders.clone(),
+                    ..Default::default()
+                });
                 let account_id = draft.account_id.clone();
                 let account_label = draft.account_label.clone();
                 close = true;
@@ -285,7 +326,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.dialog("export_backup")
         .title("创建加密备份")
         .children(|ui| {
-            ui.text("备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。")
+            ui.text("备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。备份包含完整保险库数据（含已记住的 Bitwarden 登录密码），请妥善保管备份口令。")
                 .text_sm()
                 .muted();
             let mut submitted = false;
@@ -330,8 +371,12 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             });
 
-            let pw_empty = app.modal_export_password.is_empty();
+            let pw_check = validate_export_password(&app.modal_export_password);
+            if let Err(msg) = pw_check {
+                ui.alert(msg).warning();
+            }
             let busy = BACKUP_BUSY.load(Ordering::Acquire);
+            let can_go = pw_check.is_ok() && !busy;
             let mut cancel = false;
             let mut go = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -341,10 +386,10 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .primary()
                     .small()
                     .icon(IconName::Lock)
-                    .disabled(pw_empty || busy)
+                    .disabled(!can_go)
                     .clicked();
             });
-            if submitted && !pw_empty && !busy {
+            if submitted && can_go {
                 go = true;
             }
 

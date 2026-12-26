@@ -3,8 +3,8 @@
 //!
 //! 契约（见 `lib.rs`）：[`load`] **永不失败**——文件不存在 / 不可读 / TOML
 //! 解析失败一律回退 [`AppConfig::default`]，保证应用总能启动（调用方拿到
-//! 的一定是可用配置）；[`save`] 先建父目录再直接 `fs::write`（配置文件小，
-//! 无原子写必要）。
+//! 的一定是可用配置）；非 `NotFound` 错误会尽力备份损坏文件为 `.bak` 并置位
+//! [`last_load_corrupt`]。[`save`] 经同目录临时文件 + `sync_all` + `rename` 原子写盘。
 //!
 //! 旧配置兼容：[`AppConfig`] / [`Hotkeys`] / [`ExternalTools`] 均为手写
 //! `Default` + 容器级 `#[serde(default)]`——旧版本配置缺字段时**逐字段从
@@ -12,11 +12,16 @@
 //! serde 默认忽略，向前兼容。
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+
+/// 最近一次 [`load`] 是否遭遇读取错误或 TOML 解析失败（`NotFound` 不置位）。
+static LAST_LOAD_CORRUPT: AtomicBool = AtomicBool::new(false);
 
 /// 主题模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -291,23 +296,37 @@ impl AppConfig {
 
     /// 记录一次成功打开 / 创建的保险库路径（置顶去重、上限 10 条）。
     pub fn record_recent_vault(&mut self, path: &Path) {
-        let s = path.to_string_lossy().trim().to_owned();
+        let s = path.to_string_lossy().into_owned();
         if s.is_empty() {
             return;
         }
+        let target_key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.last_vault_path = s.clone();
-        self.recent_vaults.retain(|p| p != &s);
+        self.recent_vaults.retain(|p| {
+            let existing_key = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            existing_key != target_key && p != &s
+        });
         self.recent_vaults.insert(0, s);
         self.recent_vaults.truncate(Self::MAX_RECENT_VAULTS);
     }
 
-    /// 启动时优先使用的保险库路径：上次路径存在则复用，否则回退 `fallback`。
+    /// 启动时优先使用的保险库路径：上次路径存在则复用；若 `last_vault_path`
+    /// 为空则依次尝试 `recent_vaults` 中首个存在的文件；其余回退 `fallback`。
     pub fn startup_vault_path(&self, fallback: PathBuf) -> PathBuf {
-        let last = self.last_vault_path.trim();
+        let last = &self.last_vault_path;
         if !last.is_empty() {
             let candidate = PathBuf::from(last);
             if candidate.is_file() {
                 return candidate;
+            }
+            return fallback;
+        }
+        for recent in &self.recent_vaults {
+            if !recent.is_empty() {
+                let candidate = PathBuf::from(recent);
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
         }
         fallback
@@ -392,32 +411,85 @@ fn config_home() -> PathBuf {
     )
 }
 
+/// 最近一次 [`load`] 是否因读取错误或 TOML 损坏而回退默认值。
+pub fn last_load_corrupt() -> bool {
+    LAST_LOAD_CORRUPT.load(Ordering::Relaxed)
+}
+
+/// 尽力将损坏的配置文件备份为同目录 `.bak` 副本。
+fn backup_corrupt_file(path: &Path) {
+    let Some(file_name) = path.file_name() else {
+        return;
+    };
+    let mut bak_name = file_name.to_os_string();
+    bak_name.push(".bak");
+    let bak_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(bak_name),
+        None => PathBuf::from(bak_name),
+    };
+    let _ = fs::copy(path, bak_path);
+}
+
 /// 加载配置：文件不存在 / 不可读 / TOML 解析失败一律回退默认值
 /// （契约：不返回 Result，坏配置不能阻止应用启动）。
 ///
-/// 缺字段由 serde 容器级 `#[serde(default)]` 从 [`AppConfig::default`]
-/// 逐字段补齐，不会失败。
+/// 区分 `NotFound`（正常首启，[`last_load_corrupt`] 为 `false`）与读取/解析错误
+/// （尽力备份为 `.bak`，[`last_load_corrupt`] 置为 `true`）。
 pub fn load(path: &Path) -> AppConfig {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        // 不存在 / 无权限 → 默认值（首启动的正常路径）。
-        Err(_) => return AppConfig::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            LAST_LOAD_CORRUPT.store(false, Ordering::Relaxed);
+            return AppConfig::default();
+        }
+        Err(_) => {
+            backup_corrupt_file(path);
+            LAST_LOAD_CORRUPT.store(true, Ordering::Relaxed);
+            return AppConfig::default();
+        }
     };
-    // 解析失败静默回退（本 crate 不引日志依赖；损坏的配置等价于没有配置）。
-    toml::from_str::<AppConfig>(&text).unwrap_or_default()
+    match toml::from_str::<AppConfig>(&text) {
+        Ok(cfg) => {
+            LAST_LOAD_CORRUPT.store(false, Ordering::Relaxed);
+            cfg
+        }
+        Err(_) => {
+            backup_corrupt_file(path);
+            LAST_LOAD_CORRUPT.store(true, Ordering::Relaxed);
+            AppConfig::default()
+        }
+    }
 }
 
-/// 保存配置：`toml::to_string_pretty` → 建父目录 → 直接写盘。
-///
-/// 配置文件极小且非敏感数据，不做 `.tmp` 原子写（保险库文件才需要）。
+/// 原子保存配置：`toml::to_string_pretty` → 建父目录 → 写同目录 `.tmp.<pid>`
+/// → `sync_all` → `rename` 覆盖目标文件（失败时尽力清理临时文件）。
 pub fn save(cfg: &AppConfig, path: &Path) -> Result<(), CoreError> {
     let text = toml::to_string_pretty(cfg)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)?;
     }
-    fs::write(path, text)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| CoreError::Format("配置路径缺少文件名".into()))?;
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -474,299 +546,8 @@ pub fn normalize_hotkey(raw: &str) -> Option<String> {
     Some(normalized.join("-"))
 }
 
+// 内联测试整体拆分至独立文件（行数红线；`#[path]` 挂载为
+// `config::tests`，`use super::*` 语义不变）。
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 与默认值不同的全字段自定义配置（往返测试用）。
-    fn example_config() -> AppConfig {
-        AppConfig {
-            theme: ThemeMode::Dark,
-            accent: 0x1F3A8F,
-            compact: true,
-            auto_lock_minutes: 45,
-            clipboard_clear_secs: 10,
-            close_to_tray: false,
-            lock_on_close: true,
-            biometric_unlock: true,
-            last_vault_path: "/tmp/work.kvlt".to_owned(),
-            recent_vaults: vec!["/tmp/work.kvlt".to_owned(), "/tmp/personal.kvlt".to_owned()],
-            hotkeys: Hotkeys {
-                show_app: "super-p".to_owned(),
-                quick_search: "ctrl-shift-f".to_owned(),
-            },
-            tools: ExternalTools {
-                git_ssh_path: "/usr/bin/ssh".to_owned(),
-                browser_path: "/usr/bin/firefox".to_owned(),
-            },
-            browser: BrowserConfig {
-                enabled: true,
-                socket_path: "/tmp/bridge.sock".to_owned(),
-            },
-            ssh_agent: SshAgentConfig {
-                enabled: true,
-                socket_path: "/tmp/kv-agent.sock".to_owned(),
-                require_confirm: true,
-                mode: SshAgentMode::Push,
-                push_socket: "/run/user/1000/agent.sock".to_owned(),
-            },
-            url_rules: UrlRulesConfig {
-                blocked_uris: vec!["https://evil.example.com".to_owned()],
-                url_overrides: vec![UrlOverride {
-                    pattern: "https://internal.example.com".to_owned(),
-                    template: "https://internal.example.com:8443{path}".to_owned(),
-                }],
-            },
-            backup: BackupConfig {
-                auto_enabled: true,
-                keep: 9,
-                interval_hours: 12,
-                dir: "/tmp/kv-backups".to_owned(),
-            },
-            email_relay: EmailRelayConfig {
-                provider: "addy".to_owned(),
-                base_url: String::new(),
-            },
-            daemon: DaemonSettings {
-                enabled: true,
-                browser_bridge: true,
-                ssh_agent: false,
-            },
-            lan: LanSettings {
-                enabled: true,
-                bind: "192.168.1.5:8443".to_owned(),
-                read_only: false,
-                hide_export: true,
-                mdns: true,
-            },
-        }
-    }
-
-    #[test]
-    fn save_load_roundtrip_all_fields() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("config.toml");
-        let cfg = example_config();
-        save(&cfg, &path).expect("保存失败");
-        assert!(path.is_file());
-        assert_eq!(load(&path), cfg);
-    }
-
-    #[test]
-    fn save_creates_missing_parent_dirs() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("nested/deeper/config.toml");
-        save(&example_config(), &path).expect("保存失败");
-        assert!(path.is_file());
-        assert_eq!(load(&path), example_config());
-    }
-
-    #[test]
-    fn missing_path_loads_default() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        assert_eq!(load(&dir.path().join("nope.toml")), AppConfig::default());
-    }
-
-    #[test]
-    fn partial_toml_fills_defaults_per_field() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("config.toml");
-        // 只有 theme 一个字段的旧配置。
-        fs::write(&path, "theme = \"dark\"\n").expect("写入失败");
-        let cfg = load(&path);
-        assert_eq!(cfg.theme, ThemeMode::Dark);
-        assert_eq!(cfg.accent, AppConfig::DEFAULT_ACCENT);
-        assert!(!cfg.compact);
-        assert_eq!(cfg.auto_lock_minutes, AppConfig::DEFAULT_AUTO_LOCK_MINUTES);
-        assert_eq!(cfg.clipboard_clear_secs, AppConfig::DEFAULT_CLIPBOARD_CLEAR_SECS);
-        assert!(cfg.close_to_tray);
-        assert!(!cfg.lock_on_close);
-        assert!(!cfg.biometric_unlock);
-        assert_eq!(cfg.hotkeys, Hotkeys::default());
-        assert_eq!(cfg.tools, ExternalTools::default());
-    }
-
-    #[test]
-    fn ssh_agent_old_toml_falls_back_to_listen_defaults() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("config.toml");
-        // Wave 7.5 之前的旧配置：无 mode / push_socket 字段。
-        fs::write(
-            &path,
-            "[ssh_agent]\nenabled = true\nsocket_path = \"/tmp/kv.sock\"\nrequire_confirm = true\n",
-        )
-        .expect("写入失败");
-        let cfg = load(&path);
-        assert!(cfg.ssh_agent.enabled);
-        assert_eq!(cfg.ssh_agent.socket_path, "/tmp/kv.sock");
-        assert!(cfg.ssh_agent.require_confirm);
-        // 缺省回退：Listen 模式 + 空 push_socket。
-        assert_eq!(cfg.ssh_agent.mode, SshAgentMode::Listen);
-        assert_eq!(cfg.ssh_agent.push_socket, "");
-    }
-
-    #[test]
-    fn ssh_agent_mode_serde_lowercase_roundtrip() {
-        // TOML 里 mode = "push"（小写）往返。
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("config.toml");
-        fs::write(
-            &path,
-            "[ssh_agent]\nmode = \"push\"\npush_socket = \"\\\\\\\\.\\\\pipe\\\\openssh-ssh-agent\"\n",
-        )
-        .expect("写入失败");
-        let cfg = load(&path);
-        assert_eq!(cfg.ssh_agent.mode, SshAgentMode::Push);
-        assert_eq!(cfg.ssh_agent.push_socket, "\\\\.\\pipe\\openssh-ssh-agent");
-        save(&cfg, &path).expect("保存失败");
-        assert_eq!(load(&path), cfg);
-    }
-
-    #[test]
-    fn partial_hotkeys_table_merges_with_defaults() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("config.toml");
-        // 只改了 show_app 的热键表。
-        fs::write(&path, "[hotkeys]\nshow_app = \"super-p\"\n").expect("写入失败");
-        let cfg = load(&path);
-        assert_eq!(cfg.hotkeys.show_app, "super-p");
-        assert_eq!(cfg.hotkeys.quick_search, Hotkeys::QUICK_SEARCH);
-        // 其余顶层字段同时补默认。
-        assert_eq!(cfg.accent, AppConfig::DEFAULT_ACCENT);
-        assert!(cfg.close_to_tray);
-    }
-
-    #[test]
-    fn recent_vaults_dedup_mru_cap_and_startup_fallback() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let v1 = dir.path().join("a.kvlt");
-        let v2 = dir.path().join("b.kvlt");
-        std::fs::write(&v1, b"stub").expect("write");
-        let mut cfg = AppConfig::default();
-        assert_eq!(cfg.startup_vault_path(v2.clone()), v2);
-        cfg.record_recent_vault(&v1);
-        cfg.record_recent_vault(&v2);
-        cfg.record_recent_vault(&v1);
-        assert_eq!(cfg.last_vault_path, v1.to_string_lossy());
-        assert_eq!(
-            cfg.recent_vaults,
-            vec![v1.to_string_lossy().into_owned(), v2.to_string_lossy().into_owned()]
-        );
-        // v1 实际存在 → 启动优先选用 v1；不存在路径回退 fallback。
-        assert_eq!(cfg.startup_vault_path(dir.path().join("default.kvlt")), v1);
-        cfg.last_vault_path = dir.path().join("missing.kvlt").to_string_lossy().into_owned();
-        let fb = dir.path().join("default.kvlt");
-        assert_eq!(cfg.startup_vault_path(fb.clone()), fb);
-        // 上限 10 条。
-        for i in 0..15 {
-            cfg.record_recent_vault(&dir.path().join(format!("v{i}.kvlt")));
-        }
-        assert_eq!(cfg.recent_vaults.len(), AppConfig::MAX_RECENT_VAULTS);
-    }
-
-    #[test]
-    fn malformed_toml_falls_back_to_default() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("config.toml");
-        fs::write(&path, "not = = toml {{{\n").expect("写入失败");
-        assert_eq!(load(&path), AppConfig::default());
-        // 大小写不符的枚举值同样解析失败 → 整体回退默认。
-        fs::write(&path, "theme = \"DARK\"\n").expect("写入失败");
-        assert_eq!(load(&path), AppConfig::default());
-    }
-
-    #[test]
-    fn theme_roundtrips_lowercase() {
-        // 序列化 → 反序列化全等；小写键值可用。
-        let text = toml::to_string_pretty(&AppConfig::default()).expect("序列化失败");
-        assert_eq!(
-            toml::from_str::<AppConfig>(&text).expect("回读失败"),
-            AppConfig::default()
-        );
-        assert_eq!(
-            toml::from_str::<AppConfig>("theme = \"light\"")
-                .expect("解析失败")
-                .theme,
-            ThemeMode::Light
-        );
-        assert_eq!(
-            toml::from_str::<AppConfig>("theme = \"dark\"")
-                .expect("解析失败")
-                .theme,
-            ThemeMode::Dark
-        );
-    }
-
-    #[test]
-    fn default_path_structure() {
-        let path = config_default_path();
-        assert!(
-            path.ends_with(Path::new("keyvault/config.toml")),
-            "实际路径: {path:?}"
-        );
-    }
-
-    #[test]
-    fn hotkey_normalization_variants() {
-        // 大小写 / 分隔符 / 空白混合。
-        assert_eq!(normalize_hotkey("Ctrl+Alt+K").as_deref(), Some("ctrl-alt-k"));
-        assert_eq!(normalize_hotkey("ctrl-alt-k").as_deref(), Some("ctrl-alt-k"));
-        assert_eq!(normalize_hotkey("Ctrl Alt").as_deref(), Some("ctrl-alt"));
-        assert_eq!(normalize_hotkey(" ctrl + ALT + k ").as_deref(), Some("ctrl-alt-k"));
-        assert_eq!(normalize_hotkey("Ctrl\tAlt\tK").as_deref(), Some("ctrl-alt-k"));
-        // 修饰词映射。
-        assert_eq!(normalize_hotkey("Command+Q").as_deref(), Some("super-q"));
-        assert_eq!(normalize_hotkey("Meta+x").as_deref(), Some("super-x"));
-        assert_eq!(normalize_hotkey("Win+Space").as_deref(), Some("super-space"));
-        assert_eq!(normalize_hotkey("Option+F").as_deref(), Some("alt-f"));
-        assert_eq!(normalize_hotkey("AltGr+Tab").as_deref(), Some("alt-tab"));
-        assert_eq!(normalize_hotkey("Control+Shift+Esc").as_deref(), Some("ctrl-shift-esc"));
-        assert_eq!(normalize_hotkey("mod+p").as_deref(), Some("mod-p"));
-        assert_eq!(normalize_hotkey("F1").as_deref(), Some("f1"));
-        // 非法输入。
-        assert_eq!(normalize_hotkey("").as_deref(), None);
-        assert_eq!(normalize_hotkey("   ").as_deref(), None);
-        assert_eq!(normalize_hotkey("++").as_deref(), None);
-        assert_eq!(normalize_hotkey("ctrl+").as_deref(), None);
-        assert_eq!(normalize_hotkey("+k").as_deref(), None);
-        // 非法修饰词（非末段）：整体失败。
-        assert_eq!(normalize_hotkey("ctrl+nonsense+k").as_deref(), None);
-        assert_eq!(normalize_hotkey("Ctrl+Meta+!").as_deref(), None);
-        assert_eq!(normalize_hotkey("中").as_deref(), None);
-    }
-
-    #[test]
-    fn config_path_for_is_pure() {
-        assert_eq!(
-            config_path_for(Path::new("/cfg")),
-            Path::new("/cfg").join("keyvault").join("config.toml")
-        );
-        assert_eq!(
-            config_path_for(Path::new(r"C:\Users\a\AppData\Roaming")),
-            Path::new(r"C:\Users\a\AppData\Roaming").join("keyvault").join("config.toml")
-        );
-    }
-
-    #[test]
-    fn default_dir_from_env_priority_and_fallback() {
-        use std::ffi::OsString;
-        // 跳过缺失与空串，取第一个非空候选。
-        assert_eq!(
-            default_dir_from_env(
-                [
-                    None,
-                    Some(OsString::from("")),
-                    Some(OsString::from(r"C:\Roaming")),
-                    Some(OsString::from(r"C:\Local")),
-                ],
-                Path::new("."),
-            ),
-            PathBuf::from(r"C:\Roaming")
-        );
-        // 全缺失 → 回退 fallback。
-        assert_eq!(
-            default_dir_from_env([None, Some(OsString::from(""))], Path::new(".")),
-            PathBuf::from(".")
-        );
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

@@ -32,9 +32,19 @@ fn lock_prev_path() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
     PREV_VAULT_PATH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 规范化父目录（裸相对文件名如 `"vault.kvlt"` 的 `parent()` 为 `Some("")`，映射为 `.`）。
+fn parent_dir_or_dot(current: &Path) -> Option<&Path> {
+    let dir = current.parent()?;
+    if dir.as_os_str().is_empty() {
+        Some(Path::new("."))
+    } else {
+        Some(dir)
+    }
+}
+
 /// 扫描当前保险库同目录下的其它 `.kvlt` 文件（排序返回；目录不可读时静默为空）。
 fn discover_sibling_vaults(current: &Path) -> Vec<String> {
-    let Some(dir) = current.parent() else {
+    let Some(dir) = parent_dir_or_dot(current) else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -63,7 +73,7 @@ fn path_dedup_key(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
-/// 构造锁定页密码库下拉选项：当前路径置顶，合并 MRU 历史与同目录 `.kvlt` 并去重。
+/// 构造锁定页密码库下拉选项：当前路径置顶，合并存活的 MRU 历史与同目录 `.kvlt` 并去重。
 fn vault_history_options(
     recent: &[String],
     current: &Path,
@@ -85,7 +95,10 @@ fn vault_history_options(
     let cur_str = current.to_string_lossy();
     push_unique(&cur_str);
     for p in recent {
-        push_unique(p);
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            push_unique(trimmed);
+        }
     }
     for p in siblings {
         push_unique(p);
@@ -154,6 +167,28 @@ fn switch_to_existing(app: &mut KeyVaultApp, prev: &mut Option<PathBuf>, chosen:
     }
 }
 
+/// 锁定页密码库下拉缓存（完整缓存 `vault_history_options`，纯重绘帧零 stat/canonicalize）。
+#[derive(Default)]
+struct VaultHistoryCache {
+    dir: PathBuf,
+    recent: Vec<String>,
+    current: PathBuf,
+    at: Option<Instant>,
+    opts: Vec<(String, String)>,
+}
+
+/// 服务模式密码局部状态的默认值 `(password, lock_epoch, vault_path)`。
+fn daemon_pw_default() -> (String, u64, PathBuf) {
+    (String::new(), 0, PathBuf::new())
+}
+
+/// 切换锁定页模式或目标库时立即清空服务模式局部明文密码。
+fn clear_daemon_pw(ui: &mut Ui<'_>) {
+    ui.local_mut("lock_daemon_pw", daemon_pw_default, |s| {
+        s.0.clear();
+    });
+}
+
 /// 渲染锁定 / 首次创建页（`app.locked` 时由 `app_run` 调用）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 文件对话框轮询（铁律：render 顶部、任何 if 之外、每帧无条件）。
@@ -161,11 +196,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         && let Some(p) = paths.first().cloned()
     {
         switch_to_existing(app, &mut lock_prev_path(), p);
+        clear_daemon_pw(ui);
     }
     if let Some(paths) = ui.file_dialog_result("pick_new_vault_file")
         && let Some(p) = paths.first().cloned()
     {
         enter_create_mode(app, &mut lock_prev_path(), p);
+        clear_daemon_pw(ui);
     }
 
     let t = ui.theme();
@@ -223,8 +260,15 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
-        // 底部提示行。
-        ui.text("数据存放于本地 · vault.kvlt · 零云端依赖")
+        // 底部提示行：展示当前所选保险库文件名（缺失时回退 vault.kvlt）。
+        let footer_name = app
+            .vault_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("vault.kvlt");
+        let footer_line = format!("数据存放于本地 · {footer_name} · 零云端依赖");
+        ui.text(&footer_line)
             .text_sm()
             .muted()
             .text_align(Align::Center)
@@ -271,6 +315,7 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     strength_bar(app, ui);
 
     // 目标保存路径（明示即将写入的文件位置，避免误覆盖）。
+    let target_exists = app.vault_path.exists();
     ui.column().gap(4).w_fill().children(|ui| {
         ui.text("保险库文件").text_sm().muted();
         ui.text(app.vault_path.display())
@@ -281,15 +326,22 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .w_fill();
     });
 
+    if app.first_run && target_exists {
+        ui.alert("目标保险库文件已存在，为避免覆盖已有数据，请更换保存位置或直接打开已有库。")
+            .danger();
+    }
+
     // 引导提示。
     ui.text("主密码用于派生加密密钥，遗失无法找回，请牢记。")
         .text_sm()
         .muted()
         .line_clamp(2);
 
-    // 主按钮：空密码或两次不一致时禁用。
+    // 主按钮：空密码、两次不一致或目标已存在时禁用（禁止静默覆盖已有库）。
     let password = app.lock_password.clone();
-    let can_create = !app.lock_password.is_empty() && app.lock_password == app.lock_confirm;
+    let can_create = !app.lock_password.is_empty()
+        && app.lock_password == app.lock_confirm
+        && !target_exists;
     if ui
         .button("创建保险库")
         .primary()
@@ -331,6 +383,7 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .clicked()
         {
             return_to_unlock(app, &mut lock_prev_path());
+            clear_daemon_pw(ui);
         }
     } else {
         demo_button(app, ui);
@@ -360,29 +413,35 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         submit |= input.submitted();
     });
 
-    // 保险库文件路径：合并历史记录与同目录 `.kvlt`（目录扫描缓存 2 秒），超过 1 个时渲染下拉选择器。
-    let dir_key = app
-        .vault_path
-        .parent()
-        .map(|p| p.to_path_buf())
+    // 保险库文件路径：合并存活历史与同目录 `.kvlt`（完整结果缓存 2 秒，纯重绘零 syscall）。
+    let dir_key = parent_dir_or_dot(&app.vault_path)
+        .map(Path::to_path_buf)
         .unwrap_or_default();
     let vp_clone = app.vault_path.clone();
-    let siblings = ui.local_mut(
-        "lock_sibling_vaults_cache",
-        || (PathBuf::new(), None::<Instant>, Vec::<String>::new()),
-        |(cached_dir, cached_at, list)| {
-            let expired = cached_at
+    let recent_ref = &app.cfg.recent_vaults;
+    let history_opts = ui.local_mut(
+        "lock_vault_history_cache",
+        VaultHistoryCache::default,
+        |cache| {
+            let expired = cache
+                .at
                 .map(|t| t.elapsed() >= Duration::from_secs(2))
                 .unwrap_or(true);
-            if *cached_dir != dir_key || expired {
-                *cached_dir = dir_key.clone();
-                *cached_at = Some(Instant::now());
-                *list = discover_sibling_vaults(&vp_clone);
+            if cache.dir != dir_key
+                || cache.recent != *recent_ref
+                || cache.current != vp_clone
+                || expired
+            {
+                let siblings = discover_sibling_vaults(&vp_clone);
+                cache.opts = vault_history_options(recent_ref, &vp_clone, &siblings);
+                cache.dir = dir_key.clone();
+                cache.recent = recent_ref.clone();
+                cache.current = vp_clone.clone();
+                cache.at = Some(Instant::now());
             }
-            list.clone()
+            cache.opts.clone()
         },
     );
-    let history_opts = vault_history_options(&app.cfg.recent_vaults, &app.vault_path, &siblings);
     ui.column().gap(4).w_fill().children(|ui| {
         if history_opts.len() > 1 {
             ui.text(format!("保险库文件（共 {} 个，点击切换）", history_opts.len()))
@@ -391,6 +450,7 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut selected = app.vault_path.to_string_lossy().into_owned();
             if ui.select(&mut selected, &history_opts).w_fill().changed() {
                 switch_to_existing(app, &mut lock_prev_path(), PathBuf::from(selected));
+                clear_daemon_pw(ui);
             }
         } else {
             ui.text("保险库文件").text_sm().muted();
@@ -450,6 +510,8 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             crate::biometric::start_verify(
                 &bus,
                 crate::biometric::BioPurpose::Unlock,
+                app.vault_path.clone(),
+                app.lock_epoch,
                 "解锁 KeyVault 本地密码库",
             );
         }
@@ -488,18 +550,32 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     }
     // 仅「运行中且已锁定」展示入口（已解锁的接管由启动流程负责）。
-    if !matches!(&app.daemon_status, Some(status) if status.locked) {
+    let Some(daemon_vault_path) = app
+        .daemon_status
+        .as_ref()
+        .filter(|status| status.locked)
+        .map(|status| status.vault_path.clone())
+    else {
         return;
-    }
+    };
 
     let border = ui.theme().border;
-    // 服务模式密码（弹窗局部）：跟随 lock_epoch 失效——`lock_now` 纪元递增
-    // 后残留的已输入明文在下一帧自我清空（Wave 8 P0-9 UI 局部明文纪律）。
-    let (mut pw, seen_epoch): (String, u64) =
-        ui.local_mut("lock_daemon_pw", || (String::new(), 0), |s| s.clone());
-    if seen_epoch != app.lock_epoch {
+    // 服务模式密码（弹窗局部）：跟随 lock_epoch 与当前库路径失效（Wave 8 P0-9）。
+    let (mut pw, seen_epoch, seen_path): (String, u64, PathBuf) =
+        ui.local_mut("lock_daemon_pw", daemon_pw_default, |s| s.clone());
+    if seen_epoch != app.lock_epoch || seen_path != app.vault_path {
         pw.clear();
     }
+    let daemon_path_str = daemon_vault_path.trim();
+    let daemon_note = if daemon_path_str.is_empty() {
+        Some("注意：后台服务可能正在服务于其他保险库文件。".to_owned())
+    } else if Path::new(daemon_path_str) != app.vault_path.as_path() {
+        Some(format!(
+            "注意：后台服务指向 {daemon_path_str}，与当前所选文件不同。"
+        ))
+    } else {
+        None
+    };
     let mut want_unlock = false;
     ui.container(Style::column().w_fill().gap(8).pt(6)).children(|ui| {
         // 1px 分割线。
@@ -508,6 +584,9 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .text_sm()
             .muted()
             .line_clamp(2);
+        if let Some(note) = &daemon_note {
+            ui.text(note).text_sm().muted().line_clamp(2);
+        }
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             let submitted = ui
                 .text_input(&mut pw)
@@ -532,8 +611,9 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
     });
     let password = pw.clone();
-    ui.local_mut("lock_daemon_pw", || (String::new(), 0), |s| {
-        *s = (pw, app.lock_epoch)
+    let vp_now = app.vault_path.clone();
+    ui.local_mut("lock_daemon_pw", daemon_pw_default, |s| {
+        *s = (pw, app.lock_epoch, vp_now);
     });
     if !want_unlock {
         return;
@@ -544,8 +624,10 @@ fn daemon_entry(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .and_then(|mut c| c.status())
     {
         Ok(status) => {
+            app.lock_password.clear();
+            app.lock_confirm.clear();
             crate::views::daemon_vault::activate(status);
-            ui.local_mut("lock_daemon_pw", || (String::new(), 0), |s| s.0.clear());
+            clear_daemon_pw(ui);
             app.toast_ok(
                 "已进入服务代理模式",
                 "本窗口未解密本地库；全部数据经 keyvaultd 现取",
@@ -670,108 +752,5 @@ fn error_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::Tab;
-    use crate::visual_tests::make_demo_app;
-
-    #[test]
-    fn ensure_kvlt_ext_appends_only_when_missing() {
-        assert_eq!(
-            ensure_kvlt_ext(PathBuf::from("/tmp/work")),
-            PathBuf::from("/tmp/work.kvlt")
-        );
-        assert_eq!(
-            ensure_kvlt_ext(PathBuf::from("/tmp/work.kvlt")),
-            PathBuf::from("/tmp/work.kvlt")
-        );
-        assert_eq!(
-            ensure_kvlt_ext(PathBuf::from("/tmp/custom.db")),
-            PathBuf::from("/tmp/custom.db")
-        );
-    }
-
-    #[test]
-    fn enter_create_and_return_to_unlock_roundtrip() {
-        let mut app = make_demo_app(Tab::Vault, false);
-        let original = PathBuf::from("/tmp/original.kvlt");
-        app.vault_path = original.clone();
-        app.first_run = false;
-        app.locked = true;
-        app.lock_password = "stale".to_owned();
-        app.lock_error = Some("旧错误".to_owned());
-
-        let mut prev = None;
-        enter_create_mode(&mut app, &mut prev, PathBuf::from("/tmp/work"));
-        assert!(app.first_run);
-        assert_eq!(app.vault_path, PathBuf::from("/tmp/work.kvlt"));
-        assert_eq!(prev, Some(original.clone()));
-        assert!(app.lock_password.is_empty());
-        assert!(app.lock_error.is_none());
-
-        // 二次更换位置不应覆盖原解锁路径。
-        enter_create_mode(&mut app, &mut prev, PathBuf::from("/tmp/personal.kvlt"));
-        assert_eq!(app.vault_path, PathBuf::from("/tmp/personal.kvlt"));
-        assert_eq!(prev, Some(original.clone()));
-
-        // 返回解锁恢复原路径并清密码。
-        app.lock_password = "new-draft".to_owned();
-        app.lock_confirm = "new-draft".to_owned();
-        return_to_unlock(&mut app, &mut prev);
-        assert!(!app.first_run);
-        assert_eq!(app.vault_path, original);
-        assert!(prev.is_none());
-        assert!(app.lock_password.is_empty());
-        assert!(app.lock_confirm.is_empty());
-    }
-
-    #[test]
-    fn switch_to_existing_clears_prev_and_stale_inputs() {
-        let mut app = make_demo_app(Tab::Vault, false);
-        app.first_run = true;
-        app.lock_password = "draft".to_owned();
-        app.lock_confirm = "draft".to_owned();
-        app.lock_error = Some("err".to_owned());
-        let mut prev = Some(PathBuf::from("/tmp/old.kvlt"));
-
-        switch_to_existing(&mut app, &mut prev, PathBuf::from("/tmp/picked.kvlt"));
-        assert!(!app.first_run);
-        assert_eq!(app.vault_path, PathBuf::from("/tmp/picked.kvlt"));
-        assert!(prev.is_none());
-        assert!(app.lock_password.is_empty());
-        assert!(app.lock_confirm.is_empty());
-        assert!(app.lock_error.is_none());
-    }
-
-    #[test]
-    fn vault_history_options_dedups_and_includes_current() {
-        let opts = vault_history_options(
-            &[
-                "/a/work.kvlt".to_owned(),
-                "/b/personal.kvlt".to_owned(),
-                "/a/work.kvlt".to_owned(),
-            ],
-            Path::new("/b/personal.kvlt"),
-            &["/c/backup.kvlt".to_owned(), "/a/work.kvlt".to_owned()],
-        );
-        assert_eq!(opts.len(), 3);
-        assert_eq!(opts[0].0, "/b/personal.kvlt");
-        assert!(opts[0].1.starts_with("personal.kvlt — "));
-        assert_eq!(opts[1].0, "/a/work.kvlt");
-        assert_eq!(opts[2].0, "/c/backup.kvlt");
-    }
-
-    #[test]
-    fn discover_sibling_vaults_finds_only_kvlt_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let a = dir.path().join("a.kvlt");
-        let b = dir.path().join("b.KVLT");
-        let other = dir.path().join("notes.txt");
-        std::fs::write(&a, b"1").expect("write a");
-        std::fs::write(&b, b"2").expect("write b");
-        std::fs::write(&other, b"3").expect("write other");
-        let found = discover_sibling_vaults(&a);
-        assert_eq!(found.len(), 2);
-        assert!(found.iter().all(|p| p.to_ascii_lowercase().ends_with(".kvlt")));
-    }
-}
+#[path = "lock_tests.rs"]
+mod tests;

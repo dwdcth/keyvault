@@ -61,10 +61,11 @@ pub fn spawn_scan(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         compromised_prefixes: Default::default(),
         compromised_items: app.wt_hibp_items.clone(),
     };
+    let epoch = app.lock_epoch;
     ui.local_mut("wt_scanning", || false, |v| *v = true);
     bus.spawn(move |bus| {
         let report = keyvault_core::watchtower::scan(&items, &opts);
-        bus.send(AppMsg::WatchtowerDone(report));
+        bus.send(AppMsg::WatchtowerDone { epoch, report });
     });
 }
 
@@ -195,12 +196,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .collect()
             })
             .unwrap_or_default();
+        let epoch = app.lock_epoch;
         app.cloud_busy = true;
         bus.spawn(move |bus| {
             let result = HibpClient::new()
                 .and_then(|client| client.compromised_item_ids(&items))
                 .map_err(|e| e.to_string());
-            bus.send(AppMsg::HibpDone(result));
+            bus.send(AppMsg::HibpDone { epoch, result });
         });
     }
 

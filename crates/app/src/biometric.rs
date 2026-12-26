@@ -140,13 +140,16 @@ pub fn has_stored_cached(vault_path: &Path) -> bool {
                 }
             };
             if !already {
-                bus.spawn(move |_bus| {
+                bus.spawn(move |bus| {
                     let stored = keyring_unlock::has_stored(&path);
-                    let mut st = lock_state();
-                    st.stored_cache = Some((path.clone(), stored));
-                    if st.refresh_pending.as_ref() == Some(&path) {
-                        st.refresh_pending = None;
+                    {
+                        let mut st = lock_state();
+                        st.stored_cache = Some((path.clone(), stored));
+                        if st.refresh_pending.as_ref() == Some(&path) {
+                            st.refresh_pending = None;
+                        }
                     }
+                    bus.send(AppMsg::BiometricCacheUpdated);
                 });
             }
             false
@@ -167,8 +170,14 @@ pub fn refresh_stored_cache(vault_path: &Path) -> bool {
     stored
 }
 
-/// 在后台线程发起系统生物识别验证（已有验证进行中时直接忽略防重入）。
-pub fn start_verify(bus: &UiBus, purpose: BioPurpose, reason: &str) {
+/// 在后台线程发起系统生物识别验证（绑定当前库路径与锁定纪元；已有验证进行中时忽略防重入）。
+pub fn start_verify(
+    bus: &UiBus,
+    purpose: BioPurpose,
+    vault_path: PathBuf,
+    epoch: u64,
+    reason: &str,
+) {
     {
         let mut st = lock_state();
         if st.busy {
@@ -180,12 +189,29 @@ pub fn start_verify(bus: &UiBus, purpose: BioPurpose, reason: &str) {
     bus.spawn(move |bus| {
         let result = platform_verify(&reason);
         lock_state().busy = false;
-        bus.send(AppMsg::BiometricDone { purpose, result });
+        bus.send(AppMsg::BiometricDone {
+            purpose,
+            vault_path,
+            epoch,
+            result,
+        });
     });
 }
 
 /// 在 UI 线程处理生物识别结果（`App::update` 消费 `AppMsg::BiometricDone` 调用）。
-pub fn on_done(app: &mut KeyVaultApp, purpose: BioPurpose, result: Result<(), String>) {
+pub fn on_done(
+    app: &mut KeyVaultApp,
+    purpose: BioPurpose,
+    vault_path: std::path::PathBuf,
+    epoch: u64,
+    result: Result<(), String>,
+) {
+    // 丢弃过期回调（解锁期间已解锁、切库或锁定纪元推进）。
+    if matches!(purpose, BioPurpose::Unlock)
+        && (!app.locked || app.vault_path != vault_path || app.lock_epoch != epoch)
+    {
+        return;
+    }
     let provider = provider_name();
     match (purpose, result) {
         (BioPurpose::Unlock, Ok(())) => {
@@ -206,7 +232,7 @@ pub fn on_done(app: &mut KeyVaultApp, purpose: BioPurpose, result: Result<(), St
                         "生物识别验证通过",
                     );
                 }
-                Err(_) => {
+                Err(keyvault_core::error::CoreError::BadPassword) => {
                     // 保险库主密码已变更：清理陈旧凭据并回退手动输密码。
                     let _ = keyring_unlock::clear(&app.vault_path);
                     refresh_stored_cache(&app.vault_path);
@@ -215,12 +241,21 @@ pub fn on_done(app: &mut KeyVaultApp, purpose: BioPurpose, result: Result<(), St
                             .to_owned(),
                     );
                 }
+                Err(err) => {
+                    // 瞬态 IO / 格式错误不清除密钥环凭据，避免误删。
+                    app.lock_error = Some(format!(
+                        "验证已通过，但打开保险库失败（已保留密钥环凭据）：{err}"
+                    ));
+                }
             }
         }
         (BioPurpose::Unlock, Err(msg)) => {
             app.lock_error = Some(format!("{provider} 验证未通过：{msg}"));
         }
         (BioPurpose::Enable, Ok(())) => {
+            if app.locked || app.vault_path != vault_path || app.lock_epoch != epoch {
+                return;
+            }
             // 口令经 `SecretString` 承载（ZeroizeOnDrop，等价 `Zeroizing`
             // 的擦除语义；app crate 不能直接依赖 zeroize，见 Cargo.toml 边界）
             // ——不再落到裸 `String`。
@@ -348,71 +383,77 @@ mod macos {
     }
 
     pub fn is_available() -> bool {
-        let Some(ctx) = new_la_context() else {
-            return false;
-        };
-        let mut err: *mut NSError = std::ptr::null_mut();
-        // SAFETY: `canEvaluatePolicy:error:` writes `err` only on failure and takes a valid LAPolicy.
-        let ok: Bool = unsafe {
-            msg_send![&*ctx, canEvaluatePolicy: POLICY_BIOMETRICS, error: &mut err]
-        };
-        ok.as_bool()
+        objc2::rc::autoreleasepool(|_| {
+            let Some(ctx) = new_la_context() else {
+                return false;
+            };
+            let mut err: *mut NSError = std::ptr::null_mut();
+            // SAFETY: `canEvaluatePolicy:error:` writes `err` only on failure and takes a valid LAPolicy.
+            let ok: Bool = unsafe {
+                msg_send![&*ctx, canEvaluatePolicy: POLICY_BIOMETRICS, error: &mut err]
+            };
+            ok.as_bool()
+        })
     }
 
     pub fn verify(reason: &str) -> Result<(), String> {
-        let ctx = new_la_context()
-            .ok_or_else(|| "无法加载 macOS LocalAuthentication 框架".to_owned())?;
-        let mut err: *mut NSError = std::ptr::null_mut();
-        // SAFETY: 检查设备是否配置了生物识别（未配置时给出明确错误而非静默弹窗）。
-        let can_eval: Bool = unsafe {
-            msg_send![&*ctx, canEvaluatePolicy: POLICY_BIOMETRICS, error: &mut err]
-        };
-        if !can_eval.as_bool() {
-            let msg = if !err.is_null() {
-                // SAFETY: `err` was populated by `canEvaluatePolicy:error:` on failure.
-                unsafe { (&*err).localizedDescription().to_string() }
-            } else {
-                "当前 Mac 未配置或不支持 Touch ID".to_owned()
+        objc2::rc::autoreleasepool(|_| {
+            let ctx = new_la_context()
+                .ok_or_else(|| "无法加载 macOS LocalAuthentication 框架".to_owned())?;
+            let mut err: *mut NSError = std::ptr::null_mut();
+            // SAFETY: 检查设备是否配置了生物识别（未配置时给出明确错误而非静默弹窗）。
+            let can_eval: Bool = unsafe {
+                msg_send![&*ctx, canEvaluatePolicy: POLICY_BIOMETRICS, error: &mut err]
             };
-            return Err(msg);
-        }
+            if !can_eval.as_bool() {
+                let msg = if !err.is_null() {
+                    // SAFETY: `err` was populated by `canEvaluatePolicy:error:` on failure.
+                    unsafe { (&*err).localizedDescription().to_string() }
+                } else {
+                    "当前 Mac 未配置或不支持 Touch ID".to_owned()
+                };
+                return Err(msg);
+            }
 
-        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let shared = Arc::new(Mutex::new(Some(tx)));
-        let ns_reason = NSString::from_str(reason);
+            let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let shared = Arc::new(Mutex::new(Some(tx)));
+            let ns_reason = NSString::from_str(reason);
 
-        let block = RcBlock::new(move |success: Bool, reply_err: *mut NSError| {
-            let outcome = if success.as_bool() {
-                Ok(())
-            } else if !reply_err.is_null() {
-                // SAFETY: `reply_err` is valid for the duration of the reply block.
-                Err(unsafe { (&*reply_err).localizedDescription().to_string() })
-            } else {
-                Err("已取消验证".to_owned())
+            let block = RcBlock::new(move |success: Bool, reply_err: *mut NSError| {
+                objc2::rc::autoreleasepool(|_| {
+                    let outcome = if success.as_bool() {
+                        Ok(())
+                    } else if !reply_err.is_null() {
+                        // SAFETY: `reply_err` is valid for the duration of the reply block.
+                        Err(unsafe { (&*reply_err).localizedDescription().to_string() })
+                    } else {
+                        Err("已取消验证".to_owned())
+                    };
+                    if let Some(sender) = shared.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = sender.send(outcome);
+                    }
+                });
+            });
+
+            // SAFETY: `evaluatePolicy:localizedReason:reply:` retains `block` until it invokes it.
+            let _: () = unsafe {
+                msg_send![
+                    &*ctx,
+                    evaluatePolicy: POLICY_BIOMETRICS,
+                    localizedReason: &*ns_reason,
+                    reply: &*block
+                ]
             };
-            if let Some(sender) = shared.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = sender.send(outcome);
-            }
-        });
 
-        // SAFETY: `evaluatePolicy:localizedReason:reply:` retains `block` until it invokes it.
-        let _: () = unsafe {
-            msg_send![
-                &*ctx,
-                evaluatePolicy: POLICY_BIOMETRICS,
-                localizedReason: &*ns_reason,
-                reply: &*block
-            ]
-        };
-
-        match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(res) => res,
-            Err(_) => {
-                // SAFETY: 超时主动使 LAContext 失效以关闭系统弹窗。
-                let _: () = unsafe { msg_send![&*ctx, invalidate] };
-                Err("验证超时，请重试".to_owned())
+            match rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(res) => res,
+                Err(_) => {
+                    // SAFETY: 超时主动使 LAContext 失效以关闭系统弹窗。
+                    let _: () = unsafe { msg_send![&*ctx, invalidate] };
+                    Err("验证超时，请重试".to_owned())
+                }
             }
-        }
+        })
     }
 }
 
@@ -422,23 +463,44 @@ mod windows_impl {
     use windows::Security::Credentials::UI::{
         UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
     };
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::core::HSTRING;
 
-    fn ensure_com() {
-        // SAFETY: MTA 初始化失败（如 RPC_E_CHANGED_MODE）说明当前线程已有 COM 套间，可继续使用。
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    /// COM 套间 RAII 守卫：仅 `S_OK`(0) 或 `S_FALSE`(1) 时成对调用 `CoUninitialize`。
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init() -> Self {
+            const S_OK: i32 = 0;
+            const S_FALSE: i32 = 1;
+            // SAFETY: MTA 初始化失败（如 RPC_E_CHANGED_MODE）说明当前线程已有 COM 套间，可继续使用且不应释放。
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self {
+                should_uninit: hr.0 == S_OK || hr.0 == S_FALSE,
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: 与本次线程上的 `CoInitializeEx` 返回 `S_OK`/`S_FALSE` 成对。
+                unsafe { CoUninitialize() };
+            }
+        }
     }
 
     pub fn is_available() -> bool {
-        ensure_com();
+        let _com = ComGuard::init();
         UserConsentVerifier::CheckAvailabilityAsync()
             .and_then(|op| op.join())
             .is_ok_and(|avail| avail == UserConsentVerifierAvailability::Available)
     }
 
     pub fn verify(reason: &str) -> Result<(), String> {
-        ensure_com();
+        let _com = ComGuard::init();
         let avail = UserConsentVerifier::CheckAvailabilityAsync()
             .and_then(|op| op.join())
             .map_err(|e| format!("无法检测 Windows Hello：{e}"))?;
@@ -485,10 +547,14 @@ mod windows_impl {
 // ----- Linux：fprintd-list / fprintd-verify 子进程（零 libdbus 依赖） -----
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 mod linux_impl {
+    use std::io::Read as _;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use crate::platform;
+
+    /// 单个 `fprintd-verify` stdout 保留上限（超出部分继续丢弃防管道阻塞）。
+    const MAX_STDOUT_BYTES: u64 = 1024 * 1024;
 
     pub fn is_available() -> bool {
         let Some(list_bin) = platform::probe_tool(&["fprintd-list"]) else {
@@ -497,7 +563,11 @@ mod linux_impl {
         if platform::probe_tool(&["fprintd-verify"]).is_none() {
             return false;
         }
-        let user = std::env::var("USER").unwrap_or_default();
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_default();
         if user.is_empty() {
             return false;
         }
@@ -532,15 +602,33 @@ mod linux_impl {
             .spawn()
             .map_err(|e| format!("启动 fprintd-verify 失败：{e}"))?;
 
+        // 并发排空 stdout / stderr，避免管道缓冲区写满导致子进程阻塞。
+        let stdout_reader = child.stdout.take().map(|mut reader| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = reader.by_ref().take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                buf
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut reader| {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            })
+        });
+
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => {
-                    let out = child
-                        .wait_with_output()
-                        .map_err(|e| format!("读取指纹验证结果失败：{e}"))?;
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    if out.status.success() && stdout.contains("verify-match") {
+                Ok(Some(status)) => {
+                    let stdout_bytes = stdout_reader
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    let stdout = String::from_utf8_lossy(&stdout_bytes);
+                    if status.success() && stdout.contains("verify-match") {
                         return Ok(());
                     }
                     let detail = stdout.trim();
@@ -553,11 +641,27 @@ mod linux_impl {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(h) = stdout_reader {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_reader {
+                            let _ = h.join();
+                        }
                         return Err("指纹验证超时，请重试".to_owned());
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Err(format!("等待指纹验证失败：{e}")),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(format!("等待指纹验证失败：{e}"));
+                }
             }
         }
     }
@@ -573,7 +677,9 @@ mod tests {
     fn on_done_unlock_err_keeps_app_locked_and_sets_error() {
         let mut app = make_demo_app(Tab::Vault, false);
         app.locked = true;
-        on_done(&mut app, BioPurpose::Unlock, Err("用户取消".to_owned()));
+        let path = app.vault_path.clone();
+        let epoch = app.lock_epoch;
+        on_done(&mut app, BioPurpose::Unlock, path, epoch, Err("用户取消".to_owned()));
         assert!(app.locked);
         assert!(
             app.lock_error
@@ -583,10 +689,51 @@ mod tests {
     }
 
     #[test]
+    fn on_done_unlock_ignores_stale_callbacks() {
+        let mut app = make_demo_app(Tab::Vault, false);
+        app.locked = true;
+        let path = app.vault_path.clone();
+        let epoch = app.lock_epoch;
+
+        // 纪元不匹配 → 忽略。
+        on_done(
+            &mut app,
+            BioPurpose::Unlock,
+            path.clone(),
+            epoch.wrapping_add(1),
+            Err("stale-epoch".to_owned()),
+        );
+        assert!(app.lock_error.is_none());
+
+        // 库路径不匹配 → 忽略。
+        on_done(
+            &mut app,
+            BioPurpose::Unlock,
+            PathBuf::from("/tmp/other-vault.kvlt"),
+            epoch,
+            Err("stale-path".to_owned()),
+        );
+        assert!(app.lock_error.is_none());
+
+        // 已解锁 → 忽略。
+        app.locked = false;
+        on_done(
+            &mut app,
+            BioPurpose::Unlock,
+            path,
+            epoch,
+            Err("already-unlocked".to_owned()),
+        );
+        assert!(app.lock_error.is_none());
+    }
+
+    #[test]
     fn on_done_enable_err_does_not_enable_flag() {
         let mut app = make_demo_app(Tab::Settings, false);
         app.cfg.biometric_unlock = false;
-        on_done(&mut app, BioPurpose::Enable, Err("未匹配".to_owned()));
+        let path = app.vault_path.clone();
+        let epoch = app.lock_epoch;
+        on_done(&mut app, BioPurpose::Enable, path, epoch, Err("未匹配".to_owned()));
         assert!(!app.cfg.biometric_unlock);
         assert_eq!(app.toasts.back().map(|t| t.tone), Some(ToastTone::Error));
     }

@@ -35,11 +35,24 @@ pub enum AppMsg {
     /// `ApprovePairing` 由配对审批弹窗在用户点击时回传）。
     Browser(BrowserRequest),
     /// HIBP 在线泄露检测完成（命中条目 ID 列表 / 错误文本）。
-    HibpDone(Result<Vec<String>, String>),
+    HibpDone {
+        /// 派发时的锁定纪元（不匹配则忽略）。
+        epoch: u64,
+        /// 检测结果。
+        result: Result<Vec<String>, String>,
+    },
     /// Bitwarden 拉取同步完成（登录会话 + 解密远端载荷 / 错误文本）。
     BitwardenSyncDone {
+        /// 派发时的锁定纪元（不匹配则忽略，防跨库污染）。
+        epoch: u64,
         /// 同步的本地账户 ID。
         account_id: String,
+        /// 派发时的 Bitwarden `(server_url, email)` 快照（端点变更则丢弃）。
+        expected_endpoint: (String, String),
+        /// 手动同步待验证成功后才落盘的偏好快照（`None` = 不变更或自动同步）。
+        pending_prefs: Option<keyvault_core::model::SyncAccountPrefs>,
+        /// 是否由后台自动同步发起（用于失败退避与会话防劫持）。
+        is_auto: bool,
         /// 会话 + 解密载荷（或错误文本；装箱避免拉高 `AppMsg` 栈尺寸）。
         result: Box<Result<SyncOutcome, String>>,
     },
@@ -47,19 +60,35 @@ pub enum AppMsg {
     ///
     /// Wave 8：`Err` 载荷附带**已确认的部分 ack**（逐条推送中途失败时，
     /// 成功过的条目映射仍需持久化——重推幂等，丢弃会造成映射漂移）。
-    BitwardenPushDone(Result<PushAcks, (PushAcks, String)>),
+    BitwardenPushDone {
+        /// 派发时的锁定纪元（不匹配则忽略）。
+        epoch: u64,
+        /// 推送确认对或部分失败结果。
+        result: Result<PushAcks, (PushAcks, String)>,
+    },
     /// Bitwarden 云端 Sends 动作完成。
-    CloudSendDone(Result<CloudSendOutcome, String>),
+    CloudSendDone {
+        /// 派发时的锁定纪元（不匹配则忽略）。
+        epoch: u64,
+        /// Sends 操作结果。
+        result: Result<CloudSendOutcome, String>,
+    },
     /// SSH Agent 服务事件（服务线程 → UI 线程；Wave 2）。
     SshAgent(SshAgentEvent),
     /// keyvaultd 待决审批摘要（Track C 心跳轮询 `prompt_list()` 的回报；空 vec = 无待决）。
     DaemonPrompts(Vec<String>),
     /// 系统生物识别可用性探测结果。
     BiometricAvailability(bool),
+    /// 密钥环存在性异步缓存刷新完成（仅用于唤醒重绘）。
+    BiometricCacheUpdated,
     /// 系统生物识别验证完成（Unlock / Enable / Test）。
     BiometricDone {
         /// 本次验证用途。
         purpose: crate::biometric::BioPurpose,
+        /// 发起验证时的保险库路径快照（防止验证期间切库解错库）。
+        vault_path: std::path::PathBuf,
+        /// 发起验证时的锁定纪元。
+        epoch: u64,
         /// 验证结果（`Err` 为中文错误提示）。
         result: Result<(), String>,
     },
@@ -72,6 +101,8 @@ pub enum AppMsg {
     /// KDBX 后台导入完成（`create_account` 卸载的 `import_kdbx`）：
     /// `Ok` 为（源库名, 已改挂到目标账户的条目列表）。
     KdbxImportDone {
+        /// 派发时的锁定纪元（不匹配则忽略）。
+        epoch: u64,
         /// 导入目标账户 ID（条目 `account_id` 已在后台改挂完毕）。
         account_id: String,
         /// 源库名与条目列表（或错误文本；装箱控制 `AppMsg` 栈尺寸）。
@@ -85,7 +116,12 @@ pub enum AppMsg {
     /// GPG 工具操作（keygen / export 等）完成：`Ok` 为结果反馈文本。
     GpgOpDone(Result<String, String>),
     /// 安全体检后台扫描完成（zxcvbn / HIBP 异步回报，UI 线程只做赋值）。
-    WatchtowerDone(WatchtowerReport),
+    WatchtowerDone {
+        /// 派发时的锁定纪元（不匹配则忽略）。
+        epoch: u64,
+        /// 体检报告。
+        report: WatchtowerReport,
+    },
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。

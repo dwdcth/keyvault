@@ -58,8 +58,12 @@ pub enum PasskeyAlg {
 /// 一个 WebAuthn 软件凭据（serde 可序列化，供后续持久化入保险库）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyCredential {
-    /// credential id（UUID 字符串）。
+    /// credential id（UUID 或显示标识字符串）。
     pub id: String,
+    /// WebAuthn 线上原始凭据字节（Bitwarden `"b64."` / UUID 解码产物；
+    /// 为空时回退 `id.as_bytes()` 以兼容本地生成及旧库凭据）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_id: Vec<u8>,
     /// RP ID（注册时域名，如 `example.com`）。
     pub rp_id: String,
     /// 用户名（account name）。
@@ -79,6 +83,17 @@ pub struct PasskeyCredential {
     pub sign_count: u32,
     /// 创建时间。
     pub created_at: DateTime<Utc>,
+}
+
+impl PasskeyCredential {
+    /// 返回 WebAuthn 线上协议使用的原始 credentialId 字节。
+    pub fn wire_id(&self) -> &[u8] {
+        if self.raw_id.is_empty() {
+            self.id.as_bytes()
+        } else {
+            &self.raw_id
+        }
+    }
 }
 
 /// 生成新凭据（随机密钥对 + COSE 公钥）。
@@ -125,8 +140,11 @@ pub fn generate(
         }
     };
 
+    let id = uuid::Uuid::new_v4().to_string();
+    let raw_id = id.as_bytes().to_vec();
     Ok(PasskeyCredential {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
+        raw_id,
         rp_id: rp_id.to_owned(),
         user_name: user_name.to_owned(),
         user_display_name: user_display_name.to_owned(),

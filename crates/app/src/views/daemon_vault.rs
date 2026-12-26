@@ -15,6 +15,7 @@
 //! - **Enter 不再全局劫持**：搜索输入框用自身 `submitted()`（回车提交
 //!   搜索），错误条 `unlock_pw` 的回车提交「解锁并继续」，互不干扰。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,24 @@ use crate::daemon_ops::{DaemonItemDetail, DaemonListItem};
 /// 后台线程 → UI 的 Toast 交接队列（独立于视图状态——「锁定服务」等动作
 /// 会 deactivate 清空状态，Toast 仍需送达）。
 static PENDING_TOASTS: Mutex<Vec<(ToastTone, String, String)>> = Mutex::new(Vec::new());
+
+/// 服务代理会话代际（`clear_on_lock` / `deactivate` 递增，隔离跨会话后台回写）。
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 在途后台取数守卫（线程结束 / 连接失败 / panic 时统一递减 `in_flight`）。
+struct FetchGuard(u64);
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        if SESSION_GEN.load(Ordering::Acquire) != self.0 {
+            return;
+        }
+        let mut guard = lock_state();
+        if let Some(st) = guard.as_mut() {
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+    }
+}
 
 /// 服务代理跨帧 UI 状态。
 struct DaemonUiState {
@@ -46,8 +65,8 @@ struct DaemonUiState {
     reveal_pw: bool,
     unlock_pw: String,
     error: String,
-    /// 后台取数进行中（渲染帧据此轮询重绘）。
-    fetching: bool,
+    /// 在途后台取数任务计数（> 0 时禁用冲突按钮并轮询重绘）。
+    in_flight: usize,
 }
 
 impl DaemonUiState {
@@ -64,7 +83,7 @@ impl DaemonUiState {
             reveal_pw: false,
             unlock_pw: String::new(),
             error: String::new(),
-            fetching: false,
+            in_flight: 0,
         }
     }
 }
@@ -92,8 +111,19 @@ pub fn activate(status: StatusInfo) {
     }
 }
 
+/// 锁定清理钩子（`app_security::lock_now` 与 [`deactivate`] 调用）：
+/// 清空后台生成密码的待复制槽并推进会话代际，防止密码跨会话泄露。
+pub fn clear_on_lock() {
+    SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+    let mut req = COPY_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut pw) = req.take() {
+        pw.clear();
+    }
+}
+
 /// 退出服务代理模式（「切换本地模式」；自然回落本地锁定 / 解锁流）。
 pub fn deactivate() {
+    clear_on_lock();
     *lock_state() = None;
 }
 
@@ -154,17 +184,20 @@ struct Snapshot {
     fetching: bool,
 }
 
-/// 后台取数线程：连接失败 / 操作失败 → 写错误文案（连接即弃，下次重连）。
-fn bg_thread(job: impl FnOnce(DaemonClient) + Send + 'static) {
+/// 后台取数线程：持有可选 [`FetchGuard`] 直至任务结束或连接失败，避免提前清 `fetching`。
+fn bg_thread(fg: Option<FetchGuard>, job: impl FnOnce(DaemonClient) + Send + 'static) {
     std::thread::spawn(move || {
+        let _fg = fg;
         if let Ok(client) = DaemonClient::connect(&daemon_client::default_socket_path()) {
             job(client);
-        } else {
+        } else if let Some(ref g) = _fg
+            && SESSION_GEN.load(Ordering::Acquire) == g.0
+        {
             let mut guard = lock_state();
             if let Some(st) = guard.as_mut() {
-                st.fetching = false;
                 st.error = "连接 keyvaultd 失败（服务可能已停止）".to_owned();
             }
+            // `guard` 在此先 drop，随后 `_fg` drop 递减 `in_flight`（无重入锁）。
         }
     });
 }
@@ -175,7 +208,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.request_repaint_after(Duration::from_secs(1));
 
     // ===== 阶段 A：Toast 交接 + 维护决策 + 快照（短临界区，随即放锁）=====
-    let (snapshot, maintenance): (Option<Snapshot>, Option<&'static str>) = {
+    let (snapshot, maintenance, maintenance_fg): (
+        Option<Snapshot>,
+        Option<&'static str>,
+        Option<FetchGuard>,
+    ) = {
         let mut guard = lock_state();
         let Some(st) = guard.as_mut() else {
             return;
@@ -191,7 +228,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 维护性取数决策（首载 / 换选详情 / TOTP 过期）——只挑一种，
         // 完成后的下一帧会再评估剩余需求。
         let mut maintenance: Option<&'static str> = None;
-        if st.error.is_empty() && !st.fetching {
+        if st.error.is_empty() && st.in_flight == 0 {
             if !st.loaded {
                 maintenance = Some("initial");
             } else if st.selected.is_some() && st.detail_for != st.selected {
@@ -206,9 +243,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
             }
         }
-        if maintenance.is_some() {
-            st.fetching = true;
-        }
+        let maintenance_fg = maintenance.map(|_| next_fetch_guard(st));
         let snapshot = Snapshot {
             status_item_count: st.status.item_count,
             loaded: st.loaded,
@@ -222,9 +257,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             query: st.query.clone(),
             unlock_pw: st.unlock_pw.clone(),
             reveal_pw: st.reveal_pw,
-            fetching: st.fetching,
+            fetching: st.in_flight > 0,
         };
-        (Some(snapshot), maintenance)
+        (Some(snapshot), maintenance, maintenance_fg)
     }; // ← 全局守卫在此 drop：渲染与 IPC 全程不持锁。
     let Some(snap) = snapshot else {
         return;
@@ -476,18 +511,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 
     // 维护性取数（阶段 A 决策）：首载 / 详情 / TOTP。
-    if let Some(kind) = maintenance {
-        spawn_maintenance(kind, query.clone(), selected_id.clone());
+    if let (Some(kind), Some(fg)) = (maintenance, maintenance_fg) {
+        spawn_maintenance(kind, fg, query.clone(), selected_id.clone());
     }
-    // 用户动作派发（各自起线程；fetching 标志在派发前置位）。
-    if want_refresh {
-        mark_fetching();
+    // 用户动作派发（各自持有 FetchGuard；全部步骤结束后才递减 in_flight）。
+    if want_refresh && let Some(fg) = begin_fetch() {
         let query = query.clone();
-        bg_thread(move |mut c| {
+        bg_thread(Some(fg), move |mut c| {
+            let status = c.status();
             let mut guard = lock_state();
             let Some(st) = guard.as_mut() else { return };
-            st.fetching = false;
-            match c.status() {
+            match status {
                 Ok(status) => st.status = status,
                 Err(e) => {
                     st.error = e;
@@ -498,62 +532,47 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             apply_search(query, &mut c);
         });
     }
-    if want_search {
-        mark_fetching();
+    if want_search && let Some(fg) = begin_fetch() {
         let query = query;
-        bg_thread(move |mut c| apply_search(query, &mut c));
+        bg_thread(Some(fg), move |mut c| apply_search(query, &mut c));
     }
-    if let Some(id) = pending_select {
-        mark_fetching();
-        bg_thread(move |mut c| {
+    if let Some(id) = pending_select && let Some(fg) = begin_fetch() {
+        bg_thread(Some(fg), move |mut c| {
             apply_detail(&id, &mut c);
             apply_totp(&id, &mut c);
         });
     }
-    if want_backup {
-        mark_fetching();
-        bg_thread(move |mut c| {
-            let result = c.backup_now().map_err(|e| e.to_string());
-            let mut guard = lock_state();
-            let Some(st) = guard.as_mut() else { return };
-            st.fetching = false;
-            drop(guard);
-            match result {
+    if want_backup && let Some(fg) = begin_fetch() {
+        bg_thread(Some(fg), move |mut c| {
+            match c.backup_now() {
                 Ok(path) => push_toast(ToastTone::Success, "备份完成", format!("快照已写入 {path}")),
                 Err(e) => push_toast(ToastTone::Error, "备份失败", e),
             }
         });
     }
-    if want_generate {
-        mark_fetching();
-        bg_thread(move |mut c| {
-            let result = c.generate(20).map_err(|e| e.to_string());
-            let mut guard = lock_state();
-            let Some(st) = guard.as_mut() else { return };
-            st.fetching = false;
-            drop(guard);
-            match result {
+    if want_generate && let Some(fg) = begin_fetch() {
+        let generation = fg.0;
+        bg_thread(Some(fg), move |mut c| {
+            match c.generate(20) {
                 Ok(pw) => {
-                    // 复制需要 UI 线程的剪贴板句柄：经 Toast 队列外的一条
-                    // 待复制槽交接（见 COPY_REQUEST）。
-                    COPY_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).replace(pw);
+                    if SESSION_GEN.load(Ordering::Acquire) == generation {
+                        // 复制需要 UI 线程的剪贴板句柄：经待复制槽交接（见 COPY_REQUEST）。
+                        COPY_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).replace(pw);
+                    }
                 }
                 Err(e) => push_toast(ToastTone::Error, "生成失败", e),
             }
         });
     }
-    if want_unlock_service {
+    if want_unlock_service && let Some(fg) = begin_fetch() {
         let pw = unlock_pw.clone();
-        mark_fetching();
-        bg_thread(move |mut c| {
+        bg_thread(Some(fg), move |mut c| {
             let result = c
                 .unlock(&pw)
                 .map(|_| ())
-                .map_err(|e| e.to_string())
-                .and_then(|_| c.status().map_err(|e| e.to_string()));
+                .and_then(|_| c.status());
             let mut guard = lock_state();
             let Some(st) = guard.as_mut() else { return };
-            st.fetching = false;
             match result {
                 Ok(status) => {
                     st.status = status;
@@ -572,7 +591,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut c2 = match DaemonClient::connect(&daemon_client::default_socket_path()) {
                 Ok(c) => c,
                 Err(e) => {
-                    push_toast(ToastTone::Error, "解锁服务失败", e.to_string());
+                    push_toast(ToastTone::Error, "解锁服务失败", e);
                     return;
                 }
             };
@@ -585,7 +604,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let exit_local = want_local || want_lock_service;
     // 锁定服务：后台线程执行 IPC，完成后 Toast（状态已清，走模块级队列）。
     if want_lock_service {
-        bg_thread(move |mut c| match c.lock() {
+        bg_thread(None, move |mut c| match c.lock() {
             Ok(()) => push_toast(ToastTone::Success, "服务已锁定", "keyvaultd 内存明文已擦除；已切回本地模式".to_owned()),
             Err(e) => push_toast(ToastTone::Error, "锁定服务失败", format!("已切回本地模式：{e}")),
         });
@@ -610,17 +629,20 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 /// 后台线程 → UI 的待复制槽（剪贴板句柄只在 UI 线程使用）。
 static COPY_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 
-/// 置 fetching 标志（派发后台取数前调用；短临界区）。
-fn mark_fetching() {
-    let mut guard = lock_state();
-    if let Some(st) = guard.as_mut() {
-        st.fetching = true;
-    }
+/// 持锁前提下递增在途计数并返回守卫。
+fn next_fetch_guard(st: &mut DaemonUiState) -> FetchGuard {
+    st.in_flight += 1;
+    FetchGuard(SESSION_GEN.load(Ordering::Acquire))
+}
+
+/// 递增在途计数（派发后台取数前调用；短临界区）。
+fn begin_fetch() -> Option<FetchGuard> {
+    lock_state().as_mut().map(next_fetch_guard)
 }
 
 /// 维护性取数线程（首载 / 详情 / TOTP；阶段 A 决策派发）。
-fn spawn_maintenance(kind: &'static str, query: String, selected: Option<String>) {
-    bg_thread(move |mut c| match kind {
+fn spawn_maintenance(kind: &'static str, fg: FetchGuard, query: String, selected: Option<String>) {
+    bg_thread(Some(fg), move |mut c| match kind {
         "initial" => apply_search(query, &mut c),
         "detail" => {
             if let Some(id) = selected {
@@ -638,10 +660,9 @@ fn spawn_maintenance(kind: &'static str, query: String, selected: Option<String>
 
 /// 搜索结果写回（短临界区；失败写错误文案）。
 fn apply_search(query: String, client: &mut DaemonClient) {
-    let result = client.list(&query, 100).map_err(|e| e.to_string());
+    let result = client.list(&query, 100);
     let mut guard = lock_state();
     let Some(st) = guard.as_mut() else { return };
-    st.fetching = false;
     match result {
         Ok(items) => {
             st.items = items;
@@ -652,12 +673,14 @@ fn apply_search(query: String, client: &mut DaemonClient) {
     }
 }
 
-/// 详情写回（成功推进 detail_for）。
+/// 详情写回（仅当选中条目仍匹配时更新，防旧响应覆盖新选）。
 fn apply_detail(id: &str, client: &mut DaemonClient) {
-    let result = client.get(id).map_err(|e| e.to_string());
+    let result = client.get(id);
     let mut guard = lock_state();
     let Some(st) = guard.as_mut() else { return };
-    st.fetching = false;
+    if st.selected.as_deref() != Some(id) {
+        return;
+    }
     match result {
         Ok(d) => {
             st.detail = Some(d);
@@ -668,7 +691,7 @@ fn apply_detail(id: &str, client: &mut DaemonClient) {
     }
 }
 
-/// TOTP 现码写回（仅在选中条目需要 TOTP 时请求）。
+/// TOTP 现码写回（仅在选中条目仍匹配且需要 TOTP 时请求 / 写回）。
 fn apply_totp(id: &str, client: &mut DaemonClient) {
     let needs = {
         let guard = lock_state();
@@ -678,10 +701,12 @@ fn apply_totp(id: &str, client: &mut DaemonClient) {
     if !needs {
         return;
     }
-    let result = client.totp(id).map_err(|e| e.to_string());
+    let result = client.totp(id);
     let mut guard = lock_state();
     let Some(st) = guard.as_mut() else { return };
-    st.fetching = false;
+    if st.selected.as_deref() != Some(id) {
+        return;
+    }
     match result {
         Ok(t) => st.totp = Some((t.code, t.remaining_secs.max(1), Instant::now())),
         Err(e) => st.error = e,

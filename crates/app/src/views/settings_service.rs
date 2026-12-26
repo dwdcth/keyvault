@@ -42,6 +42,9 @@ struct ServiceLocal {
 /// 整体刷新：连接默认 socket + status（~500ms 预算，失败 → None）。
 fn refresh(local: &mut ServiceLocal) {
     local.status = daemon_client::probe_default();
+    if local.status.as_ref().is_none_or(|s| s.locked || !s.lan.enabled) {
+        local.pairing = None;
+    }
     local.last_probe = Some(Instant::now());
 }
 
@@ -60,6 +63,9 @@ fn refresh_lan(local: &mut ServiceLocal) {
         && let Ok(lan) = client.lan_status()
         && let Some(status) = &mut local.status
     {
+        if !lan.enabled {
+            local.pairing = None;
+        }
         status.lan = lan;
     }
 }
@@ -180,12 +186,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .w_fill()
                         .response()
                         .submitted();
+                    let pw_empty = local.unlock_pw.is_empty();
                     if ui.button("解锁服务")
                         .primary()
                         .small()
                         .icon(IconName::Unlock)
+                        .disabled(pw_empty)
                         .clicked()
-                        || (submitted && !local.unlock_pw.is_empty())
+                        || (submitted && !pw_empty)
                     {
                         want_unlock = true;
                     }
@@ -387,14 +395,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             app.cfg.lan.enabled = false;
             app.toast_err("请填写监听地址", "形如 192.168.1.5:8443");
         } else {
-            // Wave 8：先起服务，成功后才持久化 `cfg.lan.enabled = true`；
-            // 失败回滚内存开关（配置文件从未写过 true，无残留）。
-            app.cfg.lan.bind = bind.clone();
+            // Wave 8：先起服务，成功后才持久化 `cfg.lan.enabled = true` 与 `bind`；
+            // 失败不改写内存中的 `cfg.lan.bind` 并回滚开关（配置文件无残留）。
             let (read_only, hide_export) = (app.cfg.lan.read_only, app.cfg.lan.hide_export);
             match DaemonClient::connect(&socket_path).and_then(|mut c| {
                 c.lan_enable(&bind, read_only, hide_export)
             }) {
                 Ok(info) => {
+                    app.cfg.lan.bind = bind;
                     app.cfg.lan.enabled = true;
                     app.save_cfg();
                     app.toast_ok("局域网共享已启动", format!("监听 {}", info.bind));
@@ -412,6 +420,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         app.save_cfg();
         match DaemonClient::connect(&socket_path).and_then(|mut c| c.lan_disable()) {
             Ok(()) => {
+                local.pairing = None;
                 app.toast_ok("局域网共享已停止", "LAN 监听已关闭");
                 refresh_lan(&mut local);
             }
@@ -437,7 +446,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     }
     if let Some(fp) = want_copy_fp {
-        app.copy_secret(&fp, "TLS 指纹");
+        if crate::platform::copy_text(&fp) {
+            app.toast_ok(
+                "已复制",
+                "TLS 指纹已进入剪贴板（不启动自动清空倒计时）",
+            );
+        } else {
+            app.toast_err("复制失败", "剪贴板不可用");
+        }
     }
 
     // 写回局部状态。

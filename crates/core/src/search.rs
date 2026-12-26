@@ -98,14 +98,30 @@ fn filter_items_ctx<'a>(
     filter: &SearchFilter,
     ctx: &QueryContext,
 ) -> Vec<&'a VaultItem> {
-    let matched: Vec<&VaultItem> = items.iter().filter(|item| matches(item, filter)).collect();
-
     let query = filter.query.trim();
-    if query.is_empty() {
+    let parsed = if query.is_empty() {
+        None
+    } else {
+        Some(search_query::parse(query))
+    };
+    let include_trash = filter.show_trash
+        || parsed.as_ref().is_some_and(|q| q.is_trash == Some(true));
+    let effective_filter = if include_trash != filter.show_trash {
+        let mut f = filter.clone();
+        f.show_trash = true;
+        std::borrow::Cow::Owned(f)
+    } else {
+        std::borrow::Cow::Borrowed(filter)
+    };
+    let matched: Vec<&VaultItem> = items
+        .iter()
+        .filter(|item| matches(item, &effective_filter))
+        .collect();
+
+    let Some(parsed) = parsed else {
         return matched;
-    }
+    };
     // 高级语法：限定词先过滤（无限定词时零开销直通）。
-    let parsed = search_query::parse(query);
     let limited: Vec<&VaultItem> = if search_query::has_limiters(&parsed) {
         matched
             .into_iter()
@@ -452,6 +468,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(result_ids(&filter_items(&items, &with_trash)), ["d-1", "d-2"]);
+        // 即使 show_trash == false，显式 is:trash 也应匹配已删条目（不含存活条目）。
+        let query_trash = SearchFilter {
+            query: "is:trash GitHub".into(),
+            show_trash: false,
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&items, &query_trash)), ["d-1"]);
     }
 
     #[test]

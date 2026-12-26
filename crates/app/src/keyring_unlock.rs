@@ -123,12 +123,18 @@ fn try_auto_unlock_on(app: &mut KeyVaultApp, entry: &dyn KeyringOps) {
     let Some(password) = load_on(entry) else {
         return; // 未启用 / 密钥环不可用：静默 no-op
     };
-    if app.try_unlock(password.as_str()).is_ok() {
-        app.toast_ok("已通过系统密钥环解锁", "快捷解锁生效，无需手动输入主密码");
-    } else {
-        // 坏凭据（库文件已换密码等）：静默清除存储，回退手动输密码，不 toast
-        // 错误避免启动骚扰。
-        let _ = clear_on(entry);
+    match app.try_unlock(password.as_str()) {
+        Ok(()) => {
+            app.toast_ok("已通过系统密钥环解锁", "快捷解锁生效，无需手动输入主密码");
+        }
+        Err(keyvault_core::error::CoreError::BadPassword) => {
+            // 坏凭据（库文件已换密码等）：静默清除存储，回退手动输密码，不 toast
+            // 错误避免启动骚扰。
+            let _ = clear_on(entry);
+        }
+        Err(_) => {
+            // 瞬态 IO / 格式错误：保留已存凭据，避免误删。
+        }
     }
 }
 
@@ -365,6 +371,29 @@ mod tests {
         assert!(app.toasts.is_empty(), "失败路径不应 toast（避免启动骚扰）");
         // 坏凭据被静默清除（回退手动输密码）。
         assert!(load_on(&entry).is_none(), "坏凭据应已从密钥环清除");
+    }
+
+    #[test]
+    fn try_auto_unlock_transient_io_error_preserves_credential() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let missing_vault = dir.path().join("temporarily-missing.kvlt");
+        let mut app = KeyVaultApp::new(
+            None,
+            AppConfig::default(),
+            dir.path().join("config.toml"),
+            missing_vault,
+        );
+        app.locked = true;
+        app.first_run = false;
+        let entry = MockEntry::default();
+        store_on(&entry, "right-pw").expect("存入失败");
+        try_auto_unlock_on(&mut app, &entry);
+        assert!(app.locked);
+        assert!(app.toasts.is_empty());
+        assert_eq!(
+            load_on(&entry).expect("瞬态 IO 错误不应清除已存凭据").as_str(),
+            "right-pw"
+        );
     }
 
     #[test]

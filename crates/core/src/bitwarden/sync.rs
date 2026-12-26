@@ -115,10 +115,11 @@ pub fn decrypt_sync(
             None => user_key,
         };
         if let Some((item, mapping)) = cipher_to_item(cipher, key, &account_id) {
-            if let Some(fido_list) = cipher
-                .login
-                .as_ref()
-                .and_then(|l| l.fido2_credentials.as_deref())
+            if !item.deleted
+                && let Some(fido_list) = cipher
+                    .login
+                    .as_ref()
+                    .and_then(|l| l.fido2_credentials.as_deref())
             {
                 for dto in fido_list {
                     if let Some(cred) = decrypt_fido2_credential(dto, key) {
@@ -159,6 +160,16 @@ fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<P
     let id = decrypt_field(key, dto.credential_id.as_deref()?)?;
     let rp_id = decrypt_field(key, dto.rp_id.as_deref()?)?;
     if id.is_empty() || rp_id.is_empty() {
+        return None;
+    }
+    let raw_id = if let Some(b64) = id.strip_prefix("b64.") {
+        decode_b64_flex(b64)?
+    } else if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
+        uuid.as_bytes().to_vec()
+    } else {
+        id.as_bytes().to_vec()
+    };
+    if raw_id.is_empty() {
         return None;
     }
     let alg_name = dto
@@ -215,6 +226,7 @@ fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<P
 
     Some(PasskeyCredential {
         id,
+        raw_id,
         rp_id,
         user_name,
         user_display_name,
@@ -338,6 +350,9 @@ fn cipher_to_item(
 /// `BitwardenClient::create_cipher` / `update_cipher`）。
 pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -> ApplyReport {
     let mut report = ApplyReport::default();
+    if !vault.accounts.iter().any(|a| a.id == account_id) {
+        return report;
+    }
 
     // P0-11：一次建索引替代逐条线性扫——cipher_id →（本地条目 id，映射
     // 快照）与 条目 id → 下标（HashMap，O(N*M) → O(N+M)；键值克隆断开
@@ -447,8 +462,11 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
     }
 
     // 远端 Passkeys（login.fido2Credentials）按 credential id upsert，
-    // 签名计数器取较大值防止回退。
+    // 跳过本地删除墓碑，签名计数器取较大值防止回退。
     for cred in &remote.passkeys {
+        if vault.sync_state.deleted_passkey_ids.contains(&cred.id) {
+            continue;
+        }
         match vault.passkeys.iter_mut().find(|p| p.id == cred.id) {
             Some(existing) => {
                 let kept_count = existing.sign_count.max(cred.sign_count);

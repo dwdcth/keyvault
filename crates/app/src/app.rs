@@ -530,6 +530,7 @@ impl KeyVaultApp {
             self.locked = false;
             self.first_run = false;
             self.refresh_tray();
+            self.touch_auto_lock();
             self.refresh_watchtower();
             self.push_toast(ToastTone::Info, "演示数据就绪", "已载入示例条目，可随意浏览");
         }
@@ -672,12 +673,15 @@ impl KeyVaultApp {
         if let Some(ids) = cache_hit {
             return ids;
         }
-        let filter = self.search_filter();
+        let mut filter = self.search_filter();
+        let query_trash =
+            keyvault_core::search_query::parse(&self.vault_search).is_trash == Some(true);
+        if query_trash {
+            filter.show_trash = true;
+        }
         let mut hits: Vec<&VaultItem> = keyvault_core::search::filter_items_named(vault, &filter);
-        // 回收站模式只显示已删除条目；普通模式只显示存活条目。
-        // （`search::filter_items` 的 `show_trash` 语义是「回收站条目
-        // 参与匹配」，在此收窄为纯回收站视图。）
-        if self.vault_show_trash {
+        // 回收站模式或 `is:trash` 只显示已删除条目；普通模式只显示存活条目。
+        if self.vault_show_trash || query_trash {
             hits.retain(|item| item.deleted);
         } else {
             hits.retain(|item| !item.deleted);

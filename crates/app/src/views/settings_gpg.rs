@@ -6,6 +6,7 @@
 //! 私钥口令与明文只驻留会话内存，绝不落盘 / 打印。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use cpui::{FileDialog, IconName, Style, Tone, Ui};
@@ -22,6 +23,23 @@ const LABEL_W: f32 = 156.0;
 /// 后台操作结果交接槽（worker → UI 线程下一帧取用；drain 即清）。
 static GPG_OUTCOMES: Mutex<Vec<GpgOutcome>> = Mutex::new(Vec::new());
 
+/// 锁定清理代际（`clear_on_lock` 递增，丢弃在途旧结果并在下帧擦除面板草稿）。
+static LOCK_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 锁定清理钩子（`app_security::lock_now` 调用）：清空交接槽并推进清理代际，
+/// 防止解密明文 / 私钥 Armor 跨越锁屏边界保留。
+pub fn clear_on_lock() {
+    LOCK_GEN.fetch_add(1, Ordering::AcqRel);
+    GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// 仅在锁定代际未变化时写入结果槽（防止锁屏前在途任务完成后回填明文）。
+fn push_outcome(generation: u64, outcome: GpgOutcome) {
+    if LOCK_GEN.load(Ordering::Acquire) == generation {
+        GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner()).push(outcome);
+    }
+}
+
 /// 后台 GPG 操作完成结果（worker 写入 [`GPG_OUTCOMES`]，渲染帧 drain）。
 enum GpgOutcome {
     /// 密钥生成完成（含公私钥 Armor）。
@@ -34,6 +52,8 @@ enum GpgOutcome {
     Encrypt(String),
     /// 解密明文完成（仅会话内存驻留）。
     Decrypt(String),
+    /// 操作失败（仅用于解除 `busy` 状态；错误 Toast 经 `GpgOpDone` 发出）。
+    Failed,
 }
 
 /// 分段标签：密钥生成 / 签名验签 / 加解密。
@@ -61,6 +81,8 @@ struct GpgState {
     tab: GpgTab,
     /// 本状态最近对齐的锁定纪元（`app.lock_epoch` 变化即清空全部明文）。
     epoch: u64,
+    /// 本状态最近对齐的锁定清理代际（`clear_on_lock` 推进即清空全部明文）。
+    lock_gen: u64,
     /// 后台操作进行中（按钮禁用防重入）。
     busy: bool,
     user_id: String,
@@ -85,19 +107,22 @@ struct GpgState {
     reveal_decrypted: bool,
 }
 
-/// 锁定纪元推进 → 清空面板内全部明文（口令 / 私钥 Armor / 明文 / 密文结果）。
+/// 锁定纪元或清理代际推进 → 清空面板内全部明文（口令 / 私钥 Armor / 待签文本 / 明文 / 密文结果）。
 ///
 /// 公开材料（验签公钥 / 原文）不属机密，保留以减少用户重输成本。
 fn wipe_secrets_on_epoch(st: &mut GpgState, epoch: u64) {
-    if st.epoch == epoch {
+    let lock_gen = LOCK_GEN.load(Ordering::Acquire);
+    if st.epoch == epoch && st.lock_gen == lock_gen {
         return;
     }
     st.epoch = epoch;
+    st.lock_gen = lock_gen;
     st.keygen_password.clear();
     st.keygen = None;
     st.reveal_secret = false;
     st.sign_secret.clear();
     st.sign_password.clear();
+    st.sign_text.clear();
     st.signature.clear();
     st.enc_plain.clear();
     st.encrypted.clear();
@@ -127,6 +152,7 @@ fn drain_outcomes(st: &mut GpgState) {
                 st.decrypted = Some(plain);
                 st.reveal_decrypted = false;
             }
+            GpgOutcome::Failed => {}
         }
     }
 }
@@ -136,9 +162,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 文件对话框结果每帧无条件轮询（任何按钮分支之前）。
     poll_save_dialogs(app, ui);
     let mut st: GpgState = ui.local_mut(LOCAL_KEY, GpgState::default, |s| s.clone());
-    // 后台结果采纳 + 锁定纪元失效（明文自清空）。
-    drain_outcomes(&mut st);
+    // 锁定纪元 / 清理代际失效先擦除，再采纳本代际后台结果。
     wipe_secrets_on_epoch(&mut st, app.lock_epoch);
+    drain_outcomes(&mut st);
 
     let t = ui.theme();
     let card = card_style(&t);
@@ -230,17 +256,14 @@ fn write_armor(path: &Path, text: &str, secret: bool) -> std::io::Result<()> {
 
 /// 密钥生成段：User ID + 可选口令 → 指纹 / 公钥 Armor / 私钥 Armor（默认遮蔽）。
 fn keygen_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut GpgState) {
-    let mut submitted = false;
     field(ui, "User ID", false, |ui| {
-        submitted |= ui
-            .text_input(&mut st.user_id)
+        ui.text_input(&mut st.user_id)
             .placeholder("Name <email>")
-            .w_fill()
-            .response()
-            .submitted();
+            .w_fill();
     });
+    let mut submitted = false;
     field(ui, "私钥口令", false, |ui| {
-        submitted |= ui
+        submitted = ui
             .text_input(&mut st.keygen_password)
             .password()
             .revealable()
@@ -252,7 +275,7 @@ fn keygen_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut GpgState) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text("ed25519 + curve25519（AES256 / SHA2-256）").text_sm().muted().w_fill();
         if ui.button("生成密钥对").primary().small().icon(IconName::Plus).disabled(st.busy).clicked()
-            || (submitted && !st.busy)
+            || (submitted && !st.busy && !st.user_id.trim().is_empty())
         {
             do_keygen(app, st);
         }
@@ -338,7 +361,7 @@ fn signverify_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut GpgState)
     });
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         if ui.button("生成 Detached 签名").primary().small().icon(IconName::Edit).disabled(st.busy).clicked()
-            || (submitted && !st.busy)
+            || (submitted && !st.busy && !st.sign_secret.trim().is_empty() && !st.sign_text.is_empty())
         {
             do_sign(app, st);
         }
@@ -460,6 +483,7 @@ fn do_keygen(app: &mut KeyVaultApp, st: &mut GpgState) {
     if uid.is_empty() { app.toast_err("无法生成", "请先填写 User ID（如 Name <email>）"); return; }
     let pw = (!st.keygen_password.is_empty()).then(|| st.keygen_password.clone());
     let Some(bus) = app.bus.clone() else { return; };
+    let generation = LOCK_GEN.load(Ordering::Acquire);
     st.busy = true;
     bus.spawn(move |bus| {
         match keyvault_gpg_tools::generate(&uid, pw.as_deref()) {
@@ -467,11 +491,13 @@ fn do_keygen(app: &mut KeyVaultApp, st: &mut GpgState) {
                 let out = KeygenOut { fingerprint: kp.fingerprint.clone(), user_id: kp.user_id,
                     key_type: kp.key_type.to_owned(), armored_public: kp.armored_public,
                     armored_secret: kp.armored_secret };
-                GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(GpgOutcome::Keygen(out));
+                push_outcome(generation, GpgOutcome::Keygen(out));
                 bus.send(AppMsg::GpgOpDone(Ok(format!("密钥对已生成：指纹 {fp}", fp = kp.fingerprint))));
             }
-            Err(e) => bus.send(AppMsg::GpgOpDone(Err(format!("密钥生成失败：{e}")))),
+            Err(e) => {
+                push_outcome(generation, GpgOutcome::Failed);
+                bus.send(AppMsg::GpgOpDone(Err(format!("密钥生成失败：{e}"))));
+            }
         }
     });
 }
@@ -483,15 +509,18 @@ fn do_sign(app: &mut KeyVaultApp, st: &mut GpgState) {
     let pw = (!st.sign_password.is_empty()).then(|| st.sign_password.clone());
     let text = st.sign_text.clone();
     let Some(bus) = app.bus.clone() else { return; };
+    let generation = LOCK_GEN.load(Ordering::Acquire);
     st.busy = true;
     bus.spawn(move |bus| {
         match keyvault_gpg_tools::sign_text(&secret, pw.as_deref(), &text) {
             Ok(sig) => {
-                GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(GpgOutcome::Sign(sig));
+                push_outcome(generation, GpgOutcome::Sign(sig));
                 bus.send(AppMsg::GpgOpDone(Ok("已生成 Detached ASCII Armor 签名".to_owned())));
             }
-            Err(e) => bus.send(AppMsg::GpgOpDone(Err(format!("签名失败：{e}")))),
+            Err(e) => {
+                push_outcome(generation, GpgOutcome::Failed);
+                bus.send(AppMsg::GpgOpDone(Err(format!("签名失败：{e}"))));
+            }
         }
     });
 }
@@ -506,17 +535,16 @@ fn do_verify(app: &mut KeyVaultApp, st: &mut GpgState) {
     }
     let text = st.verify_text.clone();
     let Some(bus) = app.bus.clone() else { return; };
+    let generation = LOCK_GEN.load(Ordering::Acquire);
     st.busy = true;
     bus.spawn(move |bus| {
         match keyvault_gpg_tools::verify_text(&public, &text, &sig) {
             Ok(()) => {
-                GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(GpgOutcome::Verify(true));
+                push_outcome(generation, GpgOutcome::Verify(true));
                 bus.send(AppMsg::GpgOpDone(Ok("验签通过：签名与公钥、原文匹配".to_owned())));
             }
             Err(e) => {
-                GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(GpgOutcome::Verify(false));
+                push_outcome(generation, GpgOutcome::Verify(false));
                 bus.send(AppMsg::GpgOpDone(Err(format!("验签失败：{e}"))));
             }
         }
@@ -529,15 +557,18 @@ fn do_encrypt(app: &mut KeyVaultApp, st: &mut GpgState) {
     if recipient.is_empty() { app.toast_err("无法加密", "请先粘贴收件人公钥 Armor"); return; }
     let plain = st.enc_plain.clone();
     let Some(bus) = app.bus.clone() else { return; };
+    let generation = LOCK_GEN.load(Ordering::Acquire);
     st.busy = true;
     bus.spawn(move |bus| {
         match keyvault_gpg_tools::encrypt_text(&[recipient.as_str()], &plain) {
             Ok(msg) => {
-                GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(GpgOutcome::Encrypt(msg));
+                push_outcome(generation, GpgOutcome::Encrypt(msg));
                 bus.send(AppMsg::GpgOpDone(Ok("加密完成：已生成 ASCII Armor 密文".to_owned())));
             }
-            Err(e) => bus.send(AppMsg::GpgOpDone(Err(format!("加密失败：{e}")))),
+            Err(e) => {
+                push_outcome(generation, GpgOutcome::Failed);
+                bus.send(AppMsg::GpgOpDone(Err(format!("加密失败：{e}"))));
+            }
         }
     });
 }
@@ -552,15 +583,18 @@ fn do_decrypt(app: &mut KeyVaultApp, st: &mut GpgState) {
     }
     let pw = (!st.dec_password.is_empty()).then(|| st.dec_password.clone());
     let Some(bus) = app.bus.clone() else { return; };
+    let generation = LOCK_GEN.load(Ordering::Acquire);
     st.busy = true;
     bus.spawn(move |bus| {
         match keyvault_gpg_tools::decrypt_text(&secret, pw.as_deref(), &cipher) {
             Ok(plain) => {
-                GPG_OUTCOMES.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(GpgOutcome::Decrypt(plain));
+                push_outcome(generation, GpgOutcome::Decrypt(plain));
                 bus.send(AppMsg::GpgOpDone(Ok("解密完成：明文默认遮蔽，点击眼睛图标显示或复制".to_owned())));
             }
-            Err(e) => bus.send(AppMsg::GpgOpDone(Err(format!("解密失败：{e}")))),
+            Err(e) => {
+                push_outcome(generation, GpgOutcome::Failed);
+                bus.send(AppMsg::GpgOpDone(Err(format!("解密失败：{e}"))));
+            }
         }
     });
 }

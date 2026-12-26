@@ -104,27 +104,58 @@ pub(super) fn render_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 返回末尾 token 的起始字节索引（UTF-8 安全，兼容全角空格 `\u{3000}` 等多字节空白）。
-fn last_token_start(query: &str) -> usize {
-    query.rfind(char::is_whitespace).map_or(0, |i| {
-        i + query[i..].chars().next().map_or(1, char::len_utf8)
-    })
+/// 引号感知扫描末尾正在输入的 token 起始字节索引（UTF-8 安全，兼容全角空格）。
+///
+/// 引号内的空白不截断 token（如 `folder:"My Work`）；引号外以空白结尾时返回 `None`。
+fn scan_last_token(query: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut token_start: Option<usize> = None;
+    let mut ended_with_ws = false;
+
+    for (idx, ch) in query.char_indices() {
+        if escaped {
+            escaped = false;
+            ended_with_ws = false;
+            token_start.get_or_insert(idx);
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            ended_with_ws = false;
+            token_start.get_or_insert(idx);
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            ended_with_ws = false;
+            token_start.get_or_insert(idx);
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            token_start = None;
+            ended_with_ws = true;
+        } else {
+            ended_with_ws = false;
+            token_start.get_or_insert(idx);
+        }
+    }
+
+    if ended_with_ws { None } else { token_start }
 }
 
-/// 提取末尾正在输入的 token（末尾为空白或整体为空时返回 `None`）。
+/// 提取末尾正在输入的 token（末尾为空白且不在引号内，或整体为空时返回 `None`）。
 fn active_token(query: &str) -> Option<&str> {
-    if query.is_empty() || query.ends_with(char::is_whitespace) {
-        return None;
-    }
-    let idx = last_token_start(query);
+    let idx = scan_last_token(query)?;
     let tok = &query[idx..];
     (!tok.is_empty()).then_some(tok)
 }
 
-/// 若值包含空白，则用双引号包裹（对齐 `search_query::parse` 引号语义）。
+/// 若值包含空白或双引号，则转义内嵌 `"` 并用双引号包裹（对齐 `search_query::parse` 引号语义）。
 fn format_value(prefix: &str, value: &str) -> String {
-    if value.contains(char::is_whitespace) {
-        format!("{prefix}\"{value}\"")
+    if value.contains(char::is_whitespace) || value.contains('"') {
+        let escaped = value.replace('"', "\\\"");
+        format!("{prefix}\"{escaped}\"")
     } else {
         format!("{prefix}{value}")
     }
@@ -140,9 +171,12 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
     if let Some(colon) = tok.find(':') {
         let prefix_raw = &tok[..=colon];
         let prefix = prefix_raw.to_ascii_lowercase();
-        let partial = tok[colon + 1..]
-            .trim_start_matches('"')
-            .to_lowercase();
+        let partial_raw = &tok[colon + 1..];
+        let partial = if let Some(rest) = partial_raw.strip_prefix('"') {
+            rest.replace("\\\"", "\"").to_lowercase()
+        } else {
+            partial_raw.to_lowercase()
+        };
 
         match prefix.as_str() {
             "type:" | "kind:" => push_static(&mut out, prefix_raw, TYPE_VALUES, &partial),
@@ -150,7 +184,7 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
             "is:" => push_static(&mut out, prefix_raw, IS_VALUES, &partial),
             "tag:" => {
                 let mut set = BTreeSet::new();
-                for item in &vault.items {
+                for item in vault.items.iter().filter(|i| !i.deleted) {
                     for tag in &item.tags {
                         if contains_ci(tag, &partial) {
                             set.insert(tag.as_str());
@@ -179,7 +213,7 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
             }
             "user:" | "username:" => {
                 let mut set = BTreeSet::new();
-                for item in &vault.items {
+                for item in vault.items.iter().filter(|i| !i.deleted) {
                     if !item.username.is_empty() && contains_ci(&item.username, &partial) {
                         set.insert(item.username.as_str());
                     }
@@ -188,7 +222,7 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
             }
             "url:" | "site:" | "domain:" => {
                 let mut set = BTreeSet::new();
-                for item in &vault.items {
+                for item in vault.items.iter().filter(|i| !i.deleted) {
                     for url in &item.urls {
                         let host = extract_host(url);
                         if !host.is_empty() && contains_ci(host, &partial) {
@@ -222,7 +256,7 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
 
 /// 用选中的补全文本替换末尾 token（完整条件补尾随空格）。
 pub(super) fn apply_suggestion(query: &str, token: &str, complete: bool) -> String {
-    let head_len = last_token_start(query);
+    let head_len = scan_last_token(query).unwrap_or(query.len());
     let mut out = String::with_capacity(head_len + token.len() + 1);
     out.push_str(&query[..head_len]);
     out.push_str(token);
@@ -264,12 +298,25 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
 }
 
 fn extract_host(url: &str) -> &str {
-    let stripped = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or(url.trim());
-    stripped.split('/').next().unwrap_or_default()
+    let trimmed = url.trim();
+    let has_ci_prefix = |s: &str, prefix: &str| {
+        s.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if has_ci_prefix(trimmed, "passkey:") || has_ci_prefix(trimmed, "otpauth:") {
+        return "";
+    }
+    let stripped = if has_ci_prefix(trimmed, "https://") {
+        &trimmed[8..]
+    } else if has_ci_prefix(trimmed, "http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = stripped.split(['/', '?', '#']).next().unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 #[cfg(test)]
@@ -315,5 +362,65 @@ mod tests {
             apply_suggestion("is:fav\u{3000}has:p", "has:passkey", true),
             "is:fav\u{3000}has:passkey "
         );
+    }
+
+    #[test]
+    fn quote_aware_tokens_and_escaping() {
+        let mut vault = Vault::default();
+        vault.folders.push(keyvault_core::model::Folder {
+            id: "f1".to_owned(),
+            name: "My Work".to_owned(),
+            parent_id: None,
+        });
+        vault.folders.push(keyvault_core::model::Folder {
+            id: "f2".to_owned(),
+            name: "VIP \"Prod\"".to_owned(),
+            parent_id: None,
+        });
+
+        assert_eq!(active_token("is:fav folder:\"My Work"), Some("folder:\"My Work"));
+        let opts = suggestions(&vault, "is:fav folder:\"My Work");
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].token, "folder:\"My Work\"");
+        assert_eq!(
+            apply_suggestion("is:fav folder:\"My Work", &opts[0].token, true),
+            "is:fav folder:\"My Work\" "
+        );
+        assert_eq!(format_value("folder:", "VIP \"Prod\""), "folder:\"VIP \\\"Prod\\\"\"");
+        assert_eq!(active_token("is:fav folder:\"My Work\" "), None);
+    }
+
+    #[test]
+    fn skips_deleted_items_and_cleans_hosts() {
+        let mut vault = crate::demo::demo_vault();
+        vault.items.clear();
+        let mut alive = crate::demo::demo_vault().items[0].clone();
+        alive.deleted = false;
+        alive.username = "alive-user".to_owned();
+        alive.tags = vec!["alive-tag".to_owned()];
+        alive.urls = vec![
+            "HTTPS://user:pass@Sub.Example.com:8443/path?q=1#frag".to_owned(),
+            "passkey://github.com/cred".to_owned(),
+            "OTPAUTH://totp/GitHub:alice?secret=AAA".to_owned(),
+        ];
+        let mut trashed = alive.clone();
+        trashed.id = "trash-1".to_owned();
+        trashed.deleted = true;
+        trashed.username = "ghost-user".to_owned();
+        trashed.tags = vec!["ghost-tag".to_owned()];
+        trashed.urls = vec!["https://ghost.example.net/login".to_owned()];
+        vault.items.push(alive);
+        vault.items.push(trashed);
+
+        assert!(suggestions(&vault, "tag:ghost").is_empty());
+        assert!(suggestions(&vault, "user:ghost").is_empty());
+        assert!(suggestions(&vault, "site:ghost").is_empty());
+        let urls = suggestions(&vault, "site:");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].token, "site:Sub.Example.com:8443");
+        assert_eq!(extract_host("http://example.com?a=1"), "example.com");
+        assert_eq!(extract_host("https://example.com#top"), "example.com");
+        assert_eq!(extract_host("PASSKEY:abc"), "");
+        assert_eq!(extract_host("otpauth://totp/x"), "");
     }
 }

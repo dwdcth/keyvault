@@ -557,6 +557,105 @@ fn decrypt_sync_and_apply_imports_fido2_passkeys() {
 }
 
 #[test]
+fn decrypt_fido2_decodes_b64_and_uuid_raw_ids() {
+    use base64::Engine as _;
+    use p256::elliptic_curve::Generate as _;
+    use p256::pkcs8::EncodePrivateKey as _;
+
+    let user_key = UserKey::from_raw_64(&[9_u8; 64]).expect("user key");
+    let enc = |plain: &str| user_key.encrypt_str(plain).expect("encrypt").to_ciphertext();
+    let mut rng = rand::rng();
+    let signing_key = p256::ecdsa::SigningKey::generate_from_rng(&mut rng);
+    let pkcs8_der = signing_key.to_pkcs8_der().expect("pkcs8 der");
+    let key_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pkcs8_der.as_bytes());
+
+    let raw_bytes = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x10, 0x20, 0x30, 0x40];
+    let b64_id = format!(
+        "b64.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_bytes)
+    );
+    let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
+    let expected_uuid = uuid::Uuid::parse_str(uuid_str).expect("uuid").as_bytes().to_vec();
+
+    let json = serde_json::json!({
+        "profile": { "id": "p-1", "email": "alice@example.com" },
+        "folders": [],
+        "ciphers": [
+            {
+                "id": "c-b64",
+                "type": 1,
+                "name": enc("B64 Site"),
+                "login": {
+                    "fido2Credentials": [
+                        {
+                            "credentialId": enc(&b64_id),
+                            "keyValue": enc(&key_b64url),
+                            "rpId": enc("b64.example.com")
+                        },
+                        {
+                            "credentialId": enc(uuid_str),
+                            "keyValue": enc(&key_b64url),
+                            "rpId": enc("uuid.example.com")
+                        }
+                    ]
+                }
+            },
+            {
+                "id": "c-deleted",
+                "type": 1,
+                "name": enc("Deleted Site"),
+                "deletedDate": "2026-02-01T00:00:00Z",
+                "login": {
+                    "fido2Credentials": [{
+                        "credentialId": enc("cred-deleted"),
+                        "keyValue": enc(&key_b64url),
+                        "rpId": enc("deleted.example.com")
+                    }]
+                }
+            },
+            {
+                "id": "c-bad-b64",
+                "type": 1,
+                "name": enc("Bad B64 Site"),
+                "login": {
+                    "fido2Credentials": [{
+                        "credentialId": enc("b64.!!!"),
+                        "keyValue": enc(&key_b64url),
+                        "rpId": enc("bad.example.com")
+                    }]
+                }
+            }
+        ]
+    });
+    let sync_resp: SyncResponse = serde_json::from_value(json).expect("parse sync json");
+    let decrypted = decrypt_sync(&sync_resp, &user_key, &BTreeMap::new());
+    assert_eq!(decrypted.passkeys.len(), 2, "已删除条目与损坏 b64. 凭据应跳过");
+
+    let b64_pk = decrypted.passkeys.iter().find(|p| p.id == b64_id).expect("b64 passkey");
+    assert_eq!(b64_pk.raw_id, raw_bytes);
+    assert_eq!(b64_pk.wire_id(), &raw_bytes[..]);
+
+    let uuid_pk = decrypted.passkeys.iter().find(|p| p.id == uuid_str).expect("uuid passkey");
+    assert_eq!(uuid_pk.raw_id, expected_uuid);
+    assert_eq!(uuid_pk.wire_id(), expected_uuid.as_slice());
+
+    // 墓碑过滤：deleted_passkey_ids 中的凭据不得被重新插入或更新。
+    let mut vault = vault_with_account();
+    vault.sync_state.deleted_passkey_ids.insert(b64_id.clone());
+    apply_sync(&mut vault, "local-acc", &decrypted);
+    assert_eq!(vault.passkeys.len(), 1);
+    assert_eq!(vault.passkeys[0].id, uuid_str);
+
+    // 账户不存在时安全早退，不插入条目/passkeys/映射。
+    let mut empty_vault = Vault::default();
+    let report = apply_sync(&mut empty_vault, "deleted-acc", &decrypted);
+    assert_eq!(report.added, 0);
+    assert!(empty_vault.items.is_empty());
+    assert!(empty_vault.passkeys.is_empty());
+    assert!(empty_vault.sync_state.mappings.is_empty());
+}
+
+#[test]
 fn mark_dirty_dirty_items_and_set_mapping() {
     let mut vault = vault_with_account();
     let item_a = plain_item("A");

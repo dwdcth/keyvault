@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 
 use cpui::{IconName, Style, Ui};
+use zeroize::{Zeroize, Zeroizing};
 use keyvault_core::bitwarden::{
     ConflictPair, resolve_conflict_keep_both, resolve_conflict_keep_local,
     resolve_conflict_take_remote,
@@ -35,20 +36,32 @@ const AUTO_SYNC_INTERVALS: &[(&str, &str)] = &[
 ];
 
 /// Bitwarden 同步弹窗草稿（随打开的目标账户一次性初始化）。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct BwSyncDraft {
     account_id: Option<String>,
-    password: String,
+    password: Zeroizing<String>,
     remember: bool,
     auto_sync: bool,
     interval_mins: String,
+}
+
+impl std::fmt::Debug for BwSyncDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BwSyncDraft")
+            .field("account_id", &self.account_id)
+            .field("password", &"«已遮蔽»")
+            .field("remember", &self.remember)
+            .field("auto_sync", &self.auto_sync)
+            .field("interval_mins", &self.interval_mins)
+            .finish()
+    }
 }
 
 impl Default for BwSyncDraft {
     fn default() -> Self {
         Self {
             account_id: None,
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
             remember: false,
             auto_sync: false,
             interval_mins: "15".to_owned(),
@@ -312,10 +325,18 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .and_then(|vault| vault.accounts.iter().find(|a| a.id == account_id).cloned());
     let Some(account) = account else {
         app.bw_sync_target = None;
+        clear_sync_pw(ui);
+        if ui.is_dialog_open("bw_sync_pw") {
+            ui.close_dialog("bw_sync_pw");
+        }
         return;
     };
     let AccountKind::Bitwarden { server_url, email } = account.kind else {
         app.bw_sync_target = None;
+        clear_sync_pw(ui);
+        if ui.is_dialog_open("bw_sync_pw") {
+            ui.close_dialog("bw_sync_pw");
+        }
         return;
     };
     let stored_prefs = app
@@ -334,11 +355,13 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if draft.account_id.as_deref() != Some(account_id.as_str()) {
         draft = BwSyncDraft {
             account_id: Some(account_id.clone()),
-            password: stored_prefs
-                .saved_password
-                .as_ref()
-                .map(|s| s.as_str().to_owned())
-                .unwrap_or_default(),
+            password: Zeroizing::new(
+                stored_prefs
+                    .saved_password
+                    .as_ref()
+                    .map(|s| s.as_str().to_owned())
+                    .unwrap_or_default(),
+            ),
             remember: stored_prefs.remember_password || has_saved_pw,
             auto_sync: stored_prefs.auto_sync && (stored_prefs.remember_password || has_saved_pw),
             interval_mins: stored_prefs.auto_sync_interval_mins.to_string(),
@@ -420,11 +443,15 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 if let Some(vault) = app.vault.as_mut() {
                     vault.sync_state.account_prefs.remove(&account_id);
                 }
-                let _ = app.save_vault();
-                draft.password.clear();
+                crate::bw_auto_sync::clear_account(&account_id);
+                if let Err(e) = app.save_vault() {
+                    app.toast_err("保存失败", e.to_string());
+                } else {
+                    app.toast_ok("已清除", "已移除记住的 Bitwarden 主密码并关闭自动同步");
+                }
+                draft.password.zeroize();
                 draft.remember = false;
                 draft.auto_sync = false;
-                app.toast_ok("已清除", "已移除记住的 Bitwarden 主密码并关闭自动同步");
             }
 
             let next_draft = draft.clone();
@@ -433,6 +460,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
 
             if cancel {
+                draft.password.zeroize();
                 app.bw_sync_target = None;
                 clear_sync_pw(ui);
                 ui.close_dialog("bw_sync_pw");
@@ -440,30 +468,39 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let Some(bus) = app.bus.clone() else {
                     return;
                 };
-                if let Some(vault) = app.vault.as_mut() {
-                    if draft.remember {
-                        let mins = draft.interval_mins.parse::<u32>().unwrap_or(15);
-                        vault.sync_state.account_prefs.insert(
-                            account_id.clone(),
-                            SyncAccountPrefs {
-                                remember_password: true,
-                                auto_sync: draft.auto_sync,
-                                auto_sync_interval_mins: mins,
-                                saved_password: Some(SecretString::new(draft.password.clone())),
-                            },
-                        );
-                    } else {
-                        vault.sync_state.account_prefs.remove(&account_id);
+                // 登录成功后再落盘同步偏好（失败时不保存未验证密码）。
+                let mins = draft.interval_mins.parse::<u32>().unwrap_or(15);
+                let pending_prefs = if draft.remember {
+                    SyncAccountPrefs {
+                        remember_password: true,
+                        auto_sync: draft.auto_sync,
+                        auto_sync_interval_mins: mins,
+                        saved_password: Some(SecretString::new(draft.password.as_str().to_owned())),
                     }
-                }
-                let _ = app.save_vault();
+                } else {
+                    SyncAccountPrefs {
+                        remember_password: false,
+                        auto_sync: false,
+                        auto_sync_interval_mins: mins,
+                        saved_password: None,
+                    }
+                };
                 crate::bw_auto_sync::mark_attempted(app.lock_epoch, &account_id);
                 app.bw_sync_target = None;
                 app.cloud_busy = true;
-                let password = draft.password;
+                let password = std::mem::take(&mut *draft.password);
                 clear_sync_pw(ui);
                 ui.close_dialog("bw_sync_pw");
-                start_sync_worker(&bus, server_url.clone(), email.clone(), password, account_id);
+                start_sync_worker(
+                    &bus,
+                    app.lock_epoch,
+                    account_id,
+                    server_url.clone(),
+                    email.clone(),
+                    password,
+                    Some(pending_prefs),
+                    false,
+                );
             }
         });
     // Esc / 遮罩关闭：放弃未提交的草稿（口令即弃）。

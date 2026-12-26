@@ -125,7 +125,7 @@ impl SessionHandler for ProxyHandler {
         }) {
             Some(BrowserReply::SetLoginOk) => Ok(()),
             Some(BrowserReply::SetLoginErr(err)) => Err(err),
-            Some(_) => Ok(()),
+            Some(_) => Err("UI 回复类型不符".to_owned()),
             None => Err("UI 回复超时".to_owned()),
         }
     }
@@ -251,7 +251,16 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             let _ = reply.send(BrowserReply::Logins(entries));
         }
         BrowserRequestKind::GetTotp { uuid } => {
-            let code = app.item(Some(&uuid)).and_then(|item| {
+            let code = app.vault.as_ref().filter(|_| !app.locked).and_then(|vault| {
+                let item = vault.item(&uuid)?;
+                if item.deleted || account_locked(vault, &item.account_id) {
+                    return None;
+                }
+                if item.urls.iter().any(|u| {
+                    keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, u)
+                }) {
+                    return None;
+                }
                 item.totp
                     .as_ref()
                     .map(|cfg| keyvault_core::totp::code(cfg, unix_now()))
@@ -351,7 +360,15 @@ fn save_pairings(app: &mut KeyVaultApp) {
     }
 }
 
-/// 浏览器视角的凭据匹配（matcher 域名规则 + 回收站过滤 + 黑名单拦截）。
+/// 判断条目所属账户是否处于锁定态。
+fn account_locked(vault: &keyvault_core::model::Vault, account_id: &str) -> bool {
+    vault
+        .accounts
+        .iter()
+        .any(|a| a.id == account_id && a.locked)
+}
+
+/// 浏览器视角的凭据匹配（matcher 域名规则 + 回收站/锁定账户过滤 + 黑名单拦截）。
 fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<LoginEntry> {
     // Blocked URIs（Wave 4）：命中黑名单的页面永不自动填充（含表单 URL 命中）。
     if keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, url)
@@ -362,10 +379,19 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
     let Some(vault) = &app.vault else {
         return Vec::new();
     };
+    let locked_accounts: std::collections::HashSet<&str> = vault
+        .accounts
+        .iter()
+        .filter(|a| a.locked)
+        .map(|a| a.id.as_str())
+        .collect();
     vault
         .items
         .iter()
-        .filter(|item| bridge::matcher::item_matches(item, url, submit_url))
+        .filter(|item| {
+            !locked_accounts.contains(item.account_id.as_str())
+                && bridge::matcher::item_matches(item, url, submit_url)
+        })
         .map(|item| {
             let group = vault
                 .folder_name(item.folder_id.as_deref())
@@ -385,11 +411,10 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
                         value: expand_template(f.value.as_str(), item, vault),
                     })
                     .collect(),
-                // Wave 8 P2-2：条目已过期（expires_at 早于当前时刻）时标注，
-                // 浏览器扩展据此前置「已过期」提示而非继续无感填充。
+                // Wave 8 P2-2：条目已过期（与 `detail_fields.rs` 统一 `<=` 口径）时标注。
                 expired: item
                     .expires_at
-                    .is_some_and(|t| t < chrono::Utc::now())
+                    .is_some_and(|t| t <= chrono::Utc::now())
                     .then(|| "true".to_owned()),
             }
         })
@@ -445,7 +470,7 @@ fn passkeys_register(
 
 /// `passkeys-get`：锁定 / 黑名单校验后签发断言（sign_count +1）并保存。
 ///
-/// 保存失败时回滚 sign_count（按 rp_id + 新计数定位断言凭据）。
+/// 保存失败时按凭据 ID 精确回滚 sign_count。
 fn passkeys_get(app: &mut KeyVaultApp, req: &bridge::passkeys::PasskeysPayload) -> BrowserReply {
     if app.locked || app.vault.is_none() {
         return BrowserReply::PasskeysErr("Database not opened".to_owned());
@@ -458,42 +483,42 @@ fn passkeys_get(app: &mut KeyVaultApp, req: &bridge::passkeys::PasskeysPayload) 
     let Some(vault) = app.vault.as_mut() else {
         return BrowserReply::PasskeysErr("Database not opened".to_owned());
     };
+    let prev_counts: Vec<(String, u32)> = vault
+        .passkeys
+        .iter()
+        .map(|c| (c.id.clone(), c.sign_count))
+        .collect();
     match bridge::passkeys::assert_from(&mut vault.passkeys, req) {
-        Ok(resp) => match app.save_vault() {
-            Ok(()) => BrowserReply::PasskeysOk(resp),
-            Err(e) => {
-                rollback_sign_count(app, req, resp.sign_count.unwrap_or(0));
-                BrowserReply::PasskeysErr(e.to_string())
+        Ok(resp) => {
+            let mutated = vault
+                .passkeys
+                .iter()
+                .zip(prev_counts.iter())
+                .find_map(|(cred, (prev_id, prev_count))| {
+                    (cred.id == *prev_id && cred.sign_count != *prev_count)
+                        .then(|| (cred.id.clone(), *prev_count))
+                });
+            match app.save_vault() {
+                Ok(()) => BrowserReply::PasskeysOk(resp),
+                Err(e) => {
+                    if let Some((cred_id, old_count)) = mutated {
+                        rollback_sign_count(app, &cred_id, old_count);
+                    }
+                    BrowserReply::PasskeysErr(e.to_string())
+                }
             }
-        },
+        }
         Err(err) => BrowserReply::PasskeysErr(err),
     }
 }
 
-/// 断言保存失败的 sign_count 回滚：按请求 rp_id + 新计数定位首条命中凭据 -1。
-fn rollback_sign_count(
-    app: &mut KeyVaultApp,
-    req: &bridge::passkeys::PasskeysPayload,
-    new_count: u32,
-) {
-    let Some(rp) = req
-        .rp_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-    else {
-        return;
-    };
+/// 断言保存失败的 sign_count 回滚：按凭据 ID 精确恢复原计数值。
+fn rollback_sign_count(app: &mut KeyVaultApp, cred_id: &str, old_count: u32) {
     let Some(vault) = app.vault.as_mut() else {
         return;
     };
-    let target = vault
-        .passkeys
-        .iter_mut()
-        .find(|c| c.rp_id.eq_ignore_ascii_case(&rp) && c.sign_count == new_count);
-    if let Some(cred) = target {
-        cred.sign_count = cred.sign_count.wrapping_sub(1);
+    if let Some(cred) = vault.passkeys.iter_mut().find(|c| c.id == cred_id) {
+        cred.sign_count = old_count;
     }
 }
 

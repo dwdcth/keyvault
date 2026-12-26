@@ -417,6 +417,15 @@ impl BitwardenClient {
     /// 更新远端条目：`PUT /api/ciphers/{id}`（同创建载荷结构，回读
     /// `{id, revisionDate}`；`revisionDate` 由上层再 sync / set_mapping 推进）。
     pub fn update_cipher(&self, cipher_id: &str, item: &VaultItem) -> Result<(), CoreError> {
+        if matches!(
+            item.kind,
+            crate::model::ItemKind::Card(_) | crate::model::ItemKind::Identity(_)
+        ) {
+            return Err(CoreError::Other(
+                "暂不支持向 Bitwarden 推送银行卡 / 身份条目更新（CipherRequest 尚未建模对应字段，推送会覆盖远端数据）"
+                    .into(),
+            ));
+        }
         let token = self.require_token()?;
         let user_key = self.require_user_key()?;
         let payload = cipher_request_payload(user_key, item)?;
@@ -539,11 +548,11 @@ fn ensure_success(op: &str, response: reqwest::blocking::Response) -> Result<Str
     response.text().map_err(io_err)
 }
 
-/// Bitwarden `DeviceType` 枚举值（6=macOS / 7=Windows / 8=Linux Desktop）。
+/// Bitwarden `DeviceType` 枚举值（6=Windows / 7=macOS / 8=Linux Desktop）。
 const fn device_type_code() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
         "6"
-    } else if cfg!(windows) {
+    } else if cfg!(target_os = "macos") {
         "7"
     } else {
         "8"

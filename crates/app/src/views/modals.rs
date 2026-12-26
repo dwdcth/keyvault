@@ -136,46 +136,72 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let show_username =
             matches!(tag, ItemKindTag::Login | ItemKindTag::SshKey | ItemKindTag::Env);
         let show_secret = matches!(tag, ItemKindTag::Login);
+        let mut submitted = false;
         field(ui, "名称", |ui| {
-            ui.text_input(&mut app.edit_draft.name).placeholder("条目名称").w_fill();
+            submitted |= ui
+                .text_input(&mut app.edit_draft.name)
+                .placeholder("条目名称")
+                .w_fill()
+                .response()
+                .submitted();
         });
         if show_username {
             field(ui, "用户名", |ui| {
-                ui.text_input(&mut app.edit_draft.username)
+                submitted |= ui
+                    .text_input(&mut app.edit_draft.username)
                     .placeholder("用户名或邮箱")
-                    .w_fill();
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
         }
         if show_secret {
             field(ui, "密码", |ui| {
-                ui.text_input(&mut app.edit_draft.password)
+                submitted |= ui
+                    .text_input(&mut app.edit_draft.password)
                     .password()
                     .revealable()
-                    .w_fill();
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
             // 确认密码仅在新建登录条目时需要（编辑已有条目不强制再次确认）。
             if app.edit_draft.editing_id.is_none() {
                 field(ui, "确认密码", |ui| {
-                    ui.text_input(&mut app.edit_draft.password_confirm)
+                    submitted |= ui
+                        .text_input(&mut app.edit_draft.password_confirm)
                         .password()
                         .revealable()
-                        .w_fill();
+                        .w_fill()
+                        .response()
+                        .submitted();
                 });
             }
             field(ui, "URL", |ui| {
-                ui.text_input(&mut app.edit_draft.url).placeholder("https://").w_fill();
+                submitted |= ui
+                    .text_input(&mut app.edit_draft.url)
+                    .placeholder("https://")
+                    .w_fill()
+                    .response()
+                    .submitted();
             });
             field(ui, "TOTP 密钥", |ui| {
-                ui.text_input(&mut app.edit_draft.totp)
+                submitted |= ui
+                    .text_input(&mut app.edit_draft.totp)
                     .placeholder("Base32 或 otpauth:// URI")
                     .w_fill()
-                    .mono();
+                    .mono()
+                    .response()
+                    .submitted();
             });
         }
         field(ui, "标签", |ui| {
-            ui.text_input(&mut app.edit_draft.tags)
+            submitted |= ui
+                .text_input(&mut app.edit_draft.tags)
                 .placeholder("逗号分隔，如 工作, 开发")
-                .w_fill();
+                .w_fill()
+                .response()
+                .submitted();
         });
         label_row(ui, "备注", |ui| {
             ui.textarea(&mut app.edit_draft.notes)
@@ -196,50 +222,86 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         match &mut app.edit_draft.kind_draft {
             KindDraft::Login { app_hint } => {
                 field(ui, "应用提示", |ui| {
-                    ui.text_input(app_hint).placeholder("登录页备注").w_fill();
+                    submitted |= ui
+                        .text_input(app_hint)
+                        .placeholder("登录页备注")
+                        .w_fill()
+                        .response()
+                        .submitted();
                 });
             }
             KindDraft::Card { cardholder, number, brand, expiry_month, expiry_year, cvv } => {
                 field(ui, "持卡人", |ui| {
-                    ui.text_input(cardholder).w_fill();
+                    submitted |= ui.text_input(cardholder).w_fill().response().submitted();
                 });
                 field(ui, "卡号", |ui| {
-                    ui.text_input(number).password().revealable().w_fill().mono();
+                    submitted |= ui
+                        .text_input(number)
+                        .password()
+                        .revealable()
+                        .w_fill()
+                        .mono()
+                        .response()
+                        .submitted();
                 });
                 field(ui, "卡组织", |ui| {
-                    ui.text_input(brand).placeholder("Visa / 万事达 / 招商银行").w_fill();
+                    submitted |= ui
+                        .text_input(brand)
+                        .placeholder("Visa / 万事达 / 招商银行")
+                        .w_fill()
+                        .response()
+                        .submitted();
                 });
                 field(ui, "有效期月", |ui| {
-                    ui.text_input(expiry_month).placeholder("MM").w_fill().mono();
+                    submitted |= ui
+                        .text_input(expiry_month)
+                        .placeholder("MM")
+                        .w_fill()
+                        .mono()
+                        .response()
+                        .submitted();
                 });
                 field(ui, "有效期年", |ui| {
-                    ui.text_input(expiry_year).placeholder("YYYY").w_fill().mono();
+                    submitted |= ui
+                        .text_input(expiry_year)
+                        .placeholder("YYYY")
+                        .w_fill()
+                        .mono()
+                        .response()
+                        .submitted();
                 });
                 field(ui, "安全码", |ui| {
-                    ui.text_input(cvv).password().revealable().w_fill().mono();
+                    submitted |= ui
+                        .text_input(cvv)
+                        .password()
+                        .revealable()
+                        .w_fill()
+                        .mono()
+                        .response()
+                        .submitted();
                 });
             }
             KindDraft::Identity { full_name, email, phone, address, document } => {
                 field(ui, "全名", |ui| {
-                    ui.text_input(full_name).w_fill();
+                    submitted |= ui.text_input(full_name).w_fill().response().submitted();
                 });
                 field(ui, "邮箱", |ui| {
-                    ui.text_input(email).w_fill();
+                    submitted |= ui.text_input(email).w_fill().response().submitted();
                 });
                 field(ui, "电话", |ui| {
-                    ui.text_input(phone).w_fill();
+                    submitted |= ui.text_input(phone).w_fill().response().submitted();
                 });
                 label_row(ui, "通讯地址", |ui| {
-                    ui.text_input(address).w_fill();
+                    submitted |= ui.text_input(address).w_fill().response().submitted();
                 });
                 field(ui, "证件号", |ui| {
-                    ui.text_input(document).w_fill();
+                    submitted |= ui.text_input(document).w_fill().response().submitted();
                 });
             }
             KindDraft::Note => {}
             KindDraft::SshKey { public_key, private_key, key_type, fingerprint, comment } => {
                 field(ui, "公钥", |ui| {
-                    ui.text_input(public_key).w_fill().mono();
+                    submitted |= ui.text_input(public_key).w_fill().mono().response().submitted();
                 });
                 // 私钥走多行 textarea（Wave 8：OpenSSH PEM 天然多行，
                 // 单行 password 输入框无法正确承载 / 编辑）。
@@ -251,13 +313,13 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .mono();
                 });
                 field(ui, "算法", |ui| {
-                    ui.text_input(key_type).w_fill().mono();
+                    submitted |= ui.text_input(key_type).w_fill().mono().response().submitted();
                 });
                 field(ui, "指纹", |ui| {
-                    ui.text_input(fingerprint).w_fill().mono();
+                    submitted |= ui.text_input(fingerprint).w_fill().mono().response().submitted();
                 });
                 field(ui, "注释", |ui| {
-                    ui.text_input(comment).w_fill();
+                    submitted |= ui.text_input(comment).w_fill().response().submitted();
                 });
             }
             KindDraft::Env { vars } => {
@@ -282,7 +344,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 先 match app 存结果，再决定是否关弹窗（避免借用交叉）。
         if cancel {
             ui.close_dialog("edit_item");
-        } else if save {
+        } else if save || (submitted && app.edit_draft.pending_kind.is_none()) {
             let name_empty = app.edit_draft.name.trim().is_empty();
             // pw_mismatch 修正（Wave 8）：新建且已输入密码时，确认框**必须
             // 已填写且一致**——此前「确认框为空则跳过校验」会放过漏填。
@@ -408,11 +470,12 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 类型化字段。
         let mut open_kdbx_picker = false;
-        match &mut draft.kind {
+        let kind_invalid = match &mut draft.kind {
             AddAccountKind::Local => {
                 ui.text("本地账户直接保存于本地保险库，无需额外配置。")
                     .text_sm()
                     .muted();
+                false
             }
             AddAccountKind::Bitwarden { server_url, email } => {
                 field(ui, "服务器", |ui| {
@@ -431,6 +494,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .response()
                         .submitted();
                 });
+                server_url.trim().is_empty() || email.trim().is_empty()
             }
             AddAccountKind::Kdbx { file_path, password } => {
                 field(ui, "文件路径", |ui| {
@@ -459,11 +523,13 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 ui.text("创建时将尝试按主密码导入该 KeePass 文件的条目。")
                     .text_sm()
                     .muted();
+                file_path.trim().is_empty()
             }
-        }
+        };
 
-        // 底部按钮：取消 / 创建（显示名为空时禁用）。
+        // 底部按钮：取消 / 创建（显示名或必填连接字段为空时禁用）。
         let label_empty = draft.label.trim().is_empty();
+        let can_create = !label_empty && !kind_invalid;
         let mut cancel = false;
         let mut create = false;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -473,15 +539,15 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .primary()
                 .small()
                 .icon(IconName::Plus)
-                .disabled(label_empty)
+                .disabled(!can_create)
                 .clicked();
         });
 
-        // 草稿借用到 label_empty 为止；此后 take() 取回所有权重建账户。
+        // 草稿借用到 can_create 为止；此后 take() 取回所有权重建账户。
         if cancel {
             app.modal_add_account = None;
             ui.close_dialog("add_account");
-        } else if create || (submitted && !label_empty) {
+        } else if create || (submitted && can_create) {
             create_account(app);
             ui.close_dialog("add_account");
         }
@@ -548,6 +614,7 @@ fn create_account(app: &mut KeyVaultApp) {
             if let Some(bus) = app.bus.clone() {
                 let password = keyvault_core::model::SecretString::new(password.clone());
                 let account_id = id.clone();
+                let epoch = app.lock_epoch;
                 bus.spawn(move |bus| {
                     let result = keyvault_core::kdbx::import_kdbx(
                         std::path::Path::new(&path),
@@ -555,6 +622,7 @@ fn create_account(app: &mut KeyVaultApp) {
                     )
                     .map_err(|e| e.to_string());
                     bus.send(AppMsg::KdbxImportDone {
+                        epoch,
                         account_id,
                         result: Box::new(result),
                     });

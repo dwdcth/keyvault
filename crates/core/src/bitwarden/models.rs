@@ -101,9 +101,28 @@ pub struct LoginDto {
     /// TOTP（otpauth URI 或裸 Base32 密钥的 EncString 密文）。
     #[serde(default)]
     pub totp: Option<String>,
-    /// WebAuthn Passkeys（FIDO2 凭据数组；敏感字段为 EncString 密文）。
-    #[serde(default)]
+    /// WebAuthn Passkeys（FIDO2 凭据数组；敏感字段为 EncString 密文，逐元素容错）。
+    #[serde(default, deserialize_with = "deserialize_fido2_credentials_lossy")]
     pub fido2_credentials: Option<Vec<Fido2CredentialDto>>,
+}
+
+/// 逐元素容错反序列化 `fido2Credentials`：单个元素字段类型异常时跳过该项，
+/// 不拖垮整份 `/api/sync` 响应；字段为 `null` 或非数组时视为 `None`。
+fn deserialize_fido2_credentials_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Fido2CredentialDto>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let parsed = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<Fido2CredentialDto>(item).ok())
+        .collect();
+    Ok(Some(parsed))
 }
 
 /// Bitwarden / Vaultwarden `login.fido2Credentials` 单个 Passkey 载荷。
@@ -558,5 +577,36 @@ mod tests {
             mock.prelogin_url(),
             "http://127.0.0.1:38080/identity/accounts/prelogin"
         );
+    }
+
+    #[test]
+    fn fido2_credentials_deserialize_skips_malformed_elements() {
+        let json = serde_json::json!({
+            "profile": { "id": "p", "email": "e@x.com" },
+            "folders": [],
+            "ciphers": [{
+                "id": "c-fido",
+                "type": 1,
+                "name": "2.n",
+                "login": {
+                    "fido2Credentials": [
+                        { "credentialId": "2.ok-1", "rpId": "2.rp" },
+                        { "credentialId": 12345, "rpId": "2.bad" },
+                        "not-an-object",
+                        { "credentialId": "2.ok-2", "creationDate": "2026-01-01T00:00:00Z" }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let parsed = parse_sync_response(&json).expect("坏元素不应拖垮整份 sync 响应");
+        let list = parsed.ciphers[0]
+            .login
+            .as_ref()
+            .and_then(|l| l.fido2_credentials.as_deref())
+            .expect("应保留合法数组");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].credential_id.as_deref(), Some("2.ok-1"));
+        assert_eq!(list[1].credential_id.as_deref(), Some("2.ok-2"));
     }
 }

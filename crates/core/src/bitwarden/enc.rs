@@ -50,10 +50,16 @@ pub const ENC_TYPE_RSA_2048_OAEP_SHA1: u8 = 4;
 
 /// PBKDF2 客户端最低迭代次数（低于则拒绝派生，防降级攻击）。
 const PBKDF2_MIN_ITERATIONS: u32 = 100_000;
+/// PBKDF2 客户端最高迭代次数（高于则拒绝派生，防恶意服务端 DoS）。
+const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
 /// Argon2id 官方最低内存（MiB；官方 `ARGON2ID_MIN_MEMORY` = 16 MiB）。
 const ARGON2_MIN_MEMORY_MIB: u64 = 16;
+/// Argon2id 客户端最高内存（MiB，防恶意服务端 OOM / 溢出）。
+const ARGON2_MAX_MEMORY_MIB: u64 = 1024;
 /// Argon2id 官方最低迭代轮数。
 const ARGON2_MIN_ITERATIONS: u32 = 2;
+/// Argon2id 客户端最高迭代轮数（防恶意服务端 DoS）。
+const ARGON2_MAX_ITERATIONS: u32 = 16;
 
 // ===== EncString =====
 
@@ -313,9 +319,11 @@ impl MasterKey {
         let mut out = [0u8; 32];
         match kdf.kdf {
             kdf_type if kdf_type == KdfType::PBKDF2_SHA256.0 => {
-                if kdf.iterations < PBKDF2_MIN_ITERATIONS {
+                if kdf.iterations < PBKDF2_MIN_ITERATIONS
+                    || kdf.iterations > PBKDF2_MAX_ITERATIONS
+                {
                     return Err(CoreError::Crypto(format!(
-                        "PBKDF2 迭代次数过低（{} < {PBKDF2_MIN_ITERATIONS}），拒绝派生",
+                        "PBKDF2 迭代次数超出安全范围（{}，允许 {PBKDF2_MIN_ITERATIONS}..={PBKDF2_MAX_ITERATIONS}），拒绝派生",
                         kdf.iterations
                     )));
                 }
@@ -332,19 +340,21 @@ impl MasterKey {
                 let parallelism = kdf
                     .parallelism
                     .ok_or_else(|| CoreError::Crypto("prelogin 未提供 Argon2id 并行度参数".into()))?;
-                if memory_mib < ARGON2_MIN_MEMORY_MIB
-                    || u64::from(kdf.iterations) < u64::from(ARGON2_MIN_ITERATIONS)
+                if !(ARGON2_MIN_MEMORY_MIB..=ARGON2_MAX_MEMORY_MIB).contains(&memory_mib)
+                    || !(ARGON2_MIN_ITERATIONS..=ARGON2_MAX_ITERATIONS).contains(&kdf.iterations)
                     || parallelism < 1
                 {
                     return Err(CoreError::Crypto(format!(
-                        "Argon2id 参数过低（m = {memory_mib} MiB，t = {}，p = {parallelism}），拒绝派生",
+                        "Argon2id 参数超出安全范围（m = {memory_mib} MiB，t = {}，p = {parallelism}），拒绝派生",
                         kdf.iterations
                     )));
                 }
                 // 官方规范：Argon2id 的盐先做一次 SHA-256。
                 let salt_sha: [u8; 32] = Sha256::digest(salt.as_bytes()).into();
-                let memory_kib = u32::try_from(memory_mib * 1024)
-                    .map_err(|_| CoreError::Crypto("Argon2id 内存参数超出范围".into()))?;
+                let memory_kib = memory_mib
+                    .checked_mul(1024)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| CoreError::Crypto("Argon2id 内存参数溢出或超出范围".into()))?;
                 let params = argon2::Params::new(memory_kib, kdf.iterations, parallelism, Some(32))
                     .map_err(|e| CoreError::Crypto(format!("Argon2id 参数构造失败: {e}")))?;
                 let argon2 = argon2::Argon2::new(
@@ -516,6 +526,21 @@ mod tests {
         };
         let err = MasterKey::derive("a@b.c", "pw", &missing).unwrap_err();
         assert!(matches!(err, CoreError::Crypto(_)), "实际: {err:?}");
+    }
+
+    #[test]
+    fn master_key_rejects_excessive_and_overflowing_kdf_parameters() {
+        let cases = [
+            PreloginResponse { kdf: KdfType::PBKDF2_SHA256.0, iterations: 2_000_001, memory: None, parallelism: None },
+            PreloginResponse { kdf: KdfType::ARGON2ID.0, iterations: 17, memory: Some(32), parallelism: Some(2) },
+            PreloginResponse { kdf: KdfType::ARGON2ID.0, iterations: 4, memory: Some(1025), parallelism: Some(2) },
+            PreloginResponse { kdf: KdfType::ARGON2ID.0, iterations: 4, memory: Some(u64::MAX), parallelism: Some(2) },
+            PreloginResponse { kdf: KdfType::ARGON2ID.0, iterations: 4, memory: Some(u64::from(u32::MAX)), parallelism: Some(2) },
+        ];
+        for kdf in cases {
+            let err = MasterKey::derive("a@b.c", "pw", &kdf).unwrap_err();
+            assert!(matches!(err, CoreError::Crypto(_)), "参数 {kdf:?} 实际: {err:?}");
+        }
     }
 
     #[test]

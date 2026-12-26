@@ -166,7 +166,15 @@ impl App for KeyVaultApp {
                 && !crate::views::daemon_vault::is_active()
                 && !self.cfg.biometric_unlock
             {
-                crate::keyring_unlock::try_auto_unlock(self);
+                if keyvault_core::config::last_load_corrupt() {
+                    self.push_toast(
+                        ToastTone::Warning,
+                        "配置文件损坏，已禁用自动解锁",
+                        "config.toml 解析失败，请用主密码手动解锁并检查配置",
+                    );
+                } else {
+                    crate::keyring_unlock::try_auto_unlock(self);
+                }
             }
         }
         if let Some(inst) = &self.instance {
@@ -325,8 +333,13 @@ impl App for KeyVaultApp {
                     crate::browser::on_browser_request(self, request);
                 }
                 // ===== HIBP 在线泄露检测完成：命中集回写 watchtower =====
-                AppMsg::HibpDone(result) => {
-                    self.cloud_busy = false;
+                AppMsg::HibpDone { epoch, result } => {
+                    if epoch == self.lock_epoch {
+                        self.cloud_busy = false;
+                    }
+                    if self.stale_cloud_report_ignored(epoch) {
+                        continue;
+                    }
                     match result {
                         Ok(ids) => {
                             let hit_count = ids.len();
@@ -345,33 +358,91 @@ impl App for KeyVaultApp {
                     }
                 }
                 // ===== Bitwarden 拉取同步完成：会话常驻 + 合并 + 冲突入队 =====
-                // Wave 8 P0-9：锁定 / 无保险库期间到达的迟到回报**整体忽略**
-                // （只复位 busy 门控）——照常处理会把数据写回已清空的内存
-                // 库或凭空重建云端会话。
-                AppMsg::BitwardenSyncDone { account_id, result } => {
-                    self.cloud_busy = false;
-                    if self.stale_cloud_report_ignored() {
+                // 锁定 / 纪元不匹配 / 账户删除或端点变更期间到达的迟到回报整体忽略。
+                AppMsg::BitwardenSyncDone {
+                    epoch,
+                    account_id,
+                    expected_endpoint,
+                    pending_prefs,
+                    is_auto,
+                    result,
+                } => {
+                    if epoch == self.lock_epoch {
+                        self.cloud_busy = false;
+                    }
+                    if self.stale_cloud_report_ignored(epoch) {
+                        continue;
+                    }
+                    let endpoint_matches = self.vault.as_ref().is_some_and(|vault| {
+                        vault.accounts.iter().any(|a| {
+                            a.id == account_id
+                                && matches!(
+                                    &a.kind,
+                                    keyvault_core::model::AccountKind::Bitwarden {
+                                        server_url,
+                                        email,
+                                    } if (server_url.as_str(), email.as_str())
+                                        == (expected_endpoint.0.as_str(), expected_endpoint.1.as_str())
+                                )
+                        })
+                    });
+                    if !endpoint_matches {
                         continue;
                     }
                     match *result {
                         Ok(SyncOutcome { client, sync }) => {
-                            // 登录会话常驻（推送 / Sends 复用）+ 合并远端载荷。
-                            self.bw_session = Some(client);
-                            self.bw_session_account = Some(account_id.clone());
+                            // 仅在非自动同步、当前无会话或同一账户时安装会话（防后台同步劫持活跃会话）。
+                            let install_session = !is_auto
+                                || self.bw_session.is_none()
+                                || self.bw_session_account.as_deref()
+                                    == Some(account_id.as_str());
+                            if install_session {
+                                self.bw_session = Some(client);
+                                self.bw_session_account = Some(account_id.clone());
+                            }
+                            crate::bw_auto_sync::record_success(&account_id);
+                            if let (Some(vault), Some(prefs)) =
+                                (self.vault.as_mut(), pending_prefs)
+                            {
+                                if prefs.remember_password {
+                                    vault
+                                        .sync_state
+                                        .account_prefs
+                                        .insert(account_id.clone(), prefs);
+                                } else {
+                                    vault.sync_state.account_prefs.remove(&account_id);
+                                }
+                            }
                             let mut report = self
                                 .vault
                                 .as_mut()
                                 .map(|vault| apply_sync(vault, &account_id, &sync));
                             if let Some(report) = &mut report {
                                 if !report.conflicts.is_empty() {
-                                    let count = report.conflicts.len();
-                                    self.push_toast(
-                                        ToastTone::Error,
-                                        "检测到同步冲突",
-                                        format!("{count} 条云端冲突待处理，请逐条决策"),
-                                    );
-                                    self.sync_conflicts
-                                        .push_all(std::mem::take(&mut report.conflicts));
+                                    let had_conflicts = !self.sync_conflicts.queue.is_empty();
+                                    let fresh: Vec<_> = std::mem::take(&mut report.conflicts)
+                                        .into_iter()
+                                        .filter(|pair| {
+                                            !self.sync_conflicts.queue.iter().any(|existing| {
+                                                existing.local.id == pair.local.id
+                                                    && existing.mapping.cipher_id
+                                                        == pair.mapping.cipher_id
+                                            })
+                                        })
+                                        .collect();
+                                    if !fresh.is_empty() {
+                                        let count = fresh.len();
+                                        self.push_toast(
+                                            ToastTone::Error,
+                                            "检测到同步冲突",
+                                            format!("{count} 条云端冲突待处理，请逐条决策"),
+                                        );
+                                        if is_auto && had_conflicts {
+                                            self.sync_conflicts.queue.extend(fresh);
+                                        } else {
+                                            self.sync_conflicts.push_all(fresh);
+                                        }
+                                    }
                                 }
                                 let (added, updated, conflicted) =
                                     (report.added, report.updated, report.conflicted);
@@ -385,7 +456,9 @@ impl App for KeyVaultApp {
                                     account.last_sync_at = Some(chrono::Utc::now());
                                     account.updated_at = chrono::Utc::now();
                                 }
-                                let _ = self.save_vault(); // 同步合并尽力落盘：失败不掩盖同步结果 Toast。
+                                if let Err(e) = self.save_vault() {
+                                    self.toast_err("保存失败", e.to_string());
+                                }
                                 self.refresh_watchtower();
                                 self.toast_ok(
                                     "Bitwarden 同步完成",
@@ -393,14 +466,36 @@ impl App for KeyVaultApp {
                                 );
                             }
                         }
-                        Err(text) => self.toast_err("Bitwarden 同步失败", text),
+                        Err(text) => {
+                            if is_auto
+                                && crate::bw_auto_sync::record_failure(self, &account_id)
+                            {
+                                if let Err(e) = self.save_vault() {
+                                    self.toast_err("保存失败", e.to_string());
+                                }
+                                self.push_toast(
+                                    ToastTone::Warning,
+                                    "已暂停自动同步",
+                                    format!(
+                                        "Bitwarden 连续失败 3 次，已清除保存的密码并停用自动同步：{text}"
+                                    ),
+                                );
+                            } else {
+                                self.toast_err("Bitwarden 同步失败", text);
+                            }
+                        }
                     }
                 }
                 // ===== 推送写回完成：映射推进（cipher UUID 确认）+ 落盘 =====
                 // Wave 8：`Err` 携带**已确认的部分 ack**——逐条推送中途失败时，
                 // 成功过的条目映射照样持久化（重推幂等，丢弃会映射漂移）。
-                AppMsg::BitwardenPushDone(result) => {
-                    self.cloud_busy = false;
+                AppMsg::BitwardenPushDone { epoch, result } => {
+                    if epoch == self.lock_epoch {
+                        self.cloud_busy = false;
+                    }
+                    if self.stale_cloud_report_ignored(epoch) {
+                        continue;
+                    }
                     let (acks, failure) = match result {
                         Ok(acks) => (acks, None),
                         Err((acks, text)) => (acks, Some(text)),
@@ -425,8 +520,13 @@ impl App for KeyVaultApp {
                     self.refresh_watchtower();
                 }
                 // ===== 云端 Sends 动作完成：列表缓存 / 链接剪贴板 / 删除 =====
-                AppMsg::CloudSendDone(result) => {
-                    self.cloud_busy = false;
+                AppMsg::CloudSendDone { epoch, result } => {
+                    if epoch == self.lock_epoch {
+                        self.cloud_busy = false;
+                    }
+                    if self.stale_cloud_report_ignored(epoch) {
+                        continue;
+                    }
                     match result {
                         Ok(CloudSendOutcome::Listed(sends)) => {
                             let count = sends.len();
@@ -478,8 +578,14 @@ impl App for KeyVaultApp {
                 AppMsg::BiometricAvailability(avail) => {
                     crate::biometric::set_availability(avail);
                 }
-                AppMsg::BiometricDone { purpose, result } => {
-                    crate::biometric::on_done(self, purpose, result);
+                AppMsg::BiometricCacheUpdated => {}
+                AppMsg::BiometricDone {
+                    purpose,
+                    vault_path,
+                    epoch,
+                    result,
+                } => {
+                    crate::biometric::on_done(self, purpose, vault_path, epoch, result);
                 }
                 // ===== Wave 8 冻结契约新增变体接线 =====
                 // keyvaultd 异步探测完成：回写状态（锁定页入口消费）+ 首次
@@ -536,9 +642,28 @@ impl App for KeyVaultApp {
                     }
                 }
                 // KDBX 后台导入完成：条目并入保险库 + 落盘（Wave 8 异步卸载）。
-                AppMsg::KdbxImportDone { account_id, result } => {
+                AppMsg::KdbxImportDone {
+                    epoch,
+                    account_id,
+                    result,
+                } => {
+                    if self.stale_cloud_report_ignored(epoch) {
+                        continue;
+                    }
                     match *result {
                         Ok((label, mut items)) => {
+                            let exists = self
+                                .vault
+                                .as_ref()
+                                .is_some_and(|v| v.accounts.iter().any(|a| a.id == account_id));
+                            if !exists {
+                                self.push_toast(
+                                    ToastTone::Warning,
+                                    "KDBX 导入已忽略",
+                                    format!("目标账户已不存在，跳过导入「{label}」"),
+                                );
+                                continue;
+                            }
                             for item in &mut items {
                                 item.account_id = account_id.clone();
                             }
@@ -574,7 +699,10 @@ impl App for KeyVaultApp {
                     Err(text) => self.toast_err("GPG 操作失败", text),
                 },
                 // Track C（watchtower 异步扫描回报）：直接替换报告。
-                AppMsg::WatchtowerDone(report) => {
+                AppMsg::WatchtowerDone { epoch, report } => {
+                    if self.stale_cloud_report_ignored(epoch) {
+                        continue;
+                    }
                     self.wt_report = Some(report);
                 }
             }

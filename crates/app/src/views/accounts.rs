@@ -166,11 +166,34 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn is_account_locked(app: &KeyVaultApp, id: &str) -> bool {
+    app.vault
+        .as_ref()
+        .and_then(|v| v.accounts.iter().find(|a| a.id == id))
+        .is_some_and(|a| a.locked)
+}
+
+fn matches_passkey(
+    item: &VaultItem,
+    passkeys: &[keyvault_core::passkeys::PasskeyCredential],
+) -> bool {
+    matches!(item.kind, keyvault_core::model::ItemKind::Login(_))
+        && item.urls.iter().any(|url| {
+            passkeys
+                .iter()
+                .any(|pk| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
+        })
+}
+
 /// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
 /// 消费 `bw_sync_target`）；Kdbx 提示写回能力；Local 实时保存无需同步。
 /// Wave 8：云端动作进行中（`cloud_busy`）一律拒绝并提示。
 fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
     for (id, kind) in pending {
+        if is_account_locked(app, &id) {
+            app.push_toast(ToastTone::Warning, "账户已锁定", "请先解锁该账户后再执行同步");
+            continue;
+        }
         if app.cloud_busy {
             app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
             continue;
@@ -201,6 +224,10 @@ fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
         if kind != CardKind::Bitwarden {
             continue;
         }
+        if is_account_locked(app, &id) {
+            app.push_toast(ToastTone::Warning, "账户已锁定", "请先解锁该账户后再执行推送");
+            continue;
+        }
         if app.cloud_busy {
             app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
             continue;
@@ -218,39 +245,84 @@ fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
         }
         let Some(bus) = app.bus.clone() else { continue };
         let Some(client) = app.bw_session.clone() else { continue };
-        // 待推送快照：该账户已映射的存活脏条目（→ 更新）+ 未映射存活条目（→ 创建）。
+        // 待推送快照：该账户已映射存活脏条目（→ 更新）+ 未映射可推送存活条目（→ 创建）。
+        // 跳过未映射 SSH/环境变量/支付卡/身份以及关联 Passkey 的登录条目（防覆盖远端凭据）。
+        let mut skipped_unsupported = 0_usize;
+        let mut skipped_passkey = 0_usize;
         let (dirty, unmapped): (Vec<(VaultItem, String)>, Vec<VaultItem>) = app
             .vault
             .as_ref()
             .map(|vault| {
-                let dirty = dirty_items(vault, &id)
-                    .into_iter()
-                    .filter(|item| !item.deleted)
-                    .map(|item| {
-                        let cipher_id = vault
-                            .sync_state
-                            .mappings
-                            .get(&item.id)
-                            .map(|mapping| mapping.cipher_id.clone())
-                            .unwrap_or_default();
-                        (item, cipher_id)
-                    })
-                    .collect();
-                let unmapped = vault
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        item.account_id == id
-                            && !item.deleted
-                            && !vault.sync_state.mappings.contains_key(&item.id)
-                    })
-                    .cloned()
-                    .collect();
+                let mut dirty = Vec::new();
+                for item in dirty_items(vault, &id) {
+                    if item.deleted {
+                        continue;
+                    }
+                    if matches_passkey(&item, &vault.passkeys) {
+                        skipped_passkey += 1;
+                        continue;
+                    }
+                    let cipher_id = vault
+                        .sync_state
+                        .mappings
+                        .get(&item.id)
+                        .map(|mapping| mapping.cipher_id.clone())
+                        .unwrap_or_default();
+                    dirty.push((item, cipher_id));
+                }
+                let mut unmapped = Vec::new();
+                for item in &vault.items {
+                    if item.account_id != id
+                        || item.deleted
+                        || vault.sync_state.mappings.contains_key(&item.id)
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        item.kind,
+                        keyvault_core::model::ItemKind::SshKey(_)
+                            | keyvault_core::model::ItemKind::Env(_)
+                            | keyvault_core::model::ItemKind::Card(_)
+                            | keyvault_core::model::ItemKind::Identity(_)
+                    ) {
+                        skipped_unsupported += 1;
+                        continue;
+                    }
+                    if matches_passkey(item, &vault.passkeys) {
+                        skipped_passkey += 1;
+                        continue;
+                    }
+                    unmapped.push(item.clone());
+                }
                 (dirty, unmapped)
             })
             .unwrap_or_default();
+        if skipped_unsupported > 0 || skipped_passkey > 0 {
+            let mut reasons = Vec::new();
+            if skipped_unsupported > 0 {
+                reasons.push(format!(
+                    "{skipped_unsupported} 条暂不支持的类型（SSH/环境变量/支付卡/身份）"
+                ));
+            }
+            if skipped_passkey > 0 {
+                reasons.push(format!(
+                    "{skipped_passkey} 条关联 Passkey 的登录条目（防覆盖远端凭据）"
+                ));
+            }
+            app.push_toast(
+                ToastTone::Warning,
+                "已跳过部分条目",
+                format!("推送跳过 {}", reasons.join("、")),
+            );
+        }
+        if dirty.is_empty() && unmapped.is_empty() {
+            if skipped_unsupported == 0 && skipped_passkey == 0 {
+                app.toast_ok("无需推送", "没有待推送的本地修改");
+            }
+            continue;
+        }
         app.cloud_busy = true;
-        start_push_worker(&bus, client, dirty, unmapped);
+        start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
     }
 }
 /// 锁定 / 解锁切换 + 托盘刷新 + 落盘。
@@ -309,7 +381,12 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
         vault.items.retain(|item| item.account_id != id);
         vault.accounts.retain(|a| a.id != id);
     }
-    // 匹配的 Bitwarden 会话一并丢弃（该账户的 Bearer / 用户密钥失效）。
+    // 匹配的 Bitwarden 会话、待处理冲突与自动同步追踪状态一并清理。
+    app.sync_conflicts.queue.retain(|p| p.local.account_id != id);
+    if app.sync_conflicts.queue.is_empty() {
+        app.sync_conflicts.open = false;
+    }
+    crate::bw_auto_sync::clear_account(id);
     if app.bw_session_account.as_deref() == Some(id) {
         app.bw_session = None;
         app.bw_session_account = None;
@@ -511,16 +588,28 @@ fn render_card(
 ///
 /// 无 2FA UI：服务器要求两步验证时以错误文本回报（回调传 `None`）；
 /// `modals_sync::render_bw_sync` 确认后调用。
+#[allow(clippy::too_many_arguments)]
 pub fn start_sync_worker(
     bus: &UiBus,
+    epoch: u64,
+    account_id: String,
     server_url: String,
     email: String,
     password: String,
-    account_id: String,
+    pending_prefs: Option<keyvault_core::model::SyncAccountPrefs>,
+    is_auto: bool,
 ) {
+    let expected_endpoint = (server_url.clone(), email.clone());
     bus.spawn(move |bus| {
         let result = Box::new(sync_worker_body(&server_url, &email, &password));
-        bus.send(AppMsg::BitwardenSyncDone { account_id, result });
+        bus.send(AppMsg::BitwardenSyncDone {
+            epoch,
+            account_id,
+            expected_endpoint,
+            pending_prefs,
+            is_auto,
+            result,
+        });
     });
 }
 
@@ -542,13 +631,14 @@ fn sync_worker_body(server_url: &str, email: &str, password: &str) -> Result<Syn
 /// → acks（`BitwardenPushDone`；映射推进由 UI 层 `set_mapping` 完成）。
 fn start_push_worker(
     bus: &UiBus,
+    epoch: u64,
     client: BitwardenClient,
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
 ) {
     bus.spawn(move |bus| {
         let result = push_worker_body(&client, dirty, unmapped);
-        bus.send(AppMsg::BitwardenPushDone(result));
+        bus.send(AppMsg::BitwardenPushDone { epoch, result });
     });
 }
 

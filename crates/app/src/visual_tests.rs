@@ -209,11 +209,18 @@ fn export_offscreen_screenshots() {
         let mut app = make_demo_app(Tab::Vault, false);
         app.locked = true;
         app.first_run = false;
-        let cur = app.vault_path.to_string_lossy().into_owned();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cur = tmp.path().join("vault.kvlt");
+        let work = tmp.path().join("work.kvlt");
+        let personal = tmp.path().join("personal.kvlt");
+        std::fs::write(&cur, b"stub").expect("write vault stub");
+        std::fs::write(&work, b"stub").expect("write work stub");
+        std::fs::write(&personal, b"stub").expect("write personal stub");
+        app.vault_path = cur.clone();
         app.cfg.recent_vaults = vec![
-            cur,
-            "/Users/mac/.local/share/keyvault/work.kvlt".to_owned(),
-            "/Users/mac/.local/share/keyvault/personal.kvlt".to_owned(),
+            cur.to_string_lossy().into_owned(),
+            work.to_string_lossy().into_owned(),
+            personal.to_string_lossy().into_owned(),
         ];
         let file = out.join("lock_history_light.png");
         render_case_png(&mut app, &file, false);

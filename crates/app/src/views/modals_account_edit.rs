@@ -60,6 +60,11 @@ fn lock_draft() -> std::sync::MutexGuard<'static, Option<Draft>> {
     DRAFT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 锁定时清空模块级账户编辑草稿（`app_security::lock_now` 调用）。
+pub fn clear_on_lock() {
+    *lock_draft() = None;
+}
+
 /// 发起一次账户编辑请求（账户页卡片「修改」按钮调用）。
 pub fn request_edit(account: &Account) {
     let kind = match &account.kind {
@@ -255,7 +260,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 match app.save_vault() {
                     Ok(()) => {
                         let detail = if session_cleared {
-                            format!("「{label}」已保存（连接信息已变更，请重新登录同步）")
+                            format!(
+                                "「{label}」已保存（连接信息已变更，已清除记住的密码与自动同步，请重新登录）"
+                            )
                         } else {
                             format!("「{label}」已保存")
                         };
@@ -329,14 +336,18 @@ fn apply_edit(app: &mut KeyVaultApp, draft: Draft) -> Result<(String, bool), &'s
     account.kind = next_kind;
     account.updated_at = chrono::Utc::now();
 
-    let mut session_cleared = false;
-    if bw_endpoint_changed && app.bw_session_account.as_deref() == Some(draft.id.as_str()) {
-        app.bw_session = None;
-        app.bw_session_account = None;
-        session_cleared = true;
+    let mut endpoint_reset = false;
+    if bw_endpoint_changed {
+        vault.sync_state.account_prefs.remove(&draft.id);
+        crate::bw_auto_sync::clear_account(&draft.id);
+        if app.bw_session_account.as_deref() == Some(draft.id.as_str()) {
+            app.bw_session = None;
+            app.bw_session_account = None;
+        }
+        endpoint_reset = true;
     }
 
-    Ok((label, session_cleared))
+    Ok((label, endpoint_reset))
 }
 
 #[cfg(test)]
@@ -406,7 +417,19 @@ mod tests {
     fn apply_edit_clears_bw_session_when_endpoint_or_email_changes() {
         let mut app = make_demo_app(Tab::Accounts, false);
         let acc = sample_bw_account("bw-2", "https://vault.example.net", "a@example.net");
-        app.vault.as_mut().unwrap().accounts.push(acc);
+        {
+            let vault = app.vault.as_mut().unwrap();
+            vault.accounts.push(acc);
+            vault.sync_state.account_prefs.insert(
+                "bw-2".to_owned(),
+                keyvault_core::model::SyncAccountPrefs {
+                    remember_password: true,
+                    auto_sync: true,
+                    auto_sync_interval_mins: 15,
+                    saved_password: Some(keyvault_core::model::SecretString::new("pw")),
+                },
+            );
+        }
         app.bw_session = Some(BitwardenClient::new("https://vault.example.net").unwrap());
         app.bw_session_account = Some("bw-2".to_owned());
 
@@ -427,6 +450,14 @@ mod tests {
         assert!(cleared);
         assert!(app.bw_session.is_none());
         assert!(app.bw_session_account.is_none());
+        assert!(
+            !app.vault
+                .as_ref()
+                .unwrap()
+                .sync_state
+                .account_prefs
+                .contains_key("bw-2")
+        );
     }
 
     #[test]

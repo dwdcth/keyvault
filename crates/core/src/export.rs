@@ -64,13 +64,16 @@ struct ImportEnvelope {
 
 /// 整个保险库导出为明文 JSON 文本（信封结构见模块文档）。
 ///
-/// 明文包含全部秘密——仅供迁移用途，请调用方提醒用户妥善保管。
+/// 会剥离 `sync_state.account_prefs`（避免记住的 Bitwarden 主密码随明文导出泄漏），
+/// 保留 `mappings` 与 `deleted_passkey_ids`。明文仍包含条目秘密——请调用方提醒用户妥善保管。
 pub fn export_json(vault: &Vault) -> Result<String, CoreError> {
+    let mut sanitized = vault.clone();
+    sanitized.sync_state.account_prefs.clear();
     let envelope = ExportEnvelope {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
         exported_at: Utc::now().to_rfc3339(),
-        vault,
+        vault: &sanitized,
     };
     Ok(serde_json::to_string_pretty(&envelope)?)
 }
@@ -393,6 +396,37 @@ mod tests {
         // 往返后除 exported_at（在信封层）外完全相等。
         let imported = import_json(&text).expect("导入失败");
         assert_eq!(imported, vault);
+    }
+
+    #[test]
+    fn export_json_strips_saved_passwords_but_keeps_sync_metadata() {
+        let mut vault = test_vault();
+        vault.sync_state.account_prefs.insert(
+            "bw-acc".to_owned(),
+            crate::model::SyncAccountPrefs {
+                remember_password: true,
+                auto_sync: true,
+                auto_sync_interval_mins: 15,
+                saved_password: Some(SecretString::new("bw-master-secret-xyz")),
+            },
+        );
+        vault.sync_state.mappings.insert(
+            "item-1".to_owned(),
+            crate::model::CipherMapping {
+                cipher_id: "cipher-1".to_owned(),
+                revision_date: Utc::now(),
+                dirty: false,
+            },
+        );
+        vault.sync_state.deleted_passkey_ids.insert("pk-tombstone".to_owned());
+
+        let text = export_json(&vault).expect("导出失败");
+        assert!(!text.contains("bw-master-secret-xyz"), "导出 JSON 不得泄露 saved_password");
+        assert!(!text.contains("saved_password"), "导出 JSON 不得包含 saved_password 字段");
+        let imported = import_json(&text).expect("导入失败");
+        assert!(imported.sync_state.account_prefs.is_empty());
+        assert!(imported.sync_state.mappings.contains_key("item-1"));
+        assert!(imported.sync_state.deleted_passkey_ids.contains("pk-tombstone"));
     }
 
     #[test]

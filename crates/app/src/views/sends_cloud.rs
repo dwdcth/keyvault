@@ -23,15 +23,27 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     let cloud_busy = app.cloud_busy;
+    let active_account_label: Option<String> = app.bw_session_account.as_deref().and_then(|id| {
+        app.vault
+            .as_ref()
+            .and_then(|v| v.accounts.iter().find(|a| a.id == id))
+            .map(|a| a.label.clone())
+    });
     let rows: Vec<SendRow> = app.cloud_sends.iter().map(into_row).collect();
     let count = rows.len();
     let mut sync_clicked = false;
     let mut pending_delete: Option<String> = None;
     ui.container(card).children(|ui| {
-        // 卡头：左分组标题 + 计数徽标 + 「从云端同步」（busy 时禁用）。
+        // 卡头：左分组标题 + 计数徽标 + 活跃账户徽标 + 「从云端同步」（busy 时禁用）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.heading("云端发送");
             ui.badge(format!("{count} 条")).primary();
+            if let Some(label) = &active_account_label {
+                ui.badge(format!("当前账户：{label}"))
+                    .tone(cpui::Tone::Success);
+            } else {
+                ui.badge("未登录云端").tone(cpui::Tone::Neutral);
+            }
             ui.container(cpui::Style::row().w_fill()).children(|_| {});
             sync_clicked = ui
                 .button("从云端同步")
@@ -173,12 +185,13 @@ fn dispatch_cloud_sync(app: &mut KeyVaultApp) {
     let Some(bus) = app.bus.clone() else {
         return;
     };
+    let epoch = app.lock_epoch;
     app.cloud_busy = true;
     bus.spawn(move |bus| {
         let result = list_remote_sends(&client)
             .map(CloudSendOutcome::Listed)
             .map_err(|e| e.to_string());
-        bus.send(AppMsg::CloudSendDone(result));
+        bus.send(AppMsg::CloudSendDone { epoch, result });
     });
 }
 
@@ -200,12 +213,13 @@ pub fn dispatch_upload(app: &mut KeyVaultApp, id: String) {
     let Some(bus) = app.bus.clone() else {
         return;
     };
+    let epoch = app.lock_epoch;
     app.cloud_busy = true;
     bus.spawn(move |bus| {
         let result = create_remote_send(&mut client, &draft)
             .map(CloudSendOutcome::Uploaded)
             .map_err(|e| e.to_string());
-        bus.send(AppMsg::CloudSendDone(result));
+        bus.send(AppMsg::CloudSendDone { epoch, result });
     });
 }
 
@@ -217,11 +231,12 @@ fn dispatch_cloud_delete(app: &mut KeyVaultApp, id: String) {
     let Some(bus) = app.bus.clone() else {
         return;
     };
+    let epoch = app.lock_epoch;
     app.cloud_busy = true;
     bus.spawn(move |bus| {
         let result = delete_remote_send(&client, &id)
             .map(|_| CloudSendOutcome::Deleted(id.clone()))
             .map_err(|e| e.to_string());
-        bus.send(AppMsg::CloudSendDone(result));
+        bus.send(AppMsg::CloudSendDone { epoch, result });
     });
 }

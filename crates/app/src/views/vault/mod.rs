@@ -41,6 +41,16 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // Wave 8：删除解锁态 `pick_vault_file` 轮询器——解锁态无法打开该
     // 对话框（仅锁定页可改库路径），每帧空轮询纯属浪费。
 
+    // 切库后若残留的 `vault_folder` 不在新库文件夹列表内，立即复位避免空白过滤视图。
+    let stale_folder = app.vault_folder.as_deref().is_some_and(|fid| {
+        app.vault
+            .as_ref()
+            .is_some_and(|v| !v.folders.iter().any(|f| f.id == fid))
+    });
+    if stale_folder {
+        app.vault_folder = None;
+    }
+
     // 解锁态保护：壳层只在解锁态调用本页，理论上不会为空。
     let Some(vault) = app.vault.as_ref() else {
         empty_state(
@@ -77,8 +87,22 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         && !pickers.totp_only
     {
         app.filtered_item_ids()
+    } else if pickers.passkey_only {
+        let stamp = vault_stamp(vault);
+        let pk_ids = ui.local_mut(
+            "vault_passkey_ids_cache",
+            || (VaultStamp::empty(), std::collections::HashSet::<String>::new()),
+            |(cached_stamp, set)| {
+                if *cached_stamp != stamp {
+                    *cached_stamp = stamp;
+                    *set = compute_passkey_item_ids(vault);
+                }
+                set.clone()
+            },
+        );
+        filtered_with_pickers_cached(app, vault, &pickers, &by_id, Some(&pk_ids))
     } else {
-        filtered_with_pickers(app, vault, &pickers, &by_id)
+        filtered_with_pickers_cached(app, vault, &pickers, &by_id, None)
     };
     let rows: Vec<RowView> = ids
         .iter()
@@ -499,49 +523,57 @@ struct VaultFilters {
     opts_cache: Option<OptsCache>,
 }
 
-/// 保险库内容廉价签名（条目数 / 回收站数 / 最新更新时间 / 文件夹与账户数）。
-///
-/// 下拉选项聚合与快搜命中缓存的失效依据：所有条目变更路径（编辑
-/// `commit_edit`、批量操作、同步 `mark_dirty` / 新建条目）至少推进其中
-/// 一项；文件夹 / 账户增删推进末两位。纯算术比较，无字符串克隆。
-fn vault_stamp(vault: &Vault) -> (usize, usize, i64, usize, usize) {
-    let (mut deleted, mut max_updated) = (0_usize, i64::MIN);
-    for item in &vault.items {
-        if item.deleted {
-            deleted += 1;
-        }
-        let ts = item.updated_at.timestamp_micros();
-        if ts > max_updated {
-            max_updated = ts;
-        }
-    }
-    (
-        vault.items.len(),
-        deleted,
-        max_updated,
-        vault.folders.len(),
-        vault.accounts.len(),
-    )
+/// 保险库内容签名（含文件夹名、账户标签/更新时间与 Passkey 摘要）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VaultStamp {
+    items_len: usize,
+    deleted: usize,
+    max_updated: i64,
+    folders_len: usize,
+    accounts_len: usize,
+    passkeys_len: usize,
+    meta_hash: u64,
 }
 
-/// 下拉选项聚合缓存（标签去重排序每帧 O(N log N) 字符串工作的免除对象）。
+impl VaultStamp {
+    const fn empty() -> Self {
+        Self { items_len: 0, deleted: 0, max_updated: i64::MIN, folders_len: 0, accounts_len: 0, passkeys_len: 0, meta_hash: 0 }
+    }
+}
+
+/// 计算保险库签名：重命名文件夹/账户或增删改 Passkey 也会推进签名。
+fn vault_stamp(vault: &Vault) -> VaultStamp {
+    use std::hash::{Hash, Hasher};
+    let (mut deleted, mut max_updated) = (0_usize, i64::MIN);
+    for item in &vault.items {
+        if item.deleted { deleted += 1; }
+        max_updated = max_updated.max(item.updated_at.timestamp_micros());
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for f in &vault.folders { (f.id.as_str(), f.name.as_str()).hash(&mut hasher); }
+    for a in &vault.accounts { (a.id.as_str(), a.label.as_str(), a.updated_at.timestamp_micros()).hash(&mut hasher); }
+    for pk in &vault.passkeys { (pk.id.as_str(), pk.rp_id.as_str()).hash(&mut hasher); }
+    VaultStamp {
+        items_len: vault.items.len(),
+        deleted,
+        max_updated,
+        folders_len: vault.folders.len(),
+        accounts_len: vault.accounts.len(),
+        passkeys_len: vault.passkeys.len(),
+        meta_hash: hasher.finish(),
+    }
+}
+
+/// 下拉选项聚合缓存（按 [`VaultStamp`] 失效，避免每帧字符串聚合）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OptsCache {
-    /// 计算本缓存时的保险库签名。
-    stamp: (usize, usize, i64, usize, usize),
-    /// 文件夹选项（值 = ID）。
+    stamp: VaultStamp,
     folders: Vec<(String, String)>,
-    /// 标签选项（值 = 标签名）。
     tags: Vec<(String, String)>,
-    /// 账户选项（值 = 账户 ID）。
     accounts: Vec<(String, String)>,
 }
 
-/// 搜索行：搜索框 + 文件夹 / 标签 / 账户筛选下拉 + 高级语法帮助（点击展开）。
-/// 文件夹下拉值 = **文件夹 ID**（此前误传文件夹名，与条目 `folder_id`（UUID）
-/// 永不相等 → 选定后列表恒空，Wave 5.6 修复）；标签 / 账户下拉状态经
-/// [`VaultFilters`] 承载，与文本搜索词经 `SearchFilter` 天然 AND 组合，
-/// 激活时过滤在 [`filtered_with_pickers`] 计算（app.rs 零改动）。
+/// 搜索行：搜索框 + 文件夹（ID）/ 标签 / 账户筛选下拉 + 高级语法帮助。
 fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut local: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
@@ -552,7 +584,7 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .vault
         .as_ref()
         .map(vault_stamp)
-        .unwrap_or((0, 0, i64::MIN, 0, 0));
+        .unwrap_or_else(VaultStamp::empty);
     let (folder_opts, tag_opts, account_opts) =
         if let Some(cache) = local.opts_cache.as_ref().filter(|c| c.stamp == stamp) {
             (cache.folders.clone(), cache.tags.clone(), cache.accounts.clone())
@@ -675,18 +707,10 @@ fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = local);
 }
 
-/// 标签 / 账户下拉激活时的过滤（`render` 每帧调用）。
-///
-/// Wave 8：改为在 `app.filtered_item_ids()`（修订号缓存，重绘帧 O(1)）
-/// 结果之上做 narrowing——`filter_items_named` 的非关键词维度是 AND
-/// 语义（`matches`：`tags.contains(tag)` 精确等值 / `account_id == id`），
-/// 在无 tag / account 维度的超集上重放同一谓词结果恒等；顺序天然继承
-/// app.rs 的排序 tie-break（更新时间倒序 → 名称倒序），两处无需各自维护
-/// 排序副本。此前实现每帧全量扫描 + 重排序（O(N log N)）且 tie-break 与
-/// app.rs 相反（名称升序），均已消除。
+/// 判定条目是否关联 Passkey（`passkey://` URL、匹配 RP ID 或 `"passkey"` 字段）。
 fn item_has_passkey(vault: &Vault, item: &VaultItem) -> bool {
     item.urls.iter().any(|url| {
-        url.to_lowercase().starts_with("passkey://")
+        url.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("passkey://"))
             || vault
                 .passkeys
                 .iter()
@@ -694,23 +718,49 @@ fn item_has_passkey(vault: &Vault, item: &VaultItem) -> bool {
     }) || item.fields.iter().any(|f| f.label == "passkey")
 }
 
+/// 预计算包含 Passkey 的条目 ID 集合（按 `VaultStamp` 缓存，纯重绘零 `Url::parse`）。
+fn compute_passkey_item_ids(vault: &Vault) -> std::collections::HashSet<String> {
+    vault
+        .items
+        .iter()
+        .filter(|item| item_has_passkey(vault, item))
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+/// 在 `app.filtered_item_ids()` 之上叠加标签 / 账户 / Passkey / TOTP 过滤（保持原排序）。
+fn filtered_with_pickers_cached(
+    app: &KeyVaultApp,
+    vault: &Vault,
+    pickers: &VaultFilters,
+    by_id: &std::collections::HashMap<&str, &VaultItem>,
+    passkey_ids: Option<&std::collections::HashSet<String>>,
+) -> Vec<String> {
+    app.filtered_item_ids()
+        .into_iter()
+        .filter(|id| {
+            by_id.get(id.as_str()).is_some_and(|item| {
+                let has_pk = !pickers.passkey_only
+                    || passkey_ids
+                        .map(|set| set.contains(id.as_str()))
+                        .unwrap_or_else(|| item_has_passkey(vault, item));
+                (pickers.tag.is_empty() || item.tags.iter().any(|t| t == &pickers.tag))
+                    && (pickers.account.is_empty() || item.account_id == pickers.account)
+                    && has_pk
+                    && (!pickers.totp_only || item.has_totp())
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn filtered_with_pickers(
     app: &KeyVaultApp,
     vault: &Vault,
     pickers: &VaultFilters,
     by_id: &std::collections::HashMap<&str, &VaultItem>,
 ) -> Vec<String> {
-    app.filtered_item_ids()
-        .into_iter()
-        .filter(|id| {
-            by_id.get(id.as_str()).is_some_and(|item| {
-                (pickers.tag.is_empty() || item.tags.iter().any(|t| t == &pickers.tag))
-                    && (pickers.account.is_empty() || item.account_id == pickers.account)
-                    && (!pickers.passkey_only || item_has_passkey(vault, item))
-                    && (!pickers.totp_only || item.has_totp())
-            })
-        })
-        .collect()
+    filtered_with_pickers_cached(app, vault, pickers, by_id, None)
 }
 
 #[cfg(test)]

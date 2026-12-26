@@ -76,6 +76,16 @@ fn tokenize(query: &str) -> Vec<String> {
         let mut in_quote = false;
         while let Some(&(pos, ch)) = chars.peek() {
             if in_quote {
+                if ch == '\\' {
+                    chars.next();
+                    if let Some(&(esc_pos, esc_ch)) = chars.peek() {
+                        end = esc_pos + esc_ch.len_utf8();
+                        chars.next();
+                        continue;
+                    }
+                    end = pos + ch.len_utf8();
+                    continue;
+                }
                 if ch == '"' {
                     in_quote = false;
                 }
@@ -119,14 +129,14 @@ fn classify(token: &str, q: &mut ParsedQuery) {
         return;
     }
     match prefix.as_str() {
-        "user" | "username" => q.user.push(value.to_owned()),
-        "url" | "site" | "domain" => q.url.push(value.to_owned()),
-        "name" | "title" => q.name.push(value.to_owned()),
-        "note" => q.note.push(value.to_owned()),
-        "tag" => q.tag.push(value.to_owned()),
-        "folder" => q.folder.push(value.to_owned()),
-        "account" => q.account.push(value.to_owned()),
-        "type" | "kind" => q.kind.push(value.to_owned()),
+        "user" | "username" => q.user.push(value),
+        "url" | "site" | "domain" => q.url.push(value),
+        "name" | "title" => q.name.push(value),
+        "note" => q.note.push(value),
+        "tag" => q.tag.push(value),
+        "folder" => q.folder.push(value),
+        "account" => q.account.push(value),
+        "type" | "kind" => q.kind.push(value),
         "has" => match value.to_ascii_lowercase().as_str() {
             "totp" => q.has_totp = Some(true),
             "attachment" => q.has_attachment = Some(true),
@@ -142,12 +152,29 @@ fn classify(token: &str, q: &mut ParsedQuery) {
     }
 }
 
-/// 去掉整段首尾配对的双引号（不足两端则原样返回）。
-fn unquote(value: &str) -> &str {
+/// 去掉整段首尾配对的双引号并反转义引号内的 `\"` / `\\`（不足两端则原样返回）。
+fn unquote(value: &str) -> String {
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        &value[1..value.len() - 1]
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                if matches!(next, '"' | '\\') {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else {
-        value
+        value.to_owned()
     }
 }
 
@@ -223,18 +250,17 @@ pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bo
             return false;
         }
     }
-    // kind：英文 tag 名或中文 label 相等；"all" 视为命中任意类型。
+    // kind：多个 type:/kind: 以 OR 语义匹配；英文 tag 名或中文 label 相等，
+    // "all" 命中任意类型。
     if !q.kind.is_empty() {
         let english = kind_english(item.kind_tag());
-        let chinese = item.kind_tag().label();
-        for v in &q.kind {
+        let chinese = item.kind_tag().label().to_lowercase();
+        let any_hit = q.kind.iter().any(|v| {
             let needle = v.to_lowercase();
-            if needle == "all" {
-                continue;
-            }
-            if needle != english && needle != chinese.to_lowercase() {
-                return false;
-            }
+            needle == "all" || needle == english || needle == chinese
+        });
+        if !any_hit {
+            return false;
         }
     }
     // has: / is: 布尔限定。
@@ -517,6 +543,12 @@ mod tests {
         assert!(matches_item(&parse("type:all"), &note, &ctx));
         // 未知类型名不命中。
         assert!(!matches_item(&parse("type:widget"), &login, &ctx));
+        // 多个 type: 以 OR 语义匹配。
+        let mut card = entry("i-3", "Visa");
+        card.kind = ItemKind::Card(crate::model::CardData::default());
+        assert!(matches_item(&parse("type:login type:card"), &login, &ctx));
+        assert!(matches_item(&parse("type:login type:card"), &card, &ctx));
+        assert!(!matches_item(&parse("type:login type:card"), &note, &ctx));
     }
 
     #[test]

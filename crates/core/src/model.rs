@@ -485,6 +485,9 @@ pub struct SyncState {
     /// Bitwarden 账户 ID → 记住密码与自动同步偏好（旧库缺省为空）。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_prefs: std::collections::BTreeMap<String, SyncAccountPrefs>,
+    /// 用户本地主动删除过的 Passkey ID 墓碑（防止下次 Bitwarden 同步复活）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub deleted_passkey_ids: std::collections::BTreeSet<String>,
 }
 
 /// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。

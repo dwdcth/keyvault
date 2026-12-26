@@ -142,13 +142,21 @@ fn render_biometric(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         biometric::start_verify(
             &bus,
             BioPurpose::Enable,
+            app.vault_path.clone(),
+            app.lock_epoch,
             "验证身份以启用 KeyVault 指纹解锁",
         );
     }
     if want_test
         && let Some(bus) = app.bus.clone()
     {
-        biometric::start_verify(&bus, BioPurpose::Test, "测试 KeyVault 指纹验证");
+        biometric::start_verify(
+            &bus,
+            BioPurpose::Test,
+            app.vault_path.clone(),
+            app.lock_epoch,
+            "测试 KeyVault 指纹验证",
+        );
     }
     if want_disable {
         biometric::disable(app);
@@ -261,7 +269,17 @@ fn render_keyring(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         match crate::keyring_unlock::clear(&app.vault_path) {
             Ok(()) => {
                 biometric::refresh_stored_cache(&app.vault_path);
-                app.toast_ok("已清除", "快捷解锁凭据已从系统密钥环删除");
+                let bio_disabled = app.cfg.biometric_unlock;
+                if bio_disabled {
+                    app.cfg.biometric_unlock = false;
+                    app.save_cfg();
+                }
+                let msg = if bio_disabled {
+                    "快捷解锁凭据已从系统密钥环删除，并已同步关闭系统指纹解锁"
+                } else {
+                    "快捷解锁凭据已从系统密钥环删除"
+                };
+                app.toast_ok("已清除", msg);
             }
             Err(e) => app.toast_err("清除失败", e),
         }

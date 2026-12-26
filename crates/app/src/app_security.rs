@@ -62,11 +62,27 @@ impl KeyVaultApp {
         self.vault = None;
         self.vault_selected = None;
         self.vault_reveal_pw = false;
+        self.vault_folder = None;
+        self.vault_search.clear();
+        self.vault_filter_kind = keyvault_core::model::ItemKindTag::All;
+        self.vault_favorites_only = false;
+        self.vault_show_trash = false;
         // 云端会话随锁定一并丢弃（Bearer + 用户密钥不再驻留内存）。
         self.bw_session = None;
         self.bw_session_account = None;
         self.bw_sync_target = None;
+        self.cloud_busy = false;
         self.sync_conflicts.clear();
+        // 待审批的浏览器配对与 SSH 签名请求：先回传拒绝避免对端悬挂，再清空。
+        self.browser.modal_pair = false;
+        if let Some(mut pending) = self.browser.pending_pairing.take()
+            && let Some(reply) = pending.reply.take()
+        {
+            let _ = reply.send(crate::bus::BrowserReply::PairRejected);
+        }
+        if let Some(pending) = self.ssh_agent.pending_sign.take() {
+            let _ = pending.reply.send(false);
+        }
         self.lock_password.clear();
         self.lock_confirm.clear();
         // 生成器驻留明文（当前结果 / SSH 密钥对 / 历史记录）。
@@ -88,8 +104,12 @@ impl KeyVaultApp {
         // 云端 Sends 缓存与新建 Send 草稿。
         self.cloud_sends.clear();
         self.send_draft = Default::default();
-        // 附件明文预览缓存（模块级静态）清空。
+        // 附件明文预览缓存与各模块级草稿 / 会话状态清空。
         crate::views::vault::clear_preview();
+        crate::views::modals_kdbx::clear_on_lock();
+        crate::views::settings_gpg::clear_on_lock();
+        crate::views::modals_account_edit::clear_on_lock();
+        crate::views::daemon_vault::clear_on_lock();
         // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。
         self.lock_epoch += 1;
         self.clear_clipboard_now();
@@ -98,11 +118,11 @@ impl KeyVaultApp {
 
     /// 迟到的云端完成消息是否应被忽略（Wave 8 P0-9）。
     ///
-    /// 后台同步 / 推送线程完成时保险库可能已被锁定——此时到达的
-    /// `BitwardenSyncDone` 等回报若照常处理会把数据写回已清空的内存库
+    /// 后台同步 / 推送线程完成时锁定纪元可能已推进或保险库已被锁定——此时到达的
+    /// `BitwardenSyncDone` 等回报若照常处理会把数据写回已清空或新解锁的内存库
     /// （或凭空重建会话），必须静默丢弃。
-    pub fn stale_cloud_report_ignored(&self) -> bool {
-        self.locked || self.vault.is_none()
+    pub fn stale_cloud_report_ignored(&self, epoch: u64) -> bool {
+        epoch != self.lock_epoch || self.locked || self.vault.is_none()
     }
 }
 
@@ -151,12 +171,39 @@ mod tests {
         app.cloud_sends = app.vault.as_ref().map(|v| v.sends.clone()).unwrap_or_default();
         assert!(!app.cloud_sends.is_empty());
         app.send_draft.password = "发送口令".to_owned();
+        app.vault_folder = Some("f-1".to_owned());
+        app.vault_search = "secret".to_owned();
+        app.vault_filter_kind = keyvault_core::model::ItemKindTag::Login;
+        app.vault_favorites_only = true;
+        app.vault_show_trash = true;
+        let (pair_tx, pair_rx) = std::sync::mpsc::channel();
+        app.browser.pending_pairing = Some(crate::browser::PendingPairing {
+            id_key: "id".to_owned(),
+            key: "k".to_owned(),
+            reply: Some(pair_tx),
+        });
+        app.browser.modal_pair = true;
+        let (sign_tx, sign_rx) = std::sync::mpsc::channel();
+        app.ssh_agent.pending_sign = Some(crate::ssh_agent_ui::PendingSignApproval {
+            fingerprint: "SHA256:x".to_owned(),
+            comment: "c".to_owned(),
+            reply: sign_tx,
+        });
         app.lock_now();
         // 主密码 / 密钥 / 保险库。
         assert!(app.locked);
         assert!(app.master_password.is_none());
         assert!(app.cached_master_key.is_none());
         assert!(app.vault.is_none());
+        assert!(app.vault_folder.is_none());
+        assert!(app.vault_search.is_empty());
+        assert_eq!(app.vault_filter_kind, keyvault_core::model::ItemKindTag::All);
+        assert!(!app.vault_favorites_only);
+        assert!(!app.vault_show_trash);
+        assert!(!app.browser.modal_pair && app.browser.pending_pairing.is_none());
+        assert!(matches!(pair_rx.try_recv(), Ok(crate::bus::BrowserReply::PairRejected)));
+        assert!(app.ssh_agent.pending_sign.is_none());
+        assert_eq!(sign_rx.try_recv(), Ok(false));
         // 生成器 / 弹窗 / 体检 / 云端驻留明文。
         assert!(app.gen_ssh.is_none());
         assert!(app.gen_result.is_empty());
@@ -175,15 +222,18 @@ mod tests {
     #[test]
     fn stale_cloud_report_ignored_after_lock() {
         let mut app = make_demo_app(Tab::Vault, false);
-        assert!(!app.stale_cloud_report_ignored());
+        let epoch = app.lock_epoch;
+        assert!(!app.stale_cloud_report_ignored(epoch));
+        assert!(app.stale_cloud_report_ignored(epoch.wrapping_add(1)));
         app.lock_now();
-        assert!(app.stale_cloud_report_ignored());
+        assert!(app.stale_cloud_report_ignored(epoch));
+        assert!(app.stale_cloud_report_ignored(app.lock_epoch));
         // 未解锁（无保险库）同样忽略。
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let bare = fresh_app(dir.path().join("v.kvlt"));
         assert!(bare.locked);
         assert!(bare.vault.is_none());
-        assert!(bare.stale_cloud_report_ignored());
+        assert!(bare.stale_cloud_report_ignored(bare.lock_epoch));
     }
 
     /// MasterKey 缓存：save_vault 走 relock_with_key（无主密码也可保存），

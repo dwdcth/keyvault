@@ -157,7 +157,7 @@ fn alg_label(alg: &PasskeyAlg) -> &'static str {
     }
 }
 
-/// 删除一条 Passkey 并保存保险库（失败仅 Toast，不中断渲染）。
+/// 删除一条 Passkey、记录墓碑防 Bitwarden 同步复活，并保存保险库（失败仅 Toast）。
 fn delete_passkey(app: &mut KeyVaultApp, cred_id: &str) {
     let removed = app
         .vault
@@ -165,7 +165,14 @@ fn delete_passkey(app: &mut KeyVaultApp, cred_id: &str) {
         .map(|vault| {
             let before = vault.passkeys.len();
             vault.passkeys.retain(|c| c.id != cred_id);
-            before != vault.passkeys.len()
+            let did_remove = before != vault.passkeys.len();
+            if did_remove {
+                vault
+                    .sync_state
+                    .deleted_passkey_ids
+                    .insert(cred_id.to_owned());
+            }
+            did_remove
         })
         .unwrap_or(false);
     if !removed {
@@ -189,6 +196,7 @@ mod tests {
         let mut vault = Vault::default();
         let cred = PasskeyCredential {
             id: "c1".to_owned(),
+            raw_id: Vec::new(),
             rp_id: "gitlab.example.com".to_owned(),
             user_name: "banshan".to_owned(),
             user_display_name: String::new(),
@@ -208,5 +216,41 @@ mod tests {
         let none = ["https://other.net".to_owned()];
         let refs: Vec<&str> = none.iter().map(|s| s.as_str()).collect();
         assert!(matching_passkeys(&vault, &refs).is_empty());
+    }
+
+    #[test]
+    fn delete_passkey_records_tombstone() {
+        use crate::app::Tab;
+        use keyvault_core::model::SecretString;
+        let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+        let cred = PasskeyCredential {
+            id: "pk-del-1".to_owned(),
+            raw_id: Vec::new(),
+            rp_id: "example.com".to_owned(),
+            user_name: "alice".to_owned(),
+            user_display_name: String::new(),
+            user_id: vec![1],
+            alg: PasskeyAlg::Es256,
+            private_key: SecretString::new("x"),
+            cose_public_key: vec![],
+            sign_count: 0,
+            created_at: chrono::Utc::now(),
+        };
+        app.vault.as_mut().expect("vault").passkeys.push(cred);
+
+        delete_passkey(&mut app, "missing-id");
+        assert!(
+            app.vault
+                .as_ref()
+                .expect("vault")
+                .sync_state
+                .deleted_passkey_ids
+                .is_empty()
+        );
+
+        delete_passkey(&mut app, "pk-del-1");
+        let vault = app.vault.as_ref().expect("vault");
+        assert!(vault.passkeys.is_empty());
+        assert!(vault.sync_state.deleted_passkey_ids.contains("pk-del-1"));
     }
 }
