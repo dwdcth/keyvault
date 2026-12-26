@@ -460,6 +460,9 @@ pub struct SyncAccountPrefs {
     /// 自动同步间隔（分钟；`0` 表示仅解锁时同步一次，默认 15）。
     #[serde(default = "default_sync_interval_mins")]
     pub auto_sync_interval_mins: u32,
+    /// 是否启用双向自动同步（拉取并自动推送无冲突的本地修改）。
+    #[serde(default)]
+    pub bidirectional: bool,
     /// 记住的 Bitwarden 主密码（随 `.kvlt` 整体加密；取消记住立即清空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_password: Option<SecretString>,
@@ -471,7 +474,95 @@ impl Default for SyncAccountPrefs {
             remember_password: false,
             auto_sync: false,
             auto_sync_interval_mins: default_sync_interval_mins(),
+            bidirectional: false,
             saved_password: None,
+        }
+    }
+}
+
+/// 远端 `.kvlt` 文件同步后端类型（WebDAV / 本地或云盘同步目录）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSyncKind {
+    /// 未启用。
+    #[default]
+    Disabled,
+    /// 标准 WebDAV（坚果云 / Nextcloud / OwnCloud / Alist / 群晖等）。
+    WebDav,
+    /// 本地或云盘同步目录（iCloud / Syncthing / OneDrive / Dropbox / SMB）。
+    Folder,
+    /// S3 兼容对象存储（AWS S3 / Cloudflare R2 / MinIO / 阿里云 OSS / 腾讯云 COS）。
+    S3,
+}
+
+impl RemoteSyncKind {
+    /// 中文显示名。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "未启用",
+            Self::WebDav => "WebDAV",
+            Self::Folder => "同步文件夹",
+            Self::S3 => "S3 对象存储",
+        }
+    }
+}
+
+/// 远端 `.kvlt` 端到端加密同步配置与 3-way 合并基线（随 `.kvlt` 加密落盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSyncConfig {
+    /// 同步后端类型。
+    #[serde(default)]
+    pub kind: RemoteSyncKind,
+    /// WebDAV 完整文件 URL（或同步文件夹内的 `.kvlt` 目标文件路径）。
+    #[serde(default)]
+    pub endpoint: String,
+    /// WebDAV Basic Auth 用户名（同步文件夹模式留空）。
+    #[serde(default)]
+    pub username: String,
+    /// WebDAV 密码 / 应用专用密码（或 S3 Secret Access Key；仅随 `.kvlt` 加密保存）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<SecretString>,
+    /// S3 区域名（如 `us-east-1` / `auto` / `cn-hangzhou`；非 S3 模式留空）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    /// 是否启用自动双向同步（解锁时及按间隔后台检查）。
+    #[serde(default)]
+    pub auto_sync: bool,
+    /// 自动同步间隔（分钟；`0` 表示仅解锁时同步一次，默认 15）。
+    #[serde(default = "default_sync_interval_mins")]
+    pub interval_mins: u32,
+    /// 上次同步时的远端 WebDAV ETag（用于 `If-Match` 乐观并发防覆盖）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_etag: Option<String>,
+    /// 上次同步完成时的远端密文 SHA-256 hex。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remote_sha256: Option<String>,
+    /// 上次同步完成时的本地密文 SHA-256 hex。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_local_sha256: Option<String>,
+    /// 上次同步成功时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<DateTime<Utc>>,
+    /// 上次共同基线中各条目 ID → 规范化内容 SHA-256 hex（3-way 冲突检测基线）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub base_item_hashes: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for RemoteSyncConfig {
+    fn default() -> Self {
+        Self {
+            kind: RemoteSyncKind::Disabled,
+            endpoint: String::new(),
+            username: String::new(),
+            password: None,
+            region: String::new(),
+            auto_sync: false,
+            interval_mins: default_sync_interval_mins(),
+            last_etag: None,
+            last_remote_sha256: None,
+            last_local_sha256: None,
+            last_sync_at: None,
+            base_item_hashes: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -488,6 +579,9 @@ pub struct SyncState {
     /// 用户本地主动删除过的 Passkey ID 墓碑（防止下次 Bitwarden 同步复活）。
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub deleted_passkey_ids: std::collections::BTreeSet<String>,
+    /// WebDAV / 同步文件夹端到端加密同步配置与 3-way 基线（旧库缺省为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sync: Option<RemoteSyncConfig>,
 }
 
 /// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。

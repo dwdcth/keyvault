@@ -249,6 +249,7 @@ fn export_offscreen_screenshots() {
                         remember_password: true,
                         auto_sync: true,
                         auto_sync_interval_mins: 15,
+                        bidirectional: true,
                         saved_password: Some(keyvault_core::model::SecretString::new(
                             "demo-bw-password",
                         )),

@@ -123,7 +123,11 @@ impl App for KeyVaultApp {
             && self.item(self.vault_selected.as_deref()).is_some_and(|i| i.has_totp());
         if totp_tick || self.clipboard_deadline.is_some() {
             ui.request_repaint_after(std::time::Duration::from_secs(1));
-        } else if crate::bw_auto_sync::has_periodic_enabled(self) {
+        } else if crate::bw_auto_sync::has_pending_push(self) {
+            ui.request_repaint_after(std::time::Duration::from_secs(5));
+        } else if crate::bw_auto_sync::has_periodic_enabled(self)
+            || crate::remote_sync_ui::has_periodic_enabled(self)
+        {
             ui.request_repaint_after(std::time::Duration::from_secs(60));
         }
     }
@@ -438,9 +442,14 @@ impl App for KeyVaultApp {
                                             format!("{count} 条云端冲突待处理，请逐条决策"),
                                         );
                                         if is_auto && had_conflicts {
-                                            self.sync_conflicts.queue.extend(fresh);
+                                            for pair in fresh {
+                                                self.sync_conflicts
+                                                    .sources
+                                                    .insert(pair.local.id.clone(), "Bitwarden".to_owned());
+                                                self.sync_conflicts.queue.push_back(pair);
+                                            }
                                         } else {
-                                            self.sync_conflicts.push_all(fresh);
+                                            self.sync_conflicts.push_tagged("Bitwarden", fresh);
                                         }
                                     }
                                 }
@@ -464,6 +473,20 @@ impl App for KeyVaultApp {
                                     "Bitwarden 同步完成",
                                     format!("新增 {added} / 更新 {updated} / 冲突 {conflicted}"),
                                 );
+                                let bidir_ready = self.bw_session_account.as_deref()
+                                    == Some(account_id.as_str())
+                                    && self.vault.as_ref().is_some_and(|v| {
+                                        v.sync_state
+                                            .account_prefs
+                                            .get(&account_id)
+                                            .is_some_and(|p| p.auto_sync && p.bidirectional)
+                                    });
+                                if bidir_ready {
+                                    crate::views::accounts::start_auto_push_if_ready(
+                                        self,
+                                        &account_id,
+                                    );
+                                }
                             }
                         }
                         Err(text) => {
@@ -705,11 +728,13 @@ impl App for KeyVaultApp {
                     }
                     self.wt_report = Some(report);
                 }
+                AppMsg::RemoteSyncReady => crate::remote_sync_ui::drain(self),
             }
         }
 
-        // ===== Bitwarden 自动同步调度（解锁后与定时后台拉取，复用 sync_busy）=====
+        // ===== 自动同步调度（Bitwarden 拉推 + WebDAV / 同步文件夹）=====
         crate::bw_auto_sync::poll(self);
+        crate::remote_sync_ui::poll(self);
 
         // ===== 剪贴板自动清空 =====
         if let Some(deadline) = self.clipboard_deadline

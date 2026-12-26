@@ -113,6 +113,7 @@ impl KeyVaultApp {
         crate::views::settings_crypto::clear_on_lock();
         crate::views::modals_account_edit::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();
+        crate::remote_sync_ui::clear_on_lock();
         // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。
         self.lock_epoch += 1;
         self.clear_clipboard_now();

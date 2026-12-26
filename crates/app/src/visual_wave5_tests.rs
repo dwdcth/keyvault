@@ -69,10 +69,11 @@ fn render_dialog_case_png(app: &mut KeyVaultApp, file: &Path, dark: bool) {
     ));
     // 第一帧：触发器消费 / open_dialog（快速搜索与冲突弹窗同款流程）。
     let _ = ctx.frame(&mut target, app);
-    // 淡入动画 200ms；多等 300ms 余量彻底跳过半透明帧。
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let _ = ctx.frame(&mut target, app);
-    let _ = ctx.frame(&mut target, app);
+    // 推进多帧让 dialog 淡入 / sheet 滑入动画完全收敛到 shown == 1.0。
+    for _ in 0..16 {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = ctx.frame(&mut target, app);
+    }
     save_png(target.snapshot(), file);
     assert!(file.is_file());
 }

@@ -1,0 +1,441 @@
+//! `remote_sync` 与 `remote_sync_s3` 单元测试（含真实临时 `.kvlt` 与回环 mock 服务）。
+
+use super::*;
+use std::io::Read as _;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use base64::Engine as _;
+use chrono::TimeZone;
+
+use crate::crypto::{KdfParams, VaultCipher};
+use crate::model::{
+    Account, AccountKind, CustomField, Folder, ItemKind, LoginData, SyncAccountPrefs,
+    TotpAlgorithm, TotpConfig,
+};
+use crate::passkeys::{PasskeyAlg, PasskeyCredential};
+use crate::store;
+
+const FAST_KDF: KdfParams = KdfParams { m_kib: 8 * 1024, t_cost: 1, p_cost: 1 };
+
+fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).expect("有效时间戳")
+}
+
+fn make_item(id: &str, name: &str, password: &str) -> VaultItem {
+    VaultItem {
+        id: id.to_owned(), account_id: "acc-1".to_owned(), name: name.to_owned(),
+        username: "alice".to_owned(), password: SecretString::new(password),
+        urls: vec!["https://example.com".to_owned()], totp: None, notes: "note".to_owned(),
+        tags: vec!["work".to_owned()], fields: vec![], attachments: vec![],
+        kind: ItemKind::Login(LoginData::default()), folder_id: Some("f-1".to_owned()),
+        favorite: false, deleted: false, deleted_at: None, expires_at: None,
+        password_changed_at: None, created_at: ts(1_700_000_000), updated_at: ts(1_700_000_000),
+    }
+}
+
+fn make_vault(items: Vec<VaultItem>) -> Vault {
+    Vault {
+        accounts: vec![Account {
+            id: "acc-1".into(), label: "主账户".into(), kind: AccountKind::Local, color_seed: 0,
+            locked: false, created_at: ts(1_700_000_000), updated_at: ts(1_700_000_000), last_sync_at: None,
+        }],
+        folders: vec![Folder { id: "f-1".into(), name: "工作".into(), parent_id: None }],
+        items, sends: vec![], sync_state: Default::default(), passkeys: vec![],
+    }
+}
+
+fn make_passkey(id: &str, sign_count: u32) -> PasskeyCredential {
+    PasskeyCredential {
+        id: id.into(), raw_id: id.as_bytes().to_vec(), rp_id: "example.com".into(),
+        user_name: "alice".into(), user_display_name: "Alice".into(), user_id: vec![1, 2, 3],
+        alg: PasskeyAlg::EdDsa, private_key: SecretString::new("c2VlZA=="),
+        cose_public_key: vec![0xa0], sign_count, created_at: ts(1_700_000_000),
+    }
+}
+
+#[test]
+fn item_content_hash_sensitive_to_all_fields() {
+    let base_item = make_item("i-1", "GitHub", "secret-1");
+    let base_hash = item_content_hash(&base_item);
+    assert_eq!(base_hash.len(), 64);
+    assert_eq!(base_hash, item_content_hash(&base_item));
+
+    let mut non_content = base_item.clone();
+    non_content.id = "i-other".into();
+    non_content.updated_at = ts(1_800_000_000);
+    assert_eq!(item_content_hash(&non_content), base_hash);
+
+    type ItemMutator = (&'static str, Box<dyn Fn(&mut VaultItem)>);
+    let mutators: Vec<ItemMutator> = vec![
+        ("name", Box::new(|i| i.name = "GitLab".into())),
+        ("username", Box::new(|i| i.username = "bob".into())),
+        ("password", Box::new(|i| i.password = SecretString::new("secret-2"))),
+        ("urls", Box::new(|i| i.urls.push("https://sub.example.com".into()))),
+        ("totp", Box::new(|i| {
+            i.totp = Some(TotpConfig {
+                algorithm: TotpAlgorithm::Sha1, digits: 6, period: 30,
+                secret: SecretString::new("JBSWY3DPEHPK3PXP"), issuer: None, account_name: None,
+            });
+        })),
+        ("notes", Box::new(|i| i.notes = "changed".into())),
+        ("tags", Box::new(|i| i.tags.push("personal".into()))),
+        ("fields", Box::new(|i| i.fields.push(CustomField { label: "pin".into(), value: SecretString::new("1234"), hidden: true }))),
+        ("kind", Box::new(|i| i.kind = ItemKind::Note)),
+        ("folder_id", Box::new(|i| i.folder_id = None)),
+        ("favorite", Box::new(|i| i.favorite = true)),
+        ("deleted", Box::new(|i| i.deleted = true)),
+    ];
+    for (field, mutate) in mutators {
+        let mut copy = base_item.clone();
+        mutate(&mut copy);
+        assert_ne!(item_content_hash(&copy), base_hash, "字段 {field} 变更必须改变内容哈希");
+    }
+}
+
+#[test]
+fn merge_vaults_three_way_add_update_delete_and_conflict() {
+    let base_unchanged = make_item("same", "Same", "p");
+    let base_r_upd = make_item("r-upd", "Old", "p");
+    let base_l_upd = make_item("l-upd", "Old", "p");
+    let base_conflict = make_item("conflict", "Base", "p0");
+    let base_r_del_clean = make_item("r-del-clean", "DropMe", "p");
+    let base_r_del_dirty = make_item("r-del-dirty", "KeepMe", "p");
+    let base_l_del_clean = make_item("l-del-clean", "DeletedLocally", "p");
+    let base_l_del_dirty = make_item("l-del-dirty", "ResurrectMe", "p");
+    let base_hashes = snapshot_item_hashes(&make_vault(vec![
+        base_unchanged.clone(), base_r_upd.clone(), base_l_upd.clone(), base_conflict.clone(),
+        base_r_del_clean.clone(), base_r_del_dirty.clone(), base_l_del_clean.clone(), base_l_del_dirty.clone(),
+    ]));
+
+    let mut local_l_upd = base_l_upd.clone();
+    local_l_upd.notes = "local edit".into();
+    let mut local_conflict = base_conflict.clone();
+    local_conflict.password = SecretString::new("local-pw");
+    let mut local_r_del_dirty = base_r_del_dirty.clone();
+    local_r_del_dirty.notes = "modified locally".into();
+    let mut local_no_base = make_item("no-base", "LocalNoBase", "1");
+    local_no_base.notes = "A".into();
+    let mut local = make_vault(vec![
+        base_unchanged.clone(), base_r_upd.clone(), local_l_upd, local_conflict,
+        base_r_del_clean, local_r_del_dirty, make_item("l-new", "LocalNew", "lp"), local_no_base,
+    ]);
+    local.passkeys = vec![make_passkey("pk-keep", 2), make_passkey("pk-tomb", 1)];
+    local.sync_state.deleted_passkey_ids.insert("pk-tomb".into());
+    local.sync_state.account_prefs.insert("bw".into(), SyncAccountPrefs {
+        remember_password: true, auto_sync: true, auto_sync_interval_mins: 10,
+        bidirectional: false, saved_password: Some(SecretString::new("keep-me")),
+    });
+    local.sync_state.remote_sync = Some(RemoteSyncConfig {
+        kind: RemoteSyncKind::Folder, endpoint: "/tmp/keep.kvlt".into(), ..Default::default()
+    });
+
+    let mut remote_r_upd = base_r_upd;
+    remote_r_upd.notes = "remote edit".into();
+    remote_r_upd.tags = vec!["synced".into()];
+    let mut remote_conflict = base_conflict;
+    remote_conflict.password = SecretString::new("remote-pw");
+    remote_conflict.updated_at = ts(1_750_000_000);
+    let mut remote_l_del_dirty = base_l_del_dirty;
+    remote_l_del_dirty.notes = "remote edited".into();
+    let mut remote_no_base = make_item("no-base", "RemoteNoBase", "2");
+    remote_no_base.notes = "B".into();
+    let mut remote = make_vault(vec![
+        base_unchanged, remote_r_upd, base_l_upd, remote_conflict,
+        base_l_del_clean, remote_l_del_dirty, make_item("r-new", "RemoteNew", "rp"), remote_no_base,
+    ]);
+    remote.folders.push(Folder { id: "f-remote".into(), name: "远端文件夹".into(), parent_id: None });
+    remote.passkeys = vec![make_passkey("pk-keep", 9), make_passkey("pk-tomb", 99), make_passkey("pk-new", 1)];
+
+    let outcome = merge_vaults(&mut local, &remote, &base_hashes);
+    assert_eq!((outcome.added, outcome.updated, outcome.deleted, outcome.conflicts.len()), (2, 1, 1, 2));
+    assert!(local.item("l-new").is_some() && local.item("r-new").is_some());
+    assert!(local.item("l-del-clean").is_none() && local.item("l-del-dirty").is_some());
+    assert!(local.item("r-del-clean").is_some_and(|i| i.deleted));
+    assert!(local.item("r-del-dirty").is_some_and(|i| !i.deleted));
+    assert_eq!(local.item("r-upd").unwrap().notes, "remote edit");
+    assert_eq!(local.item("l-upd").unwrap().notes, "local edit");
+    assert_eq!(local.item("conflict").unwrap().password.as_str(), "local-pw");
+    let c = outcome.conflicts.iter().find(|c| c.local.id == "conflict").unwrap();
+    assert!(c.mapping.dirty && c.mapping.cipher_id == "conflict" && c.remote_revision == ts(1_750_000_000));
+    assert!(local.folders.iter().any(|f| f.id == "f-remote"));
+    assert_eq!(local.passkeys.iter().find(|p| p.id == "pk-keep").unwrap().sign_count, 9);
+    assert!(!local.passkeys.iter().any(|p| p.id == "pk-tomb"));
+    assert!(local.passkeys.iter().any(|p| p.id == "pk-new"));
+    assert!(local.sync_state.account_prefs.contains_key("bw"));
+    assert_eq!(local.sync_state.remote_sync.as_ref().unwrap().endpoint, "/tmp/keep.kvlt");
+}
+
+#[test]
+fn folder_sync_upload_download_and_divergent_conflict() {
+    let dir = tempfile::tempdir().expect("创建临时目录");
+    let local_path = dir.path().join("local.kvlt");
+    let remote_path = dir.path().join("sync").join("remote.kvlt");
+    let pw = "master-pw-123";
+    let v0 = make_vault(vec![make_item("item-1", "GitHub", "pw-0")]);
+    store::create_with_options(&local_path, pw, &v0, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+    let mut cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::Folder,
+        endpoint: remote_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    assert!(test_connection(&RemoteSyncConfig::default()).is_err());
+    assert!(test_connection(&cfg).unwrap().contains("尚无文件"));
+
+    let r1 = run_remote_sync(&local_path, pw, &cfg).expect("首次上传");
+    assert_eq!(r1.direction, SyncDirection::Uploaded);
+    assert!(r1.uploaded && remote_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&remote_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    cfg = r1.updated_config;
+    assert_eq!(run_remote_sync(&local_path, pw, &cfg).unwrap().direction, SyncDirection::UpToDate);
+
+    let mut vr = v0.clone();
+    vr.items[0].password = SecretString::new("pw-remote-1");
+    store::create_with_options(&remote_path, pw, &vr, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+    let r3 = run_remote_sync(&local_path, pw, &cfg).expect("下载同步");
+    assert_eq!((r3.direction, r3.updated), (SyncDirection::Downloaded, 1));
+    let synced = r3.merged_vault.unwrap();
+    assert_eq!(synced.items[0].password.as_str(), "pw-remote-1");
+    store::open(&local_path).unwrap().relock(&synced, pw).unwrap();
+    cfg = r3.updated_config;
+    cfg.last_local_sha256 = Some(sha256_hex(&fs::read(&local_path).unwrap()));
+
+    let mut vl = synced;
+    vl.items[0].notes = "local-note".into();
+    store::open(&local_path).unwrap().relock(&vl, pw).unwrap();
+    let r4 = run_remote_sync(&local_path, pw, &cfg).expect("上传同步");
+    assert_eq!(r4.direction, SyncDirection::Uploaded);
+    assert!(r4.uploaded);
+    cfg = r4.updated_config;
+
+    let mut vl_div = vl.clone();
+    vl_div.items[0].password = SecretString::new("pw-local-div");
+    store::open(&local_path).unwrap().relock(&vl_div, pw).unwrap();
+    let mut vr_div = vl;
+    vr_div.items[0].password = SecretString::new("pw-remote-div");
+    store::create_with_options(&remote_path, pw, &vr_div, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+    let remote_before = fs::read(&remote_path).unwrap();
+    let r5 = run_remote_sync(&local_path, pw, &cfg).expect("冲突检测");
+    assert_eq!(r5.direction, SyncDirection::Conflict);
+    assert!(!r5.uploaded && r5.conflicts.len() == 1);
+    assert_eq!(fs::read(&remote_path).unwrap(), remote_before);
+}
+
+#[derive(Default)]
+struct MockState {
+    data: Option<Vec<u8>>,
+    etag_seq: u64,
+    parent_ready: bool,
+    propfind_405: bool,
+    omit_put_etag: bool,
+    force_401: bool,
+    requests: Vec<(String, String, BTreeMap<String, String>)>,
+}
+
+struct MockServer {
+    addr: std::net::SocketAddr,
+    state: Arc<Mutex<MockState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start(parent_ready: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockState { parent_ready, ..Default::default() }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st, sp) = (Arc::clone(&state), Arc::clone(&stop));
+        let handle = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if sp.load(Ordering::SeqCst) { break; }
+                if let Ok(mut stream) = incoming { handle_mock_conn(&mut stream, &st); }
+            }
+        });
+        Self { addr, state, stop, handle: Some(handle) }
+    }
+    fn url(&self, path: &str) -> String { format!("http://{}{path}", self.addr) }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() { let _ = h.join(); }
+    }
+}
+
+type HttpRequest = (String, String, BTreeMap<String, String>, Vec<u8>);
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+    let end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos; }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let mut lines = head.lines();
+    let req_line: Vec<_> = lines.next()?.split_whitespace().collect();
+    if req_line.len() < 2 { return None; }
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let body_start = end + 4;
+    while buf.len() < body_start + len {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    Some((req_line[0].into(), req_line[1].into(), headers, buf[body_start..buf.len().min(body_start + len)].to_vec()))
+}
+
+fn write_http_resp(stream: &mut TcpStream, status: &str, etag: Option<&str>, body: &[u8]) {
+    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    if let Some(e) = etag { head.push_str(&format!("ETag: {e}\r\n")); }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !body.is_empty() { let _ = stream.write_all(body); }
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn handle_mock_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockState>>) {
+    let Some((method, path, headers, body)) = read_http_request(stream) else { return; };
+    let mut st = state.lock().unwrap();
+    st.requests.push((method.clone(), path, headers.clone()));
+    if st.force_401 { return write_http_resp(stream, "401 Unauthorized", None, b"denied"); }
+    let cur = (st.etag_seq > 0).then(|| format!("\"v{}\"", st.etag_seq));
+    match method.as_str() {
+        "PROPFIND" if st.propfind_405 => write_http_resp(stream, "405 Method Not Allowed", None, b""),
+        "PROPFIND" | "HEAD" => write_http_resp(stream, if st.data.is_some() { "200 OK" } else { "404 Not Found" }, cur.as_deref(), b""),
+        "MKCOL" => { st.parent_ready = true; write_http_resp(stream, "201 Created", None, b""); }
+        "GET" => match st.data.clone() {
+            Some(bytes) => write_http_resp(stream, "200 OK", cur.as_deref(), &bytes),
+            None => write_http_resp(stream, "404 Not Found", None, b""),
+        },
+        "PUT" if !st.parent_ready => write_http_resp(stream, "404 Not Found", None, b""),
+        "PUT" => {
+            if let Some(exp) = headers.get("if-match") && cur.as_deref() != Some(exp.as_str()) {
+                return write_http_resp(stream, "412 Precondition Failed", cur.as_deref(), b"");
+            }
+            st.etag_seq += 1;
+            let next = format!("\"v{}\"", st.etag_seq);
+            st.data = Some(body);
+            write_http_resp(stream, "201 Created", (!st.omit_put_etag).then_some(next.as_str()), b"");
+        }
+        _ => write_http_resp(stream, "405 Method Not Allowed", None, b""),
+    }
+}
+
+#[test]
+fn webdav_loopback_sync_put_get_and_412_precondition() {
+    let server = MockServer::start(false);
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("vault.kvlt");
+    let pw = "dav-master";
+    store::create_with_options(&local_path, pw, &make_vault(vec![make_item("1", "Mail", "p1")]), VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+    let secret = "super-secret-dav-pw";
+    let cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::WebDav, endpoint: server.url("/dav/nested/vault.kvlt"),
+        username: "user".into(), password: Some(SecretString::new(secret)), ..Default::default()
+    };
+    assert!(test_connection(&cfg).unwrap().contains("尚无文件"));
+    let r1 = run_remote_sync(&local_path, pw, &cfg).expect("首次 WebDAV 上传");
+    assert_eq!(r1.direction, SyncDirection::Uploaded);
+    assert_eq!(r1.updated_config.last_etag.as_deref(), Some("\"v1\""));
+    let expected_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("user:{secret}")));
+    {
+        let st = server.state.lock().unwrap();
+        assert!(st.requests.iter().any(|(m, _, _)| m == "MKCOL"));
+        assert!(st.requests.iter().all(|(_, _, h)| h.get("authorization").map(String::as_str) == Some(expected_auth.as_str())));
+    }
+    let cfg = r1.updated_config;
+    assert_eq!(run_remote_sync(&local_path, pw, &cfg).unwrap().direction, SyncDirection::UpToDate);
+
+    server.state.lock().unwrap().omit_put_etag = true;
+    let url = validate_http_url(&cfg.endpoint, "WebDAV").unwrap();
+    let (client, bytes) = (build_client().unwrap(), fs::read(&local_path).unwrap());
+    assert_eq!(webdav_put(&client, &url, &cfg, &bytes, Some("\"v1\"")).unwrap().as_deref(), Some("\"v2\""));
+    server.state.lock().unwrap().etag_seq = 9;
+    let err = webdav_put(&client, &url, &cfg, &bytes, Some("\"v2\"")).unwrap_err();
+    assert!(err.to_string().contains("412"), "实际错误: {err}");
+
+    server.state.lock().unwrap().propfind_405 = true;
+    assert!(test_connection(&cfg).unwrap().contains("已存在"));
+    server.state.lock().unwrap().force_401 = true;
+    let auth_err = test_connection(&cfg).unwrap_err().to_string();
+    assert!(!auth_err.contains(secret), "错误消息泄露密码: {auth_err}");
+}
+
+#[test]
+fn s3_sigv4_canonical_signing_deterministic_and_headers() {
+    let url = url::Url::parse("https://s3.example.com/my-bucket/key%20vault+1.kvlt?z=1&a=hi%202").unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+    assert_eq!(s3::encode_canonical_uri(url.path()), "/my-bucket/key%20vault%2B1.kvlt");
+    assert_eq!(s3::encode_canonical_query(&url), "a=hi%202&z=1");
+    let sig_a = s3::sign_request("GET", &url, "", "AKIDTEST", "SECRETKEY", b"", &[], now).unwrap();
+    let sig_b = s3::sign_request("GET", &url, "us-east-1", "AKIDTEST", "SECRETKEY", b"", &[], now).unwrap();
+    assert_eq!(sig_a, sig_b);
+    assert_eq!(sig_a.amz_date, "20260102T030405Z");
+    assert_eq!(sig_a.payload_hash, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert!(sig_a.authorization.starts_with(
+        "AWS4-HMAC-SHA256 Credential=AKIDTEST/20260102/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+    ));
+    let sig_put = s3::sign_request(
+        "PUT", &url, "auto", "AKIDTEST", "SECRETKEY", b"payload",
+        &[("content-type", "application/octet-stream"), ("if-match", "\"v1\"")], now,
+    ).unwrap();
+    assert!(sig_put.authorization.contains("Credential=AKIDTEST/20260102/auto/s3/aws4_request"));
+    assert!(sig_put.authorization.contains("SignedHeaders=content-type;host;if-match;x-amz-content-sha256;x-amz-date"));
+    assert_ne!(sig_put.payload_hash, sig_a.payload_hash);
+}
+
+#[test]
+fn s3_loopback_sync_headers_and_412_conflict() {
+    let server = MockServer::start(true);
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("vault.kvlt");
+    let pw = "s3-master";
+    store::create_with_options(&local_path, pw, &make_vault(vec![make_item("1", "Cloud", "p1")]), VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+    let sk = "very-secret-s3-access-key";
+    let cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::S3, endpoint: server.url("/bucket/vault.kvlt"),
+        username: "AKIAEXAMPLE".into(), password: Some(SecretString::new(sk)), region: "auto".into(),
+        ..Default::default()
+    };
+    assert!(test_connection(&cfg).unwrap().contains("尚无文件"));
+    let r1 = run_remote_sync(&local_path, pw, &cfg).expect("首次 S3 上传");
+    assert_eq!((r1.direction, r1.updated_config.last_etag.as_deref()), (SyncDirection::Uploaded, Some("\"v1\"")));
+    assert!(test_connection(&r1.updated_config).unwrap().contains("已存在"));
+
+    let st_reqs = server.state.lock().unwrap().requests.clone();
+    for m in ["HEAD", "GET", "PUT"] { assert!(st_reqs.iter().any(|(rm, _, _)| rm == m)); }
+    for (_, _, h) in &st_reqs {
+        assert!(h.get("authorization").map(String::as_str).unwrap_or("").starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"));
+        assert!(h.contains_key("x-amz-content-sha256") && h.contains_key("x-amz-date"));
+    }
+
+    let url = validate_http_url(&cfg.endpoint, "S3").unwrap();
+    let (client, bytes) = (build_client().unwrap(), fs::read(&local_path).unwrap());
+    server.state.lock().unwrap().etag_seq = 5;
+    let err = s3::s3_put(&client, &url, &cfg, &bytes, Some("\"v1\"")).unwrap_err().to_string();
+    assert!(err.contains("412") && !err.contains(sk), "实际错误: {err}");
+    server.state.lock().unwrap().force_401 = true;
+    assert!(!test_connection(&cfg).unwrap_err().to_string().contains(sk));
+}

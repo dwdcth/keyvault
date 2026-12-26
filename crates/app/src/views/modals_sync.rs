@@ -1,28 +1,22 @@
-//! 同步相关弹窗：Bitwarden 云端冲突队列对比决策 + 同步登录口令。
+//! 同步相关弹窗：冲突对比队列委托 `modals_conflict` + Bitwarden 同步登录口令。
 //!
 //! 声明纪律与 `modals.rs` 一致：弹窗每帧无条件声明、一次性触发器打开、
 //! dialog children 闭包内允许 `&mut app`（非 table 闭包）。
 //!
-//! - 冲突弹窗（`sync_conflict`）：`App::update` 的 `BitwardenSyncDone`
-//!   分支在 `apply_sync` 检出真冲突时 `SyncConflictUi::push_all` 推入队列；
-//!   本模块逐条展示队首冲突的本地 / 远端对比（差异行加强调色边框 +
-//!   「差异」徽章），三按钮直调 core 冲突三分支纯函数（`conflict.rs`），
-//!   决策后出队 + 落盘 + 体检刷新；
+//! - 冲突队列状态（[`SyncConflictUi`]）：`App::update` 与 `remote_sync_ui`
+//!   检出真冲突时经 `push_all` / `push_tagged` 推入队列，渲染委托
+//!   [`crate::views::modals_conflict::render`]；
 //! - 同步口令弹窗（`bw_sync_pw`）：账户页「同步 / 推送」按钮置
 //!   `bw_sync_target` 后打开，确认后触发 `accounts::start_sync_worker`。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Ui};
 use zeroize::{Zeroize, Zeroizing};
-use keyvault_core::bitwarden::{
-    ConflictPair, resolve_conflict_keep_both, resolve_conflict_keep_local,
-    resolve_conflict_take_remote,
-};
-use keyvault_core::model::{AccountKind, SecretString, SyncAccountPrefs, VaultItem};
+use keyvault_core::bitwarden::ConflictPair;
+use keyvault_core::model::{AccountKind, SecretString, SyncAccountPrefs};
 
-use crate::app::{KeyVaultApp, ToastTone};
-use crate::theme::fmt_rel_time;
+use crate::app::KeyVaultApp;
 use crate::views::accounts::start_sync_worker;
 use crate::views::modals::field;
 
@@ -42,6 +36,7 @@ struct BwSyncDraft {
     password: Zeroizing<String>,
     remember: bool,
     auto_sync: bool,
+    bidirectional: bool,
     interval_mins: String,
 }
 
@@ -52,6 +47,7 @@ impl std::fmt::Debug for BwSyncDraft {
             .field("password", &"«已遮蔽»")
             .field("remember", &self.remember)
             .field("auto_sync", &self.auto_sync)
+            .field("bidirectional", &self.bidirectional)
             .field("interval_mins", &self.interval_mins)
             .finish()
     }
@@ -64,6 +60,7 @@ impl Default for BwSyncDraft {
             password: Zeroizing::new(String::new()),
             remember: false,
             auto_sync: false,
+            bidirectional: false,
             interval_mins: "15".to_owned(),
         }
     }
@@ -76,239 +73,81 @@ fn interval_options() -> Vec<(String, String)> {
         .collect()
 }
 
-/// 同步冲突 UI 状态：待解决冲突队列 + 弹窗开关（挂在 `KeyVaultApp::sync_conflicts`）。
+/// 同步冲突 UI 状态：待解决冲突队列 + 来源标签 + 弹窗开关（挂在 `KeyVaultApp::sync_conflicts`）。
 #[derive(Debug, Default)]
 pub struct SyncConflictUi {
     /// 待解决冲突（队首 = 当前展示条）。
     pub queue: VecDeque<ConflictPair>,
+    /// 冲突来源标签（按 `pair.local.id` 索引，如 `"Bitwarden"` / `"WebDAV"` / `"同步文件夹"`）。
+    pub sources: BTreeMap<String, String>,
     /// 弹窗是否打开（展示条件 = `open && !queue.is_empty()`）。
     pub open: bool,
 }
 
 impl SyncConflictUi {
     /// 推入一批冲突并打开弹窗（`BitwardenSyncDone` 检出冲突时调用）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn push_all(&mut self, pairs: Vec<ConflictPair>) {
-        self.queue.extend(pairs);
+        self.push_tagged("Bitwarden", pairs);
         self.open = true;
+    }
+
+    /// 推入带来源标签的去重冲突（按 `(local.id, mapping.cipher_id)` 去重）；
+    /// 仅当实际新增至少一条冲突时自动打开弹窗。
+    pub fn push_tagged(&mut self, source: &str, pairs: Vec<ConflictPair>) {
+        let mut added = false;
+        for pair in pairs {
+            let exists = self.queue.iter().any(|existing| {
+                existing.local.id == pair.local.id
+                    && existing.mapping.cipher_id == pair.mapping.cipher_id
+            });
+            if !exists {
+                self.sources
+                    .insert(pair.local.id.clone(), source.to_owned());
+                self.queue.push_back(pair);
+                added = true;
+            }
+        }
+        if added {
+            self.open = true;
+        }
+    }
+
+    /// 查询条目冲突来源标签（缺省回退 `"Bitwarden"`）。
+    pub fn source_of(&self, local_id: &str) -> &str {
+        self.sources
+            .get(local_id)
+            .map(String::as_str)
+            .unwrap_or("Bitwarden")
+    }
+
+    /// 移除指定下标冲突并清理无引用来源标签；队列为空时收起弹窗。
+    pub fn remove_at(&mut self, idx: usize) {
+        if let Some(removed) = self.queue.remove(idx)
+            && !self.queue.iter().any(|p| p.local.id == removed.local.id)
+        {
+            self.sources.remove(&removed.local.id);
+        }
+        if self.queue.is_empty() {
+            self.open = false;
+        }
     }
 
     /// 清空队列并关闭弹窗（锁定 / 全部解决后调用）。
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.sources.clear();
         self.open = false;
     }
 }
 
 /// 同步相关弹窗总入口（`modals::render_all` 每帧调用）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    render_conflicts(app, ui);
+    crate::views::modals_conflict::render(app, ui);
     render_bw_sync(app, ui);
 }
 
-// ===== 1. 同步冲突弹窗 =====
-
-/// 同步冲突弹窗（key = "sync_conflict"）：队首冲突的本地 / 远端五行对比 +
-/// 三按钮决策（core 三分支纯函数 → vault）。
-fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // Option 持有型触发器：队列非空但弹窗未开 → 打开。
-    if app.sync_conflicts.open
-        && !app.sync_conflicts.queue.is_empty()
-        && !ui.is_dialog_open("sync_conflict")
-    {
-        ui.open_dialog("sync_conflict");
-    }
-    let Some(pair) = app.sync_conflicts.queue.front().cloned() else {
-        return;
-    };
-    let total = app.sync_conflicts.queue.len();
-    // 密码明文显隐（必须与复位函数同处外层 ui 作用域，cpui 按 parent 路径寻址 local）。
-    let revealed: bool = ui.local_mut("conflict_reveal", || false, |v| *v);
-    let mut toggle_reveal = false;
-    let mut did_resolve = false;
-
-    ui.dialog("sync_conflict").title("同步冲突").children(|ui| {
-        ui.text(format!("检测到 {total} 条云端冲突 · 第 1 / {total} 条"))
-            .text_sm()
-            .muted();
-
-        // 对比表头：字段 | 本地版本 | 远端版本。
-        ui.row().w_fill().gap(10).children(|ui| {
-            ui.container(Style::row().w(72).items_center()).children(|ui| {
-                ui.text("字段").text_sm().muted();
-            });
-            ui.text("本地版本").text_sm().font_semibold().w_fill().truncate();
-            ui.text("远端版本").text_sm().font_semibold().w_fill().truncate();
-            ui.text("").w(40);
-        });
-
-        // 五行对比：名称 / 用户名 / 密码（默认掩码）/ URL / 修改时间。
-        let differs = field_differs(&pair.local, &pair.remote);
-        diff_row(ui, "名称", &pair.local.name, &pair.remote.name, differs[0]);
-        diff_row(ui, "用户名", &pair.local.username, &pair.remote.username, differs[1]);
-        let (local_pw, remote_pw) = if revealed {
-            (pair.local.password.as_str(), pair.remote.password.as_str())
-        } else {
-            ("••••••", "••••••")
-        };
-        diff_row(ui, "密码", local_pw, remote_pw, differs[2]);
-        let local_url = pair.local.primary_url().unwrap_or_default().to_owned();
-        let remote_url = pair.remote.primary_url().unwrap_or_default().to_owned();
-        diff_row(ui, "URL", &local_url, &remote_url, differs[3]);
-        let (local_time, remote_time) =
-            (fmt_rel_time(pair.local.updated_at), fmt_rel_time(pair.remote.updated_at));
-        diff_row(ui, "修改时间", &local_time, &remote_time, differs[4]);
-
-        // 底部按钮行：显隐切换 + 三决策（延迟收集，退出闭包前派发）。
-        let mut keep_local = false;
-        let mut take_remote = false;
-        let mut keep_both = false;
-        ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            let (reveal_icon, reveal_label) = if revealed {
-                (IconName::EyeOff, "隐码")
-            } else {
-                (IconName::Eye, "显明文")
-            };
-            toggle_reveal = ui
-                .button(reveal_label)
-                .ghost()
-                .small()
-                .icon_only()
-                .icon(reveal_icon)
-                .tooltip("切换密码明文显隐")
-                .clicked();
-            keep_local = ui.button("保留本地").outline().small().clicked();
-            take_remote = ui.button("采用远端").primary().small().clicked();
-            keep_both = ui.button("保留两者").outline().small().clicked();
-        });
-        // 保留本地：dirty 保持 true，下次推送以本地覆盖远端。
-        if keep_local {
-            let mapped = app
-                .vault
-                .as_ref()
-                .map(|vault| resolve_conflict_keep_local(vault, &pair.local.id));
-            match mapped {
-                Some(true) => app.toast_ok("已保留本地版本", "下次推送将以本地内容覆盖远端"),
-                Some(false) => app.toast_ok("已保留本地版本", "该条目无云端映射，纯本地保留"),
-                None => app.toast_err("决策失败", "保险库未解锁"),
-            }
-            did_resolve = true;
-        }
-        // 采用远端：本地字段 ← 远端覆盖（保留本地 ID / 创建时间）。
-        if take_remote {
-            let resolved = app
-                .vault
-                .as_mut()
-                .map(|vault| resolve_conflict_take_remote(vault, &pair));
-            match resolved {
-                Some(true) => app.toast_ok("已采用远端版本", "本地条目已更新为云端内容"),
-                Some(false) => {
-                    app.toast_ok("已采用远端版本", "本地条目已更新（映射缺失，下次同步重建）")
-                }
-                None => app.toast_err("决策失败", "保险库未解锁"),
-            }
-            did_resolve = true;
-        }
-        // 保留两者：原条目采用远端 + 本地内容另存副本。
-        if keep_both {
-            let copy = app
-                .vault
-                .as_mut()
-                .and_then(|vault| resolve_conflict_keep_both(vault, &pair));
-            match copy {
-                Some(copy_id) => {
-                    let name = app
-                        .item(Some(&copy_id))
-                        .map(|item| item.name.clone())
-                        .unwrap_or_default();
-                    app.toast_ok("已保留两者", format!("本地版本已另存为「{name}」"));
-                }
-                None => app.toast_err("保留两者失败", "原条目已不存在，无法另存本地副本"),
-            }
-            did_resolve = true;
-        }
-    });
-    if did_resolve {
-        resolve_front(app, ui);
-    } else if toggle_reveal {
-        ui.local_mut("conflict_reveal", || false, |v| *v = !*v);
-    }
-    // Esc / 遮罩关闭：延后处理（多条时队首移到队尾；单条时收起弹窗，
-    // 队列保留、下次同步重新提示）。Wave 8：advance / dismiss 都复位
-    // `conflict_reveal`——下一条（或下次重新打开）不得带着明文揭示态。
-    if ui.dialog_dismissed("sync_conflict") {
-        reset_reveal(ui);
-        if app.sync_conflicts.queue.len() > 1 {
-            if let Some(deferred) = app.sync_conflicts.queue.pop_front() {
-                app.sync_conflicts.queue.push_back(deferred);
-            }
-            app.push_toast(ToastTone::Info, "已延后该冲突", "下一条即将展示");
-        } else {
-            app.sync_conflicts.open = false;
-            app.push_toast(ToastTone::Info, "冲突已收起", "下次同步时将重新提示处理");
-        }
-    }
-}
-
-/// 复位冲突弹窗的密码明文揭示态（决策推进 / 关闭时调用）。
-fn reset_reveal(ui: &mut Ui<'_>) {
-    ui.local_mut("conflict_reveal", || false, |v| *v = false);
-}
-
-/// 解决队首冲突后的收尾：出队 + 落盘 + 体检刷新（队列空则收起弹窗）。
-fn resolve_front(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    if let Err(e) = app.save_vault() {
-        app.toast_err("保存失败", e.to_string());
-    }
-    app.refresh_watchtower();
-    app.sync_conflicts.queue.pop_front();
-    reset_reveal(ui);
-    if app.sync_conflicts.queue.is_empty() {
-        // 弹窗下一帧不再声明即自动关闭（与 `modals_browser` 同一模式）。
-        app.sync_conflicts.open = false;
-    }
-}
-
-/// 单行对比：标签 + 本地值 + 远端值；差异行加强调色边框与「差异」徽章。
-fn diff_row(ui: &mut Ui<'_>, label: &str, local: &str, remote: &str, differs: bool) {
-    let t = ui.theme();
-    let (border, radius) = (t.border, t.radius);
-    let accent_border = t.accent.alpha(0.55);
-    ui.container(
-        Style::row()
-            .w_fill()
-            .px(8)
-            .py(6)
-            .gap(10)
-            .items_center()
-            .border(1, if differs { accent_border } else { border })
-            .rounded(radius),
-    )
-    .children(|ui| {
-        ui.container(Style::row().w(72).items_center()).children(|ui| {
-            ui.text(label).text_sm().muted();
-        });
-        ui.text(local).text_sm().w_fill().truncate();
-        ui.text(remote).text_sm().w_fill().truncate();
-        if differs {
-            ui.badge("差异").warning();
-        }
-    });
-}
-
-/// 五字段差异标记（相等 = `false`）：`[名称, 用户名, 密码, 主 URL, 修改时间]`。
-///
-/// URL 按主 URL（首个非空）比对；密码按明文值比对（`SecretString` 等值）。
-fn field_differs(local: &VaultItem, remote: &VaultItem) -> [bool; 5] {
-    [
-        local.name != remote.name,
-        local.username != remote.username,
-        local.password != remote.password,
-        local.primary_url().unwrap_or_default() != remote.primary_url().unwrap_or_default(),
-        local.updated_at != remote.updated_at,
-    ]
-}
-
-// ===== 2. Bitwarden 同步口令弹窗 =====
+// ===== Bitwarden 同步口令弹窗 =====
 
 /// Bitwarden 同步登录口令弹窗（key = "bw_sync_pw"）：账户页「同步 / 推送」
 /// 按钮置 `bw_sync_target` 后打开；支持「记住密码」（随 `.kvlt` 加密落盘）
@@ -356,6 +195,8 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 切换目标账户或重新打开弹窗时一次性从已保存偏好初始化草稿。
     let mut draft = ui.local("bw_sync_draft", BwSyncDraft::default);
     if draft.account_id.as_deref() != Some(account_id.as_str()) {
+        let remember = stored_prefs.remember_password || has_saved_pw;
+        let auto_sync = stored_prefs.auto_sync && remember;
         draft = BwSyncDraft {
             account_id: Some(account_id.clone()),
             password: Zeroizing::new(
@@ -365,8 +206,13 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .map(|s| s.as_str().to_owned())
                     .unwrap_or_default(),
             ),
-            remember: stored_prefs.remember_password || has_saved_pw,
-            auto_sync: stored_prefs.auto_sync && (stored_prefs.remember_password || has_saved_pw),
+            remember,
+            auto_sync,
+            bidirectional: if auto_sync {
+                stored_prefs.bidirectional
+            } else {
+                false
+            },
             interval_mins: stored_prefs.auto_sync_interval_mins.to_string(),
         };
     }
@@ -404,20 +250,29 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     && !draft.remember
                 {
                     draft.auto_sync = false;
+                    draft.bidirectional = false;
                 }
                 if has_saved_pw {
                     forget_saved = ui.button("清除已存密码").ghost().small().clicked();
                 }
             });
-            // 自动同步（开启自动联动记住密码）。
+            // 自动同步（开启自动联动记住密码与双向推送）。
             if ui
                 .switch(&mut draft.auto_sync, "自动同步（解锁后及定时拉取）")
                 .changed()
-                && draft.auto_sync
             {
-                draft.remember = true;
+                if draft.auto_sync {
+                    draft.remember = true;
+                    draft.bidirectional = true;
+                } else {
+                    draft.bidirectional = false;
+                }
             }
             if draft.auto_sync {
+                let _ = ui.switch(
+                    &mut draft.bidirectional,
+                    "双向自动同步（拉取并自动推送无冲突修改）",
+                );
                 let opts = interval_options();
                 field(ui, "同步间隔", |ui| {
                     ui.select(&mut draft.interval_mins, &opts).w_fill();
@@ -456,6 +311,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 draft.password.zeroize();
                 draft.remember = false;
                 draft.auto_sync = false;
+                draft.bidirectional = false;
             }
 
             if cancel {
@@ -474,6 +330,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         remember_password: true,
                         auto_sync: draft.auto_sync,
                         auto_sync_interval_mins: mins,
+                        bidirectional: draft.auto_sync && draft.bidirectional,
                         saved_password: Some(SecretString::new(draft.password.as_str().to_owned())),
                     }
                 } else {
@@ -481,6 +338,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         remember_password: false,
                         auto_sync: false,
                         auto_sync_interval_mins: mins,
+                        bidirectional: false,
                         saved_password: None,
                     }
                 };
@@ -527,7 +385,7 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use keyvault_core::bitwarden::CipherMapping;
-    use keyvault_core::model::{ItemKind, LoginData, SecretString};
+    use keyvault_core::model::{ItemKind, LoginData, SecretString, VaultItem};
 
     /// 测试用固定时间戳（Unix 秒）。
     fn ts(secs: i64) -> DateTime<Utc> {
@@ -535,9 +393,9 @@ mod tests {
     }
 
     /// 最小登录条目 fixture（与 `conflict.rs` 测试同构）。
-    fn plain_item(name: &str) -> VaultItem {
+    fn plain_item(id: &str, name: &str) -> VaultItem {
         VaultItem {
-            id: "item-1".to_owned(),
+            id: id.to_owned(),
             account_id: "acc-1".to_owned(),
             name: name.to_owned(),
             username: "user".to_owned(),
@@ -561,10 +419,10 @@ mod tests {
     }
 
     /// 构造一条冲突对（本地 / 远端名称可定制，其余字段一致）。
-    fn conflict_pair(local_name: &str, remote_name: &str) -> ConflictPair {
+    fn conflict_pair(id: &str, local_name: &str, remote_name: &str) -> ConflictPair {
         ConflictPair {
-            local: plain_item(local_name),
-            remote: plain_item(remote_name),
+            local: plain_item(id, local_name),
+            remote: plain_item(id, remote_name),
             mapping: CipherMapping {
                 cipher_id: format!("cipher-{local_name}"),
                 revision_date: ts(1_800_000_000),
@@ -580,57 +438,42 @@ mod tests {
         // 初始：关 + 空队列。
         assert!(!state.open);
         assert!(state.queue.is_empty());
-        // push_all：保序 + 置开。
+        // push_all：保序 + 置开 + 默认 Bitwarden 来源。
         state.push_all(vec![
-            conflict_pair("本地A", "远端A"),
-            conflict_pair("本地B", "远端B"),
+            conflict_pair("item-a", "本地A", "远端A"),
+            conflict_pair("item-b", "本地B", "远端B"),
         ]);
         assert!(state.open);
         assert_eq!(state.queue.len(), 2);
-        // peek 语义：front = 队首（当前展示条）。
-        assert_eq!(state.queue.front().map(|pair| pair.local.name.as_str()), Some("本地A"));
-        assert_eq!(state.queue.front().map(|pair| pair.mapping.cipher_id.as_str()), Some("cipher-本地A"));
-        // 出队后队首轮转。
-        state.queue.pop_front();
-        assert_eq!(state.queue.front().map(|pair| pair.local.name.as_str()), Some("本地B"));
-        // clear：清空 + 关闭。
+        assert_eq!(state.source_of("item-a"), "Bitwarden");
+        assert_eq!(state.source_of("missing"), "Bitwarden");
+        // push_tagged：去重 + 标记来源。
+        state.push_tagged(
+            "WebDAV",
+            vec![
+                conflict_pair("item-a", "本地A", "远端A"),
+                conflict_pair("item-c", "本地C", "远端C"),
+            ],
+        );
+        assert_eq!(state.queue.len(), 3);
+        assert_eq!(state.source_of("item-c"), "WebDAV");
+        // remove_at 清理来源标签，队空时自动收起。
+        state.remove_at(0);
+        assert_eq!(state.queue.len(), 2);
+        assert!(!state.sources.contains_key("item-a"));
+        assert_eq!(state.queue.front().map(|p| p.local.name.as_str()), Some("本地B"));
+        // clear：清空队列与来源 + 关闭。
         state.clear();
         assert!(!state.open);
         assert!(state.queue.is_empty());
+        assert!(state.sources.is_empty());
         // 空批次 push_all 也置 open（渲染条件双重保护：open && !queue.is_empty()）。
         state.push_all(Vec::new());
         assert!(state.open);
         assert!(state.queue.is_empty());
         state.clear();
-    }
-
-    #[test]
-    fn field_differs_marks_five_fields() {
-        let local = plain_item("同版本");
-        let remote = plain_item("同版本");
-        // 五字段全同 → 无差异。
-        assert_eq!(field_differs(&local, &remote), [false; 5]);
-
-        // 逐字段引入差异（名称 / 用户名 / 密码 / 主 URL / 修改时间）。
-        let mut changed = plain_item("同版本");
-        changed.name = "远端改".to_owned();
-        assert_eq!(field_differs(&local, &changed), [true, false, false, false, false]);
-        changed.username = "远端用户".to_owned();
-        assert_eq!(field_differs(&local, &changed), [true, true, false, false, false]);
-        changed.password = SecretString::new("远端密码");
-        assert_eq!(field_differs(&local, &changed), [true, true, true, false, false]);
-        changed.urls = vec!["https://remote.example.com".to_owned()];
-        assert_eq!(field_differs(&local, &changed), [true, true, true, true, false]);
-        changed.updated_at = ts(1_900_000_000);
-        assert_eq!(field_differs(&local, &changed), [true; 5]);
-
-        // URL 按主 URL 比对：主 URL 相同、多一条次 URL → 不算 URL 差异。
-        let mut extra_url = plain_item("同版本");
-        extra_url.urls.push("https://second.example.com".to_owned());
-        assert_eq!(field_differs(&local, &extra_url), [false; 5]);
-        // 全空 URL（无主 URL）vs 有 URL → URL 差异。
-        let mut no_url = plain_item("同版本");
-        no_url.urls = vec![String::new()];
-        assert!(field_differs(&local, &no_url)[3]);
+        // 空批次 push_tagged 不强行打开弹窗。
+        state.push_tagged("WebDAV", Vec::new());
+        assert!(!state.open);
     }
 }

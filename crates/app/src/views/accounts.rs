@@ -3,9 +3,11 @@
 //! 交互纪律：循环控件 `ui.key(账户ID)` 包裹、操作经 `pending_*` 收集后统一派发；
 //! 删除账户会连同其名下条目一并移除并清理悬空选中。
 
+use std::collections::HashSet;
+
 use cpui::{Color, IconName, Style, Ui};
 use keyvault_core::bitwarden::{BitwardenClient, dirty_items};
-use keyvault_core::model::{Account, AccountKind, VaultItem};
+use keyvault_core::model::{Account, AccountKind, Vault, VaultItem};
 
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::bus::{AppMsg, SyncOutcome, UiBus};
@@ -75,8 +77,43 @@ fn server_domain(url: &str) -> String {
     no_scheme.split('/').next().unwrap_or_default().to_owned()
 }
 
-/// 多账户管理页渲染：顶部说明 + 卡片网格（或空态）。
+/// 多账户管理页渲染：顶部冲突提示 + 说明 + 卡片网格（或空态）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let conflict_count = app.sync_conflicts.queue.len();
+    if conflict_count > 0 {
+        let t = ui.theme();
+        let warn = t.warning;
+        let radius = t.radius_lg;
+        let mut open_conflicts = false;
+        ui.container(
+            Style::row()
+                .w_fill()
+                .px(14)
+                .py(10)
+                .gap(10)
+                .items_center()
+                .justify_between()
+                .bg(warn.alpha(0.10))
+                .border(1, warn.alpha(0.45))
+                .rounded(radius),
+        )
+        .children(|ui| {
+            ui.row().gap(8).items_center().w_fill().children(|ui| {
+                ui.icon(IconName::Warning).size(16).text_color(warn);
+                ui.text(format!("检测到 {conflict_count} 条同步冲突待处理"))
+                    .text_sm()
+                    .font_semibold()
+                    .truncate();
+            });
+            if ui.button("立即处理").primary().small().clicked() {
+                open_conflicts = true;
+            }
+        });
+        if open_conflicts {
+            app.sync_conflicts.open = true;
+        }
+    }
+
     ui.alert(
         "账户在此集中管理；Bitwarden 支持云端拉取同步与推送写回，KeePass .kdbx \
          支持全量导入与导出 .kdbx4。",
@@ -173,7 +210,7 @@ fn is_account_locked(app: &KeyVaultApp, id: &str) -> bool {
         .is_some_and(|a| a.locked)
 }
 
-fn matches_passkey(
+pub(crate) fn matches_passkey(
     item: &VaultItem,
     passkeys: &[keyvault_core::passkeys::PasskeyCredential],
 ) -> bool {
@@ -183,6 +220,95 @@ fn matches_passkey(
                 .iter()
                 .any(|pk| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
         })
+}
+
+/// 收集某 Bitwarden 账户待推送的安全条目批（手动与双向自动推送共用）。
+///
+/// 跳过 `item.deleted`、`skip_item_ids`、关联 Passkey 的登录条目，以及
+/// 未映射的 `SshKey`/`Env`/`Card`/`Identity`。
+pub fn collect_push_batch(
+    vault: &Vault,
+    account_id: &str,
+    skip_item_ids: &HashSet<String>,
+) -> (Vec<(VaultItem, String)>, Vec<VaultItem>, usize, usize) {
+    let mut skipped_unsupported = 0_usize;
+    let mut skipped_passkey = 0_usize;
+    let mut dirty = Vec::new();
+    for item in dirty_items(vault, account_id) {
+        if item.deleted || skip_item_ids.contains(&item.id) {
+            continue;
+        }
+        if matches_passkey(&item, &vault.passkeys) {
+            skipped_passkey += 1;
+            continue;
+        }
+        let cipher_id = vault
+            .sync_state
+            .mappings
+            .get(&item.id)
+            .map(|mapping| mapping.cipher_id.clone())
+            .unwrap_or_default();
+        dirty.push((item, cipher_id));
+    }
+    let mut unmapped = Vec::new();
+    for item in &vault.items {
+        if item.account_id != account_id
+            || item.deleted
+            || skip_item_ids.contains(&item.id)
+            || vault.sync_state.mappings.contains_key(&item.id)
+        {
+            continue;
+        }
+        if matches!(
+            item.kind,
+            keyvault_core::model::ItemKind::SshKey(_)
+                | keyvault_core::model::ItemKind::Env(_)
+                | keyvault_core::model::ItemKind::Card(_)
+                | keyvault_core::model::ItemKind::Identity(_)
+        ) {
+            skipped_unsupported += 1;
+            continue;
+        }
+        if matches_passkey(item, &vault.passkeys) {
+            skipped_passkey += 1;
+            continue;
+        }
+        unmapped.push(item.clone());
+    }
+    (dirty, unmapped, skipped_unsupported, skipped_passkey)
+}
+
+/// 若会话匹配且空闲，为指定 Bitwarden 账户发起无冲突后台推送。
+///
+/// 跳过 `app.sync_conflicts.queue` 中的全部冲突条目；启动成功返回 `true`。
+pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool {
+    if app.sync_busy || is_account_locked(app, account_id) {
+        return false;
+    }
+    if app.bw_session_account.as_deref() != Some(account_id) {
+        return false;
+    }
+    let (Some(bus), Some(client), Some(vault)) = (
+        app.bus.clone(),
+        app.bw_session.clone(),
+        app.vault.as_ref(),
+    ) else {
+        return false;
+    };
+    let skip_ids: HashSet<String> = app
+        .sync_conflicts
+        .queue
+        .iter()
+        .map(|pair| pair.local.id.clone())
+        .collect();
+    let (dirty, unmapped, _, _) = collect_push_batch(vault, account_id, &skip_ids);
+    if dirty.is_empty() && unmapped.is_empty() {
+        return false;
+    }
+    crate::bw_auto_sync::clear_push_due(account_id);
+    app.sync_busy = true;
+    start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
+    true
 }
 
 /// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
@@ -245,57 +371,16 @@ fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
         }
         let Some(bus) = app.bus.clone() else { continue };
         let Some(client) = app.bw_session.clone() else { continue };
-        // 待推送快照：该账户已映射存活脏条目（→ 更新）+ 未映射可推送存活条目（→ 创建）。
-        // 跳过未映射 SSH/环境变量/支付卡/身份以及关联 Passkey 的登录条目（防覆盖远端凭据）。
-        let mut skipped_unsupported = 0_usize;
-        let mut skipped_passkey = 0_usize;
-        let (dirty, unmapped): (Vec<(VaultItem, String)>, Vec<VaultItem>) = app
+        let skip_ids: HashSet<String> = app
+            .sync_conflicts
+            .queue
+            .iter()
+            .map(|pair| pair.local.id.clone())
+            .collect();
+        let (dirty, unmapped, skipped_unsupported, skipped_passkey) = app
             .vault
             .as_ref()
-            .map(|vault| {
-                let mut dirty = Vec::new();
-                for item in dirty_items(vault, &id) {
-                    if item.deleted {
-                        continue;
-                    }
-                    if matches_passkey(&item, &vault.passkeys) {
-                        skipped_passkey += 1;
-                        continue;
-                    }
-                    let cipher_id = vault
-                        .sync_state
-                        .mappings
-                        .get(&item.id)
-                        .map(|mapping| mapping.cipher_id.clone())
-                        .unwrap_or_default();
-                    dirty.push((item, cipher_id));
-                }
-                let mut unmapped = Vec::new();
-                for item in &vault.items {
-                    if item.account_id != id
-                        || item.deleted
-                        || vault.sync_state.mappings.contains_key(&item.id)
-                    {
-                        continue;
-                    }
-                    if matches!(
-                        item.kind,
-                        keyvault_core::model::ItemKind::SshKey(_)
-                            | keyvault_core::model::ItemKind::Env(_)
-                            | keyvault_core::model::ItemKind::Card(_)
-                            | keyvault_core::model::ItemKind::Identity(_)
-                    ) {
-                        skipped_unsupported += 1;
-                        continue;
-                    }
-                    if matches_passkey(item, &vault.passkeys) {
-                        skipped_passkey += 1;
-                        continue;
-                    }
-                    unmapped.push(item.clone());
-                }
-                (dirty, unmapped)
-            })
+            .map(|vault| collect_push_batch(vault, &id, &skip_ids))
             .unwrap_or_default();
         if skipped_unsupported > 0 || skipped_passkey > 0 {
             let mut reasons = Vec::new();
@@ -317,10 +402,19 @@ fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
         }
         if dirty.is_empty() && unmapped.is_empty() {
             if skipped_unsupported == 0 && skipped_passkey == 0 {
-                app.toast_ok("无需推送", "没有待推送的本地修改");
+                if !skip_ids.is_empty() {
+                    app.push_toast(
+                        ToastTone::Warning,
+                        "请先处理同步冲突",
+                        "待推送条目均处于冲突队列中，解决后再推送",
+                    );
+                } else {
+                    app.toast_ok("无需推送", "没有待推送的本地修改");
+                }
             }
             continue;
         }
+        crate::bw_auto_sync::clear_push_due(&id);
         app.sync_busy = true;
         start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
     }
@@ -383,6 +477,12 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
     }
     // 匹配的 Bitwarden 会话、待处理冲突与自动同步追踪状态一并清理。
     app.sync_conflicts.queue.retain(|p| p.local.account_id != id);
+    app.sync_conflicts.sources.retain(|item_id, _| {
+        app.sync_conflicts
+            .queue
+            .iter()
+            .any(|p| &p.local.id == item_id)
+    });
     if app.sync_conflicts.queue.is_empty() {
         app.sync_conflicts.open = false;
     }

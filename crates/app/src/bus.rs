@@ -122,6 +122,8 @@ pub enum AppMsg {
         /// 体检报告。
         report: WatchtowerReport,
     },
+    /// 远端 `.kvlt` 同步（WebDAV / 同步文件夹）结果已就绪（唤醒 UI 线程 drain）。
+    RemoteSyncReady,
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。

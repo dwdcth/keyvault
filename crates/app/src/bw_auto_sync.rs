@@ -1,22 +1,25 @@
-//! Bitwarden 自动同步调度器（解锁后一次性拉取 + 可选定时间隔后台拉取）。
+//! Bitwarden 自动同步调度器（解锁后拉取 + 定时间隔拉取 + 双向防抖推送）。
 //!
 //! 仅对「记住密码 + 自动同步已开启 + 加密密码非空」的 Bitwarden 账户生效；
-//! 与手动同步共用 `app.sync_busy` 门控与 `start_sync_worker` 后台通道，
-//! 零 UI 线程阻塞；失败后按间隔退避（`interval == 0` 仅解锁时尝试一次），
-//! 避免离线时连续刷错。
+//! 开启 `bidirectional` 后，本地可推送条目变化会触发 5 秒防抖后台推送。
+//! 与手动同步共用 `app.sync_busy` 门控，零 UI 线程阻塞；失败后按间隔退避
+//! （`interval == 0` 仅解锁时尝试一次），避免离线时连续刷错。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use keyvault_core::model::{AccountKind, SyncAccountPrefs};
+use keyvault_core::model::{AccountKind, ItemKind, SyncAccountPrefs, Vault};
 
 use crate::app::KeyVaultApp;
-use crate::views::accounts::start_sync_worker;
+use crate::views::accounts::{matches_passkey, start_auto_push_if_ready, start_sync_worker};
 
 const MAX_AUTO_SYNC_FAILURES: u32 = 3;
 const MIN_BACKOFF_MINS: u32 = 5;
 const MAX_BACKOFF_SECS: u64 = 60 * 60;
+const PUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy)]
 struct AttemptState {
@@ -28,6 +31,50 @@ struct AttemptState {
 struct Tracker {
     epoch: u64,
     attempts: HashMap<String, AttemptState>,
+    push_fingerprints: HashMap<String, u64>,
+    push_due: HashMap<String, Instant>,
+}
+
+impl Tracker {
+    fn sync_epoch(&mut self, lock_epoch: u64) {
+        if self.epoch != lock_epoch {
+            self.epoch = lock_epoch;
+            self.attempts.clear();
+            self.push_fingerprints.clear();
+            self.push_due.clear();
+        }
+    }
+
+    /// 更新指定双向同步账户的防抖推送计划；返回到期可推送状态。
+    fn update_push_schedule(
+        &mut self,
+        account_id: &str,
+        has_pushable: bool,
+        fingerprint: u64,
+        now: Instant,
+    ) -> bool {
+        if !has_pushable {
+            self.push_fingerprints.remove(account_id);
+            self.push_due.remove(account_id);
+            return false;
+        }
+        if self.push_fingerprints.get(account_id).copied() != Some(fingerprint) {
+            self.push_fingerprints
+                .insert(account_id.to_owned(), fingerprint);
+            self.push_due
+                .insert(account_id.to_owned(), now + PUSH_DEBOUNCE);
+            return false;
+        }
+        self.push_due
+            .get(account_id)
+            .is_some_and(|&due| now >= due)
+    }
+
+    fn clear_account(&mut self, account_id: &str) {
+        self.attempts.remove(account_id);
+        self.push_fingerprints.remove(account_id);
+        self.push_due.remove(account_id);
+    }
 }
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
@@ -41,12 +88,9 @@ pub fn mark_attempted(lock_epoch: u64, account_id: &str) {
     let mut guard = lock_tracker();
     let tracker = guard.get_or_insert_with(|| Tracker {
         epoch: lock_epoch,
-        attempts: HashMap::new(),
+        ..Tracker::default()
     });
-    if tracker.epoch != lock_epoch {
-        tracker.epoch = lock_epoch;
-        tracker.attempts.clear();
-    }
+    tracker.sync_epoch(lock_epoch);
     tracker.attempts.insert(
         account_id.to_owned(),
         AttemptState {
@@ -54,6 +98,13 @@ pub fn mark_attempted(lock_epoch: u64, account_id: &str) {
             consecutive_failures: 0,
         },
     );
+}
+
+/// 取消指定账户的待发防抖推送（手动 / 拉取后推送触发时调用）。
+pub fn clear_push_due(account_id: &str) {
+    if let Some(tracker) = lock_tracker().as_mut() {
+        tracker.push_due.remove(account_id);
+    }
 }
 
 /// 同步成功：清零连续失败计数并刷新尝试时间。
@@ -73,12 +124,9 @@ pub fn record_failure(app: &mut KeyVaultApp, account_id: &str) -> bool {
         let mut guard = lock_tracker();
         let tracker = guard.get_or_insert_with(|| Tracker {
             epoch: app.lock_epoch,
-            attempts: HashMap::new(),
+            ..Tracker::default()
         });
-        if tracker.epoch != app.lock_epoch {
-            tracker.epoch = app.lock_epoch;
-            tracker.attempts.clear();
-        }
+        tracker.sync_epoch(app.lock_epoch);
         let now = Instant::now();
         let entry = tracker
             .attempts
@@ -103,8 +151,69 @@ pub fn record_failure(app: &mut KeyVaultApp, account_id: &str) -> bool {
 /// 清理指定账户的自动同步追踪状态（删除账户 / 修改端点 / 清除密码 / 熔断时调用）。
 pub fn clear_account(account_id: &str) {
     if let Some(tracker) = lock_tracker().as_mut() {
-        tracker.attempts.remove(account_id);
+        tracker.clear_account(account_id);
     }
+}
+
+/// 计算指定账户待推送安全条目的轻量指纹（零克隆、顺序无关）。
+fn push_fingerprint(vault: &Vault, account_id: &str, skip_ids: &HashSet<String>) -> (bool, u64) {
+    let mut has_pushable = false;
+    let mut digest = 0_u64;
+    for item in &vault.items {
+        if item.account_id != account_id || item.deleted || skip_ids.contains(&item.id) {
+            continue;
+        }
+        let is_dirty = match vault.sync_state.mappings.get(&item.id) {
+            Some(mapping) if mapping.dirty => true,
+            Some(_) => continue,
+            None => {
+                if matches!(
+                    item.kind,
+                    ItemKind::SshKey(_) | ItemKind::Env(_) | ItemKind::Card(_) | ItemKind::Identity(_)
+                ) {
+                    continue;
+                }
+                false
+            }
+        };
+        if matches_passkey(item, &vault.passkeys) {
+            continue;
+        }
+        has_pushable = true;
+        let mut h = DefaultHasher::new();
+        item.id.hash(&mut h);
+        item.updated_at.timestamp_millis().hash(&mut h);
+        is_dirty.hash(&mut h);
+        digest = digest.wrapping_add(h.finish());
+    }
+    (has_pushable, digest)
+}
+
+/// 是否存在活跃双向同步会话的待发防抖推送（供 `app_run` 决定 5 秒唤醒）。
+pub fn has_pending_push(app: &KeyVaultApp) -> bool {
+    if app.locked || app.first_run || app.bw_session.is_none() || crate::views::daemon_vault::is_active() {
+        return false;
+    }
+    let (Some(vault), Some(sess_acc)) = (app.vault.as_ref(), app.bw_session_account.as_deref()) else {
+        return false;
+    };
+    let guard = lock_tracker();
+    let Some(tracker) = guard.as_ref().filter(|t| t.epoch == app.lock_epoch) else {
+        return false;
+    };
+    if !tracker.push_due.contains_key(sess_acc) {
+        return false;
+    }
+    vault.accounts.iter().any(|acc| {
+        acc.id == sess_acc
+            && !acc.locked
+            && matches!(acc.kind, AccountKind::Bitwarden { .. })
+            && vault
+                .sync_state
+                .account_prefs
+                .get(&acc.id)
+                .is_some_and(|p| p.auto_sync && p.bidirectional)
+    })
 }
 
 /// 计算失败退避间隔：`interval.max(5min) * 2^(failures - 1)`，上限 60 分钟。
@@ -171,7 +280,7 @@ pub fn has_periodic_enabled(app: &KeyVaultApp) -> bool {
     })
 }
 
-/// 每帧在 `App::update` 末尾调用：解锁态且空闲时检查并派发一个到期自动同步。
+/// 每帧在 `App::update` 末尾调用：先检查到期拉取，空闲时再检查双向防抖推送。
 pub fn poll(app: &mut KeyVaultApp) {
     if app.locked || app.first_run || app.sync_busy || crate::views::daemon_vault::is_active() {
         return;
@@ -180,17 +289,21 @@ pub fn poll(app: &mut KeyVaultApp) {
         return;
     };
     let now = Instant::now();
-    let candidate = {
+    let skip_ids: HashSet<String> = app
+        .sync_conflicts
+        .queue
+        .iter()
+        .map(|pair| pair.local.id.clone())
+        .collect();
+    let (pull_candidate, push_candidate) = {
         let mut guard = lock_tracker();
         let tracker = guard.get_or_insert_with(|| Tracker {
             epoch: app.lock_epoch,
-            attempts: HashMap::new(),
+            ..Tracker::default()
         });
-        if tracker.epoch != app.lock_epoch {
-            tracker.epoch = app.lock_epoch;
-            tracker.attempts.clear();
-        }
-        let mut picked = None;
+        tracker.sync_epoch(app.lock_epoch);
+        let mut picked_pull = None;
+        let mut picked_push = None;
         for account in &vault.accounts {
             if account.locked {
                 continue;
@@ -199,10 +312,12 @@ pub fn poll(app: &mut KeyVaultApp) {
                 continue;
             };
             let Some(prefs) = vault.sync_state.account_prefs.get(&account.id) else {
+                tracker.clear_account(&account.id);
                 continue;
             };
             let state = tracker.attempts.get(&account.id).copied();
-            if is_account_due(prefs, state, now)
+            if picked_pull.is_none()
+                && is_account_due(prefs, state, now)
                 && let Some(pw) = prefs.saved_password.as_ref()
             {
                 let failures = state.map_or(0, |s| s.consecutive_failures);
@@ -213,19 +328,31 @@ pub fn poll(app: &mut KeyVaultApp) {
                         consecutive_failures: failures,
                     },
                 );
-                picked = Some((
+                picked_pull = Some((
                     account.id.clone(),
                     server_url.clone(),
                     email.clone(),
                     pw.as_str().to_owned(),
                 ));
-                break;
+            }
+            if prefs.auto_sync && prefs.bidirectional {
+                let (has_pushable, fp) = push_fingerprint(vault, &account.id, &skip_ids);
+                if tracker.update_push_schedule(&account.id, has_pushable, fp, now)
+                    && picked_push.is_none()
+                    && app.bw_session.is_some()
+                    && app.bw_session_account.as_deref() == Some(account.id.as_str())
+                {
+                    picked_push = Some(account.id.clone());
+                }
+            } else {
+                tracker.push_fingerprints.remove(&account.id);
+                tracker.push_due.remove(&account.id);
             }
         }
-        picked
+        (picked_pull, picked_push)
     };
 
-    if let Some((account_id, server_url, email, password)) = candidate {
+    if let Some((account_id, server_url, email, password)) = pull_candidate {
         app.sync_busy = true;
         start_sync_worker(
             &bus,
@@ -237,6 +364,8 @@ pub fn poll(app: &mut KeyVaultApp) {
             None,
             true,
         );
+    } else if let Some(account_id) = push_candidate {
+        let _ = start_auto_push_if_ready(app, &account_id);
     }
 }
 
@@ -250,6 +379,7 @@ mod tests {
             remember_password: remember,
             auto_sync: auto,
             auto_sync_interval_mins: mins,
+            bidirectional: false,
             saved_password: pw.map(SecretString::new),
         }
     }
@@ -298,5 +428,29 @@ mod tests {
         // interval=45 失败 2 次应封顶 60 分钟。
         assert_eq!(backoff_duration(45, 1), Duration::from_secs(45 * 60));
         assert_eq!(backoff_duration(45, 2), Duration::from_secs(60 * 60));
+    }
+
+    #[test]
+    fn push_debounce_schedules_resets_and_clears() {
+        let mut tracker = Tracker::default();
+        let t0 = Instant::now();
+        // 首次检测到可推送变化 → 安排 5s 防抖，不立即触发。
+        assert!(!tracker.update_push_schedule("acc-1", true, 100, t0));
+        assert!(tracker.push_due.contains_key("acc-1"));
+        assert!(!tracker.update_push_schedule("acc-1", true, 100, t0 + Duration::from_secs(4)));
+        // 连续编辑（指纹改变）→ 重置防抖截止时间。
+        let t_edit = t0 + Duration::from_secs(4);
+        assert!(!tracker.update_push_schedule("acc-1", true, 200, t_edit));
+        assert!(!tracker.update_push_schedule("acc-1", true, 200, t_edit + Duration::from_secs(4)));
+        assert!(tracker.update_push_schedule("acc-1", true, 200, t_edit + Duration::from_secs(5)));
+        // 无可推送条目 → 取消计划并清理指纹。
+        assert!(!tracker.update_push_schedule("acc-1", false, 0, t_edit + Duration::from_secs(6)));
+        assert!(tracker.push_due.is_empty());
+        assert!(tracker.push_fingerprints.is_empty());
+        // clear_account 一并清空推送调度状态。
+        assert!(!tracker.update_push_schedule("acc-2", true, 42, t0));
+        tracker.clear_account("acc-2");
+        assert!(!tracker.push_due.contains_key("acc-2"));
+        assert!(!tracker.push_fingerprints.contains_key("acc-2"));
     }
 }

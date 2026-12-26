@@ -84,6 +84,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         commit_backup_dir(app, &mut local, ui);
     }
 
+    // ===== 卡 0：远端端到端加密同步（WebDAV / 同步文件夹）=====
+    crate::remote_sync_ui::render_card(app, ui);
+
     // ===== 卡 1：Blocked URIs 黑名单 =====
     render_blocked_uris(app, ui, &mut local);
 

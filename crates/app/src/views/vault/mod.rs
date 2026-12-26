@@ -174,6 +174,26 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         );
     });
 
+    // ===== 同步冲突提示横幅（队列非空时展示） =====
+    let conflict_n = app.sync_conflicts.queue.len();
+    if conflict_n > 0 {
+        let (bg, bd, rad, warn) = (t.warning.alpha(0.10), t.warning.alpha(0.45), t.radius, t.warning);
+        ui.container(
+            Style::row().w_fill().px(12).py(8).gap(10).items_center().bg(bg).border(1, bd).rounded(rad),
+        )
+        .children(|ui| {
+            ui.icon(IconName::Warning).size(16).text_color(warn);
+            ui.text(format!("检测到 {conflict_n} 条同步冲突待处理"))
+                .text_sm()
+                .font_semibold()
+                .w_fill()
+                .truncate();
+            if ui.button("立即处理").primary().small().clicked() {
+                app.sync_conflicts.open = true;
+            }
+        });
+    }
+
     // ===== 过滤胶囊行 =====
     chips_row(app, ui);
 
