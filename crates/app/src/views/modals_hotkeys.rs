@@ -1,0 +1,124 @@
+//! 快捷键速查弹窗（key = `"hotkey_help"`）：按「全局系统热键 / 窗口导航 /
+//! 密码库列表 / 快速搜索面板」四组以键帽徽章清晰展示。
+
+use cpui::{Style, Ui};
+
+use crate::app::KeyVaultApp;
+use crate::platform;
+use crate::views::keyboard::{key_hint, shift_key_hint};
+
+/// 快捷键速查弹窗（每帧无条件声明）。
+pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    ui.dialog("hotkey_help").title("快捷键速查").children(|ui| {
+        section_title(ui, "全局系统热键");
+        let show_disp = platform::shortcut_display(&app.cfg.hotkeys.show_app);
+        let search_disp = platform::shortcut_display(&app.cfg.hotkeys.quick_search);
+        let autotype_disp = platform::shortcut_display(&app.cfg.auto_type_hotkey);
+        system_row(ui, "唤出主窗", &show_disp, app.hotkey_show.is_some());
+        system_row(ui, "快速搜索", &search_disp, app.hotkey_search.is_some());
+        system_row(ui, "Auto-Type", &autotype_disp, app.hotkey_autotype.is_some());
+
+        ui.separator();
+        section_title(ui, "窗口与全局导航");
+        let kh_nav = key_hint("1–6");
+        let kh_k = key_hint("K");
+        let kh_n = key_hint("N");
+        let kh_l = key_hint("L");
+        let kh_s = key_hint("S");
+        let kh_r = key_hint("R");
+        let sh_gen_c = shift_key_hint("C");
+        let kh_help = format!("{} / ?", key_hint("/"));
+        cheat_row(ui, &kh_nav, "切换侧栏页签（密码库 → 设置）");
+        cheat_row(ui, &kh_k, "打开快速搜索悬浮面板");
+        cheat_row(ui, &kh_n, "新建条目 / 账户 / 发送 / 重新生成");
+        cheat_row(ui, &kh_s, "保存设置或提交编辑弹窗");
+        cheat_row(ui, &kh_r, "重新生成结果 / 重新安全体检");
+        cheat_row(ui, &sh_gen_c, "复制当前生成结果（生成器页）");
+        cheat_row(ui, &kh_l, "立即锁定保险库");
+        cheat_row(ui, &kh_help, "打开本快捷键速查");
+
+        ui.separator();
+        section_title(ui, "密码库列表");
+        let kh_f = format!("{} / /", key_hint("F"));
+        let kh_e = format!("Enter / {}", key_hint("E"));
+        let sh_c = shift_key_hint("C");
+        let sh_u = shift_key_hint("U");
+        let sh_t = shift_key_hint("T");
+        let kh_o = key_hint("O");
+        let kh_d = key_hint("D");
+        cheat_row(ui, &kh_f, "聚焦页内搜索框");
+        cheat_row(ui, "Tab", "在搜索框内采纳首条过滤补全");
+        cheat_row(ui, "↑ / ↓ 或 j / k", "上下选中条目（支持自动跨页）");
+        cheat_row(ui, "[ / ] · PgUp / PgDn", "切换上一页 / 下一页");
+        cheat_row(ui, &kh_e, "编辑当前选中条目");
+        cheat_row(ui, &sh_c, "复制密码（开启重验时会先验证）");
+        cheat_row(ui, &sh_u, "复制用户名");
+        cheat_row(ui, &sh_t, "复制动态验证码（TOTP）");
+        cheat_row(ui, &kh_o, "在默认浏览器中打开网址");
+        cheat_row(ui, &kh_d, "复制为新条目草稿");
+        cheat_row(ui, "Delete / Backspace", "移入回收站或确认彻底删除");
+        cheat_row(ui, "Esc", "清空搜索 / 清空多选 / 关闭详情");
+
+        ui.separator();
+        section_title(ui, "快速搜索面板");
+        let qs_auto = key_hint("Enter");
+        let qs_t = key_hint("T");
+        let qs_o = key_hint("O");
+        let qs_e = key_hint("E");
+        cheat_row(ui, "↑ / ↓", "在常用或匹配结果中移动");
+        cheat_row(ui, "Enter", "复制主字段（Auto-Type 模式下自动输入）");
+        cheat_row(ui, "Shift+Enter", "复制用户名");
+        cheat_row(ui, &qs_auto, "触发自动输入（Auto-Type）");
+        cheat_row(ui, &qs_t, "复制动态验证码（TOTP）");
+        cheat_row(ui, &qs_o, "打开条目网址");
+        cheat_row(ui, &qs_e, "编辑条目");
+        cheat_row(ui, "Esc", "关闭面板");
+
+        ui.text("Wayland Portal 系统热键需安装 desktop 文件并完成授权。")
+            .text_sm()
+            .muted();
+    });
+}
+
+fn section_title(ui: &mut Ui<'_>, title: &str) {
+    ui.text(title).text_sm().font_semibold();
+}
+
+fn keycap(ui: &mut Ui<'_>, keys: &str) {
+    let t = ui.theme();
+    let (bg, border, radius) = (t.muted, t.border, t.radius_sm);
+    ui.container(Style::row().px(6).py(2).bg(bg).border(1, border).rounded(radius))
+        .children(|ui| {
+            ui.text(keys).text_size(11).mono().font_semibold();
+        });
+}
+
+fn system_row(ui: &mut Ui<'_>, label: &str, display: &str, registered: bool) {
+    let shown = if display.trim().is_empty() {
+        "未设置"
+    } else {
+        display
+    };
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.container(Style::row().w(96).items_center()).children(|ui| {
+            ui.text(label).text_sm().muted();
+        });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            keycap(ui, shown);
+            if registered {
+                ui.badge("已注册").success();
+            } else {
+                ui.badge("未注册").warning();
+            }
+        });
+    });
+}
+
+fn cheat_row(ui: &mut Ui<'_>, keys: &str, desc: &str) {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.container(Style::row().w(162).items_center()).children(|ui| {
+            keycap(ui, keys);
+        });
+        ui.text(desc).text_sm().muted().w_fill();
+    });
+}

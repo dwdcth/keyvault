@@ -69,13 +69,16 @@ pub(super) struct Suggestion {
     pub(super) complete: bool,
 }
 
-/// 渲染搜索框下方的实时补全胶囊条（无匹配或末尾为空白时零输出）。
-pub(super) fn render_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let items = app
-        .vault
+/// 为当前搜索框文本生成补全候选（无保险库时返回空）。
+pub(super) fn suggestions_for(app: &KeyVaultApp) -> Vec<Suggestion> {
+    app.vault
         .as_ref()
         .map(|v| suggestions(v, &app.vault_search))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// 渲染搜索框下方的实时补全胶囊条（无匹配或末尾为空白时零输出）。
+pub(super) fn render_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, items: &[Suggestion]) {
     if items.is_empty() {
         return;
     }
@@ -86,20 +89,24 @@ pub(super) fn render_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.icon(IconName::Sparkle).size(13).text_color(muted);
         ui.text("补全").text_sm().muted();
         ui.flow().gap(6).children(|ui| {
-            for cand in &items {
+            for (idx, cand) in items.iter().enumerate() {
                 ui.key(&cand.token, |ui| {
-                    let label = if cand.hint.is_empty() {
+                    let base = if cand.hint.is_empty() {
                         cand.token.clone()
                     } else {
                         format!("{} ({})", cand.token, cand.hint)
                     };
-                    if ui
-                        .button(label)
-                        .ghost()
-                        .small()
-                        .tooltip("点击填入过滤条件")
-                        .clicked()
-                    {
+                    let label = if idx == 0 {
+                        format!("⇥ {base}")
+                    } else {
+                        base
+                    };
+                    let tip = if idx == 0 {
+                        "按 Tab 或点击填入过滤条件"
+                    } else {
+                        "点击填入过滤条件"
+                    };
+                    if ui.button(label).outline().small().tooltip(tip).clicked() {
                         picked = Some((cand.token.clone(), cand.complete));
                     }
                 });

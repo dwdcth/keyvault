@@ -27,6 +27,7 @@ mod passkeys;
 mod row_actions;
 mod rows_cache;
 mod search_ac;
+mod vault_keys;
 mod vault_sort;
 mod vault_toolbar;
 
@@ -318,7 +319,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     vault_toolbar::chips_row(app, ui);
 
     // ===== 搜索 + 过滤 / 排序 / 方案工具栏 =====
-    vault_toolbar::search_row(app, ui);
+    let search_focused = vault_toolbar::search_row(app, ui);
 
     // ===== 批量操作栏（Wave 4：选中为空时整体不渲染） =====
     bulk::action_bar(app, ui, &mut bulk_sel, &page_ids, &all_ids);
@@ -330,7 +331,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .warning();
     }
 
-    // ===== 表格 / 空态 =====
+    let mut jump_focused = false;
     if rows.is_empty() {
         if show_trash {
             empty_state(
@@ -380,34 +381,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().gap(14).children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
                 item_table(app, ui, page_rows, row_h, true, &mut bulk_sel);
-                pagination::render_bar(
-                    ui,
-                    &mut page_state,
-                    rows.len(),
-                    &page_range,
-                    &page_ids,
-                    &mut bulk_sel,
-                );
+                jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
             });
             ui.column().w(430).children(|ui| detail::render(app, ui));
         });
     } else {
         item_table(app, ui, page_rows, row_h, false, &mut bulk_sel);
-        pagination::render_bar(
-            ui,
-            &mut page_state,
-            rows.len(),
-            &page_range,
-            &page_ids,
-            &mut bulk_sel,
-        );
-        // ===== 详情面板（窄屏：表格下方追加卡片） =====
+        jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
         if app.vault_selected.is_some() {
             detail::render(app, ui);
         }
     }
-
-    // P1-7：选中集合与分页状态回写——与上方读取完全同层（宽窄屏一致）。
+    vault_keys::handle(app, ui, &all_ids, &mut page_state, &mut bulk_sel, search_focused || jump_focused);
     ui.local_mut("vault_bulk_sel", Vec::new, |s| *s = bulk_sel);
     ui.local_mut("vault_page_state", PageState::default, |s| *s = page_state);
 }
@@ -444,15 +429,15 @@ fn item_table(
     let cols: &[TableColumn] = if split_open { &cols_split } else { &cols_full };
     let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 340.0);
 
-    let selected_set: std::collections::HashSet<&str> =
-        bulk_sel.iter().map(String::as_str).collect();
+    let selected_id = app.vault_selected.clone();
+    let accent = ui.theme().accent;
+    let selected_set: std::collections::HashSet<&str> = bulk_sel.iter().map(String::as_str).collect();
     let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(r.id.as_str())).collect();
     let mut pending_action: Option<RowAction> = None;
     let _ = ui.table(cols, rows.len()).h(table_h).show(|row, idx| {
         let r = &rows[idx];
-        if r.deleted {
-            row.tooltip("回收站条目 · 可快捷恢复");
-        }
+        let is_selected = selected_id.as_deref() == Some(r.id.as_str());
+        if r.deleted { row.tooltip("回收站条目 · 可快捷恢复"); }
         row.cell(|ui| {
             if bulk::checkbox(ui, &r.id, checked[idx]) != checked[idx] {
                 pending_action = Some(RowAction::ToggleBulk(r.id.clone()));
@@ -460,19 +445,21 @@ fn item_table(
         });
         row.cell(|ui| {
             ui.key(("row_sel", r.id.as_str()), |ui| {
-                let (_, resp) = ui
-                    .container(Style::row().w_fill().gap(7).items_center().px(4).py(2).rounded(4))
-                    .children_with_response(|ui| {
-                        if let Some(bmp) = &r.favicon {
-                            ui.image(bmp.as_ref()).size(16, 16);
-                        } else {
-                            ui.icon(r.icon).size(14).text_color(r.icon_color);
-                        }
-                        ui.text(r.name.as_str()).text_sm().truncate().w_fill();
-                    });
-                if resp.clicked() {
-                    pending_action = Some(RowAction::Select(r.id.clone()));
-                }
+                let mut st = Style::row().w_fill().gap(7).items_center().px(4).py(2).rounded(4);
+                if is_selected { st = st.bg(accent.alpha(0.10)); }
+                let (_, resp) = ui.container(st).children_with_response(|ui| {
+                    if is_selected {
+                        ui.container(Style::row().w(3).h(14).rounded(999).bg(accent)).children(|_| {});
+                    }
+                    if let Some(bmp) = &r.favicon {
+                        ui.image(bmp.as_ref()).size(16, 16);
+                    } else {
+                        ui.icon(r.icon).size(14).text_color(r.icon_color);
+                    }
+                    let txt = ui.text(r.name.as_str()).text_sm().truncate().w_fill();
+                    if is_selected { let _ = txt.font_semibold(); }
+                });
+                if resp.clicked() { pending_action = Some(RowAction::Select(r.id.clone())); }
             });
         });
         if !split_open {

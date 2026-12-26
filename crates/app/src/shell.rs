@@ -1,19 +1,17 @@
 //! 壳层布局：左侧 218px 导航栏 + 1px 竖分割线 + 右侧主工作区
 //! （`page_header` + `ui.scroll` 滚动卡片区）+ 底部迷你状态卡。
 
-use cpui::{Color, IconName, Shortcut, Style, Ui};
+use cpui::{Color, IconName, Style, Ui};
 
 use crate::app::{KeyVaultApp, Tab};
 use crate::theme::{brand_logo, divider_h, page_header};
 use crate::views;
+use crate::views::keyboard::key_hint;
 
 /// 壳层主渲染（解锁态调用；锁定态走 `views::lock`）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // Ctrl+F / Cmd+F 打开 Quick Search（Wave 8）：置一次性触发器，同帧稍后
-    // 的 `quick_search::render`（app_run 在 shell 之后调用）即消费打开面板。
-    if ui.shortcut_pressed(Shortcut::command('f')) {
-        app.quick_search_trigger = true;
-    }
+    // 全局键盘快捷键（模态打开时自动跳过）。
+    views::keyboard::handle_shell_shortcuts(app, ui);
 
     let t = ui.theme();
     let surface = t.surface;
@@ -44,30 +42,34 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let subtitle = app.tab.subtitle();
     page_header(ui, title, subtitle, |ui| {
         ui.row().gap(8).items_center().children(|ui| {
-            // 快捷键说明（全局）。
+            let help_tip = format!("快捷键说明（{}）", key_hint("/"));
             if ui
                 .button("")
                 .ghost()
                 .small()
                 .icon(IconName::Keyboard)
                 .icon_only()
-                .tooltip("快捷键说明")
+                .tooltip(&help_tip)
                 .clicked()
             {
                 app.modal_hotkeys_open = true;
             }
-            // 页头搜索图标（Wave 8）：打开 Quick Search（与 Ctrl+F 同路径）。
+            let search_tip = format!("快速搜索（{}）", key_hint("K"));
             if ui
                 .button("")
                 .ghost()
                 .small()
                 .icon(IconName::Search)
                 .icon_only()
-                .tooltip("快速搜索（Ctrl+F）")
+                .tooltip(&search_tip)
                 .clicked()
             {
                 app.quick_search_trigger = true;
             }
+            let new_tip = format!("新建（{}）", key_hint("N"));
+            let regen_tip = format!("重新生成（{}）", key_hint("R"));
+            let scan_tip = format!("重新体检（{}）", key_hint("R"));
+            let save_tip = format!("保存设置（{}）", key_hint("S"));
             match app.tab {
                 Tab::Vault => {
                     if ui
@@ -75,6 +77,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .primary()
                         .small()
                         .icon(IconName::Plus)
+                        .tooltip(&new_tip)
                         .clicked()
                     {
                         app.open_edit(None);
@@ -86,6 +89,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .outline()
                         .small()
                         .icon(IconName::Refresh)
+                        .tooltip(&scan_tip)
                         .clicked()
                     {
                         // Wave 8：经 UiBus 后台扫描（zxcvbn 不再卡 UI 线程）。
@@ -93,23 +97,26 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     }
                 }
                 Tab::Sends => {
-                    // Wave 8：修复失效按钮——置一次性聚焦标志，sends 页的
-                    // 「名称」输入框据此 autofocus（滚动定位到新建表单）。
-                    // P1-6：改经 thread_local 桥——shell 头部与 sends 表单卡
-                    // 不在同一 `ui.local` parent 层级，原 `ui.local_mut` 写入
-                    // 的槽 sends 侧永远读不到（聚焦从未生效）。
                     if ui
                         .button("新建发送")
                         .primary()
                         .small()
                         .icon(IconName::Plus)
+                        .tooltip(&new_tip)
                         .clicked()
                     {
                         views::sends::queue_focus_new();
                     }
                 }
                 Tab::Accounts => {
-                    if ui.button("添加账户").primary().small().icon(IconName::UserPlus).clicked() {
+                    if ui
+                        .button("添加账户")
+                        .primary()
+                        .small()
+                        .icon(IconName::UserPlus)
+                        .tooltip(&new_tip)
+                        .clicked()
+                    {
                         app.modal_add_account = Some(crate::edit::AddAccountDraft {
                             label: String::new(),
                             kind: crate::edit::AddAccountKind::Local,
@@ -126,13 +133,21 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .primary()
                         .small()
                         .icon(IconName::Save)
+                        .tooltip(&save_tip)
                         .clicked()
                     {
                         app.apply_settings();
                     }
                 }
                 Tab::Generator => {
-                    if ui.button("重新生成").primary().small().icon(IconName::Refresh).clicked() {
+                    if ui
+                        .button("重新生成")
+                        .primary()
+                        .small()
+                        .icon(IconName::Refresh)
+                        .tooltip(&regen_tip)
+                        .clicked()
+                    {
                         crate::views::generator::regenerate(app);
                     }
                 }
@@ -189,9 +204,10 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ];
             ui.column().w_fill().gap(4).children(|ui| {
                 let mut switch = None;
-                for (tab, icon, badge) in &nav {
+                for (idx, (tab, icon, badge)) in nav.iter().enumerate() {
                     let selected = app.tab == *tab;
                     let label = tab.label();
+                    let nav_tip = format!("{label}（{}）", key_hint(&(idx + 1).to_string()));
                     ui.key(label, |ui| {
                         let sel = selected;
                         let t3 = ui.theme();
@@ -247,6 +263,7 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                     });
                                 }
                             });
+                        ui.tooltip(&resp, &nav_tip);
                         if resp.clicked() {
                             switch = Some(*tab);
                         }
@@ -316,13 +333,14 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             toggle_dark = Some(dark_next);
                         }
                         // 快速锁定。
+                        let lock_tip = format!("立即锁定（{}）", key_hint("L"));
                         if ui
                             .button("")
                             .ghost()
                             .small()
                             .icon(IconName::Lock)
                             .icon_only()
-                            .tooltip("立即锁定")
+                            .tooltip(&lock_tip)
                             .clicked()
                         {
                             quick_lock = true;

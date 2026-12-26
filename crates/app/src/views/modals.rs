@@ -12,7 +12,6 @@ use keyvault_core::model::{Account, AccountKind, ItemKindTag, Vault};
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::bus::AppMsg;
 use crate::edit::{AddAccountKind, EditDraft};
-use crate::platform;
 
 /// 弹窗总入口：解锁态每帧由 `App::ui`（app_run.rs）无条件调用。
 pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
@@ -177,6 +176,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             submitted |= ui
                 .text_input(&mut app.edit_draft.name)
                 .placeholder("条目名称")
+                .autofocus()
                 .w_fill()
                 .response()
                 .submitted();
@@ -253,18 +253,20 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 自定义字段可重复行（P0-3）。
         super::modals_fields::render_field_rows(app, ui, &mut submitted);
 
-        // 底部按钮：取消 / 保存。
+        // 底部按钮：取消 / 保存（支持 Cmd/Ctrl+S 快捷保存）。
+        let save_shortcut = ui.shortcut_pressed(cpui::Shortcut::command('s'));
+        let save_tip = format!("保存条目（{}）", super::keyboard::key_hint("S"));
         let mut cancel = false;
         let mut save = false;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
             cancel = ui.button("取消").outline().small().clicked();
-            save = ui.button("保存").primary().small().clicked();
+            save = ui.button("保存").primary().small().tooltip(&save_tip).clicked();
         });
 
         // 先 match app 存结果，再决定是否关弹窗（避免借用交叉）。
         if cancel {
             ui.close_dialog("edit_item");
-        } else if save || (submitted && app.edit_draft.pending_kind.is_none()) {
+        } else if save || ((save_shortcut || submitted) && app.edit_draft.pending_kind.is_none()) {
             let name_empty = app.edit_draft.name.trim().is_empty();
             // pw_mismatch 修正（Wave 8）：新建且已输入密码时，确认框**必须
             // 已填写且一致**——此前「确认框为空则跳过校验」会放过漏填。
@@ -358,6 +360,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             submitted |= ui
                 .text_input(&mut draft.label)
                 .placeholder("如：个人 Bitwarden")
+                .autofocus()
                 .w_fill()
                 .response()
                 .submitted();
@@ -598,8 +601,11 @@ fn render_confirm_delete(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut cancel = false;
         let mut confirmed = false;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            cancel = ui.button("取消").outline().small().clicked();
-            confirmed = ui.button(confirm_label).danger().small().clicked();
+            let cancel_resp = ui.button("取消").outline().small().response();
+            let confirm_resp = ui.button(confirm_label).danger().small().response();
+            ui.focus_on_open(if deleted { &cancel_resp } else { &confirm_resp });
+            cancel = cancel_resp.clicked();
+            confirmed = confirm_resp.clicked();
         });
 
         // 先 match app，后 close_dialog。
@@ -625,39 +631,9 @@ fn render_confirm_delete(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 // ===== 4. 快捷键说明弹窗 =====
 
-/// 快捷键说明弹窗（key = "hotkey_help"）：两条全局热键 + 页面内操作提示。
+/// 快捷键说明弹窗（委托 `modals_hotkeys` 四组键帽速查视图）。
 fn render_hotkey_help(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    ui.dialog("hotkey_help").title("快捷键").children(|ui| {
-        let show_disp = platform::shortcut_display(&app.cfg.hotkeys.show_app);
-        let search_disp = platform::shortcut_display(&app.cfg.hotkeys.quick_search);
-        hotkey_row(ui, "唤出主窗", &show_disp, app.hotkey_show.is_some());
-        hotkey_row(ui, "快速搜索", &search_disp, app.hotkey_search.is_some());
-        ui.separator();
-        ui.text("页面内 Ctrl+F 聚焦搜索；Tab / Shift+Tab 切换控件焦点。")
-            .text_sm()
-            .muted();
-        ui.text("Wayland Portal 热键需已安装 keyvault.desktop 并授权。")
-            .text_sm()
-            .muted();
-    });
-}
-
-/// 一行热键展示：标签列 + 等宽键序列 + 注册状态徽章。
-fn hotkey_row(ui: &mut Ui<'_>, label: &str, display: &str, registered: bool) {
-    let shown = if display.trim().is_empty() { "未设置" } else { display };
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.container(Style::row().w(96).items_center()).children(|ui| {
-            ui.text(label).text_sm().muted();
-        });
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(shown).text_sm().mono();
-            if registered {
-                ui.badge("已注册").success();
-            } else {
-                ui.badge("未注册").warning();
-            }
-        });
-    });
+    super::modals_hotkeys::render(app, ui);
 }
 
 // ===== 共享小部件 =====

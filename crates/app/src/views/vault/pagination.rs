@@ -85,7 +85,8 @@ pub(super) fn parse_jump_page(input: &str, pages: usize) -> Option<usize> {
     Some((n - 1).min(pages - 1))
 }
 
-/// 渲染分页栏（含本页全选/取消、每页条数切换、首/上/下/末页与页码跳转）。
+/// 渲染分页栏（含本页全选/取消、每页条数切换、首/上/下/末页与页码跳转）；
+/// 返回页码跳转框当前是否聚焦。
 pub(super) fn render_bar(
     ui: &mut Ui<'_>,
     state: &mut PageState,
@@ -93,7 +94,7 @@ pub(super) fn render_bar(
     range: &Range<usize>,
     page_ids: &[&str],
     bulk_sel: &mut Vec<String>,
-) {
+) -> bool {
     let t = ui.theme();
     let pages = total_pages(total, state.page_size);
     let shown_start = if total == 0 { 0 } else { range.start + 1 };
@@ -102,6 +103,7 @@ pub(super) fn render_bar(
     let all_page_selected = !page_ids.is_empty() && page_ids.iter().all(|id| sel_set.contains(id));
 
     let mut toggle_page_sel = false;
+    let mut jump_focused = false;
     ui.container(
         Style::column()
             .w_fill()
@@ -204,6 +206,7 @@ pub(super) fn render_bar(
                         .small()
                         .tooltip("输入页码后按 Enter 跳转")
                         .response();
+                    jump_focused = resp.focused();
                     if resp.submitted() {
                         if let Some(target) = parse_jump_page(&state.jump_input, pages) {
                             state.page = target;
@@ -228,6 +231,7 @@ pub(super) fn render_bar(
             }
         }
     }
+    jump_focused
 }
 
 #[cfg(test)]

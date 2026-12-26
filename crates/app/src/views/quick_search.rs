@@ -112,8 +112,10 @@ enum QuickAction {
     CopyTotp,
     /// Ctrl/Cmd+Enter 或行内按钮：自动输入（Auto-Type）。
     AutoType,
-    /// Ctrl/Cmd+O 或行内按钮：打开条目网址（P2-22，复用 detail 安全校验）。
+    /// Ctrl/Cmd+O 或行内按钮：打开条目网址。
     OpenUrl,
+    /// Ctrl/Cmd+E 或行内按钮：编辑条目。
+    Edit,
     /// Esc：关闭面板。
     Close,
 }
@@ -253,21 +255,26 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 app.vault
                     .as_ref()
                     .map(|vault| {
-                        // P1-11：Auto-Type 模式先过滤 can_autotype **再** take(8)
-                        //（此前先截断再过滤，可输入条目排在第 8 位之后时
-                        // 面板被无谓清空）。
-                        keyvault_core::search::filter_items_named(vault, &filter)
+                        let mut matched: Vec<&VaultItem> = if query_active {
+                            keyvault_core::search::filter_items_named(vault, &filter)
+                        } else {
+                            let mut recents: Vec<&VaultItem> =
+                                vault.items.iter().filter(|i| !i.deleted).collect();
+                            recents.sort_by(|a, b| {
+                                b.favorite
+                                    .cmp(&a.favorite)
+                                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                            });
+                            recents
+                        };
+                        matched.retain(|item| !state.autotype_mode || can_autotype(item));
+                        matched
                             .into_iter()
-                            .filter(|item| !state.autotype_mode || can_autotype(item))
                             .take(8)
                             .map(|item| Hit {
                                 id: item.id.clone(),
                                 name: item.name.clone(),
-                                username: if item.username.is_empty() {
-                                    "—".to_owned()
-                                } else {
-                                    item.username.clone()
-                                },
+                                username: if item.username.is_empty() { "—".to_owned() } else { item.username.clone() },
                                 kind_label: item.kind_tag().label(),
                                 has_totp: item.has_totp(),
                             })
@@ -275,7 +282,6 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     })
                     .unwrap_or_default()
             };
-            // 写回缓存（供下一重绘帧复用；模式已参与键，两模式各持快照）。
             state.cache = Some(HitsCache {
                 stamp,
                 epoch: app.lock_epoch,
@@ -283,7 +289,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 autotype: state.autotype_mode,
                 hits: hits.clone(),
             });
-            let has_results = query_active && !hits.is_empty();
+            let has_results = !hits.is_empty();
 
             // 光标收敛到结果范围内。
             if has_results {
@@ -295,7 +301,6 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
 
             let t = ui.theme();
-            let muted = t.muted_foreground;
             let accent = t.accent;
             let radius_sm = t.radius_sm;
             let selected_bg = accent.alpha(0.14);
@@ -303,38 +308,26 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 动作收集（行点击在此之前的列表闭包内写入；键盘键如下）。
             let mut action: Option<QuickAction> = None;
 
-            // ===== 列表 / 空态 / 空查询提示 =====
-            if !query_active {
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .py(18)
-                        .px(12)
-                        .gap(8)
-                        .items_center(),
-                )
-                .children(|ui| {
-                    ui.icon(IconName::Search).size(22).text_color(muted);
-                    ui.text(tr("输入关键词开始快速搜索")).text_sm().muted();
-                    ui.text("支持 user: / site: / tag: / folder: / type: / has:totp 等限定语法")
-                        .text_sm()
-                        .muted();
-                    ui.text("Enter 复制主字段 · Shift+Enter 复制用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T 复制 TOTP · Ctrl/Cmd+O 打开网址 · Esc 关闭")
-                        .text_sm()
-                        .muted();
-                });
-            } else if hits.is_empty() {
+            if hits.is_empty() {
                 empty_state(
                     ui,
                     IconName::Search,
-                    tr("无匹配条目"),
-                    "调整关键词，或试试 user: / site: / tag: / has:totp 等限定语法",
+                    if query_active { tr("无匹配条目") } else { "密码库为空" },
+                    if query_active {
+                        "调整关键词，或试试 user: / site: / tag: / has:totp 等限定语法"
+                    } else {
+                        "先新建条目后即可在此快速检索"
+                    },
                 );
             } else {
+                if !query_active {
+                    ui.text("常用 / 最近更新 · 输入关键词实时过滤").text_sm().muted();
+                }
                 ui.column().gap(2).children(|ui| {
                     let mut row_clicked: Option<usize> = None;
                     let mut autotype_clicked: Option<usize> = None;
                     let mut open_url_clicked: Option<usize> = None;
+                    let mut edit_clicked: Option<usize> = None;
                     for (idx, hit) in hits.iter().enumerate() {
                         let selected = idx == state.cursor;
                         let row_style = if selected {
@@ -371,29 +364,21 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                     .text_sm()
                                     .muted()
                                     .truncate()
-                                    .w(160);
+                                    .w(112);
                                 ui.badge(hit.kind_label).tone(Tone::Neutral);
                                 if hit.has_totp {
                                     ui.badge("TOTP").tone(Tone::Accent);
                                 }
-                                if ui
-                                    .button(tr("自动输入"))
-                                    .ghost()
-                                    .small()
-                                    .tooltip("自动输入（Ctrl/Cmd+Enter）")
-                                    .clicked()
-                                {
+                                let at_tip = format!("自动输入（{}）", super::keyboard::key_hint("Enter"));
+                                if ui.button("").ghost().small().icon_only().icon(IconName::Keyboard).tooltip(&at_tip).clicked() {
                                     autotype_clicked = Some(idx);
                                 }
-                                if ui
-                                    .button("")
-                                    .ghost()
-                                    .small()
-                                    .icon_only()
-                                    .icon(IconName::Globe)
-                                    .tooltip("打开网址（Ctrl/Cmd+O）")
-                                    .clicked()
-                                {
+                                let edit_tip = format!("编辑条目（{}）", super::keyboard::key_hint("E"));
+                                if ui.button("").ghost().small().icon_only().icon(IconName::Edit).tooltip(&edit_tip).clicked() {
+                                    edit_clicked = Some(idx);
+                                }
+                                let open_tip = format!("打开网址（{}）", super::keyboard::key_hint("O"));
+                                if ui.button("").ghost().small().icon_only().icon(IconName::Globe).tooltip(&open_tip).clicked() {
                                     open_url_clicked = Some(idx);
                                 }
                             });
@@ -402,11 +387,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             }
                         });
                     }
-                    // 行内按钮优先于整行点击；整行点击 = Enter 同款主字段复制
-                    //（Auto-Type 模式下直接自动输入）。
                     if let Some(idx) = autotype_clicked {
                         state.cursor = idx;
                         action = Some(QuickAction::AutoType);
+                    } else if let Some(idx) = edit_clicked {
+                        state.cursor = idx;
+                        action = Some(QuickAction::Edit);
                     } else if let Some(idx) = open_url_clicked {
                         state.cursor = idx;
                         action = Some(QuickAction::OpenUrl);
@@ -420,9 +406,15 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     }
                 });
                 let hint = if state.autotype_mode {
-                    "↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭"
+                    "↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭".to_owned()
                 } else {
-                    "↑/↓ 选择 · Enter/点击复制主字段 · Shift+Enter 用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T TOTP · Ctrl/Cmd+O 打开网址 · Esc 关闭"
+                    format!(
+                        "↑/↓ 选择 · Enter 主字段 · Shift+Enter 用户名 · {} 自动输入 · {} 编辑 · {} TOTP · {} 网址 · Esc 关闭",
+                        super::keyboard::key_hint("Enter"),
+                        super::keyboard::key_hint("E"),
+                        super::keyboard::key_hint("T"),
+                        super::keyboard::key_hint("O"),
+                    )
                 };
                 ui.text(hint).text_sm().muted();
             }
@@ -450,6 +442,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 if ui.shortcut_pressed(Shortcut::command('o')) {
                     action = Some(QuickAction::OpenUrl);
+                }
+                if ui.shortcut_pressed(Shortcut::command('e')) {
+                    action = Some(QuickAction::Edit);
                 }
             }
             if pressed_esc {
@@ -514,31 +509,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     }
                 }
                 Some(QuickAction::CopyTotp) => {
-                    if let Some(id) = target
-                        // P0-4：reprompt 条目先过重验门（公共判定 + guard；
-                        // 验证通过后由弹窗执行侧复制 TOTP，本次不执行）。
-                        && modals_reprompt::guard(
-                            ui,
-                            app,
-                            &id,
-                            needs_reprompt(app, &id),
-                            PendingSecret::CopyTotp,
-                        )
-                    {
-                        let code = app
-                            .item(Some(&id))
-                            .and_then(|item| item.totp.as_ref())
-                            .map(|config| {
-                                // P1-11：时钟回拨（负 Unix 秒）钳为 0，
-                                // 防止 as u64 回绕成巨数算错验证码。
-                                keyvault_core::totp::code(config, unix_now())
-                            });
-                        match code {
-                            Some(code) => {
-                                app.copy_secret(&code, "TOTP 验证码");
-                                ui.close_dialog("quick_search");
+                    if let Some(id) = target {
+                        let needs = needs_reprompt(app, &id);
+                        ui.close_dialog("quick_search");
+                        if modals_reprompt::guard(ui, app, &id, needs, PendingSecret::CopyTotp) {
+                            let code = app
+                                .item(Some(&id))
+                                .and_then(|item| item.totp.as_ref())
+                                .map(|config| keyvault_core::totp::code(config, unix_now()));
+                            match code {
+                                Some(code) => app.copy_secret(&code, "TOTP 验证码"),
+                                None => app.toast_err(tr("无 TOTP"), "该条目未配置动态验证码"),
                             }
-                            None => app.toast_err(tr("无 TOTP"), "该条目未配置动态验证码"),
                         }
                     }
                 }
@@ -558,20 +540,27 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         }
                     }
                 }
+                Some(QuickAction::Edit) => {
+                    if let Some(id) = target {
+                        if app.item(Some(&id)).is_none() {
+                            app.toast_err("条目已不存在", "请重新搜索后再试");
+                            ui.close_dialog("quick_search");
+                        } else {
+                            let needs = needs_reprompt(app, &id);
+                            ui.close_dialog("quick_search");
+                            if modals_reprompt::guard(ui, app, &id, needs, PendingSecret::EditItem) {
+                                app.open_edit(Some(&id));
+                            }
+                        }
+                    }
+                }
                 Some(QuickAction::AutoType) => {
-                    if let Some(id) = target
-                        // P0-4：reprompt 条目先过重验门（公共判定 + guard；
-                        // 验证通过后由弹窗执行侧触发 Auto-Type，本次不执行）。
-                        && modals_reprompt::guard(
-                            ui,
-                            app,
-                            &id,
-                            needs_reprompt(app, &id),
-                            PendingSecret::AutoType,
-                        )
-                    {
-                        crate::autotype::trigger(app, &id);
+                    if let Some(id) = target {
+                        let needs = needs_reprompt(app, &id);
                         ui.close_dialog("quick_search");
+                        if modals_reprompt::guard(ui, app, &id, needs, PendingSecret::AutoType) {
+                            crate::autotype::trigger(app, &id);
+                        }
                     }
                 }
                 None => {}

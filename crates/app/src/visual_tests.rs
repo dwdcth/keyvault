@@ -387,4 +387,24 @@ fn export_offscreen_screenshots() {
         }
         render_case_png(&mut app, &out.join("vault_paginated_light.png"), false);
     }
+
+    // ===== 快捷键速查弹窗（四组键帽布局）=====
+    {
+        let mut app = make_demo_app(Tab::Vault, false);
+        app.modal_hotkeys_open = true;
+        let file = out.join("modal_hotkeys_light.png");
+        let mut target =
+            Offscreen::new(1280.0, 800.0, 1.0).expect("离屏目标创建失败（需含 CJK 字体）");
+        let mut ctx = Context::new(crate::theme::build_theme(
+            false,
+            app.set_accent,
+            app.set_compact,
+        ));
+        let _ = ctx.frame(&mut target, &mut app);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        save_png(target.snapshot(), &file);
+        assert!(file.is_file());
+    }
 }

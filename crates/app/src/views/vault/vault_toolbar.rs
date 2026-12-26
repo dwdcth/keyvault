@@ -172,8 +172,9 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 搜索行：搜索框 + 文件夹 / 标签 / 账户 / 体检 / 排序下拉 + 方案 + 帮助。
-pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+/// 搜索行：搜索框 + 文件夹 / 标签 / 账户 / 体检 / 排序下拉 + 方案 + 帮助；
+/// 返回搜索框当前是否聚焦（用于列表键盘快捷键让位）。
+pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     let mut local: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
 
@@ -229,19 +230,58 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut open_folder_mgr = false;
     let mut open_presets = false;
 
+    // 预计算补全候选 & 检查搜索框上帧焦点：聚焦态按 Tab 采纳首条补全，按 Esc 清空搜索。
+    let was_focused: bool = ui.local_mut("vault_search_focused", || false, |v| *v);
+    let modal_open = crate::views::keyboard::any_modal_open(ui);
+    let ac_items = super::search_ac::suggestions_for(app);
+    if was_focused && !modal_open {
+        if !ac_items.is_empty() && !ui.input().shift && ui.take_key(cpui::Key::Tab) {
+            app.vault_search = super::search_ac::apply_suggestion(
+                &app.vault_search,
+                &ac_items[0].token,
+                ac_items[0].complete,
+            );
+        } else if !app.vault_search.is_empty() && ui.take_key(cpui::Key::Escape) {
+            app.vault_search.clear();
+        }
+    }
+
     // ===== P1-12：工具栏拆两行——单行 11 个控件在 1000px 窗宽下溢出 =====
-    // 第 1 行：充分拉伸的搜索框 + 排序 + 升降序 + 语法帮助。
+    // 第 1 行：充分拉伸的搜索框 + 清空 + 排序 + 升降序 + 语法帮助。
+    let mut search_focused = false;
+    let search_tip = format!(
+        "高级语法（AND 组合，{} 或 / 聚焦，Tab 采纳补全）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、email:、field:、attachment:、has:totp / has:attachment / has:passkey、is:fav / is:trash / is:archived / is:reprompt、-前缀取反",
+        crate::views::keyboard::key_hint("F")
+    );
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         let muted = ui.theme().muted_foreground;
         ui.icon(IconName::Search).size(16).text_color(muted);
-        ui.text_input(&mut app.vault_search)
+        let search_resp = ui
+            .text_input(&mut app.vault_search)
             .placeholder("搜索或 user: / site: / field: / -排除词 / is:archived …")
-            .tooltip("高级语法（AND 组合）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、email:、field:、attachment:、has:totp / has:attachment / has:passkey、is:fav / is:trash / is:archived / is:reprompt、-前缀取反；未知前缀按普通关键词处理")
-            .w_fill();
+            .tooltip(&search_tip)
+            .w_fill()
+            .response();
+        if crate::views::keyboard::take_focus_vault_search() {
+            ui.focus(&search_resp);
+        }
+        search_focused = search_resp.focused();
+        if !app.vault_search.is_empty()
+            && ui
+                .button("")
+                .ghost()
+                .small()
+                .icon_only()
+                .icon(IconName::Close)
+                .tooltip("清空搜索（Esc）")
+                .clicked()
+        {
+            app.vault_search.clear();
+        }
         // 排序：键下拉 + 升降序切换（P1-9）。
         ui.key("sort_key", |ui| {
             let mut key = super::vault_sort::SortKey::parse(&local.sort_key);
-            if ui.select(&mut key, &super::vault_sort::SortKey::OPTS).w(104).changed() {
+            if ui.select(&mut key, &super::vault_sort::SortKey::OPTS).w(122).changed() {
                 local.sort_key = key.key().to_owned();
             }
         });
@@ -273,7 +313,7 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .map(|(k, _, label)| (k.to_string(), label.to_string()))
             .collect();
         ui.key("wt_filter", |ui| {
-            ui.select(&mut local.wt_filter, &wt_opts).w(110).changed();
+            ui.select(&mut local.wt_filter, &wt_opts).w(132).changed();
         });
         // 过滤方案（P1-10）：一键应用已保存组合；「…」打开管理弹窗。
         let presets = modals_presets::list(app);
@@ -333,6 +373,37 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 Some(folder_sel.clone())
             };
         }
+        // 任意筛选生效时提供一键重置按钮。
+        let any_filter = !app.vault_search.is_empty()
+            || app.vault_filter_kind != ItemKindTag::All
+            || app.vault_favorites_only
+            || app.vault_show_trash
+            || app.vault_folder.is_some()
+            || !local.tag.is_empty()
+            || !local.account.is_empty()
+            || local.passkey_only
+            || local.totp_only
+            || !local.wt_filter.is_empty();
+        if any_filter
+            && ui
+                .button("重置筛选")
+                .ghost()
+                .small()
+                .icon(IconName::RotateCcw)
+                .tooltip("清空搜索词与全部筛选条件")
+                .clicked()
+        {
+            app.vault_search.clear();
+            app.vault_filter_kind = ItemKindTag::All;
+            app.vault_favorites_only = false;
+            app.vault_show_trash = false;
+            app.vault_folder = None;
+            local.tag.clear();
+            local.account.clear();
+            local.passkey_only = false;
+            local.totp_only = false;
+            local.wt_filter.clear();
+        }
     });
 
     if open_folder_mgr {
@@ -355,8 +426,8 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         reg.sort_desc = local.sort_desc;
     });
 
-    // ===== 实时过滤自动补全条 =====
-    super::search_ac::render_bar(app, ui);
+    // ===== 实时过滤自动补全条（复用预计算结果）=====
+    super::search_ac::render_bar(app, ui, &ac_items);
 
     // ===== 高级语法帮助面板 =====
     if local.help_open {
@@ -399,6 +470,8 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
     }
 
-    // 写回局部状态。
+    // 写回局部状态与搜索框焦点态。
     ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = local);
+    ui.local_mut("vault_search_focused", || false, |v| *v = search_focused);
+    search_focused
 }
