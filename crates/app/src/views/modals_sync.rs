@@ -121,13 +121,15 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         return;
     };
     let total = app.sync_conflicts.queue.len();
+    // 密码明文显隐（必须与复位函数同处外层 ui 作用域，cpui 按 parent 路径寻址 local）。
+    let revealed: bool = ui.local_mut("conflict_reveal", || false, |v| *v);
+    let mut toggle_reveal = false;
+    let mut did_resolve = false;
 
     ui.dialog("sync_conflict").title("同步冲突").children(|ui| {
         ui.text(format!("检测到 {total} 条云端冲突 · 第 1 / {total} 条"))
             .text_sm()
             .muted();
-        // 密码明文显隐（弹窗局部状态，整弹窗共用一个开关）。
-        let revealed: bool = ui.local_mut("conflict_reveal", || false, |v| *v);
 
         // 对比表头：字段 | 本地版本 | 远端版本。
         ui.row().w_fill().gap(10).children(|ui| {
@@ -157,7 +159,6 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         diff_row(ui, "修改时间", &local_time, &remote_time, differs[4]);
 
         // 底部按钮行：显隐切换 + 三决策（延迟收集，退出闭包前派发）。
-        let mut toggle_reveal = false;
         let mut keep_local = false;
         let mut take_remote = false;
         let mut keep_both = false;
@@ -179,9 +180,6 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             take_remote = ui.button("采用远端").primary().small().clicked();
             keep_both = ui.button("保留两者").outline().small().clicked();
         });
-        if toggle_reveal {
-            ui.local_mut("conflict_reveal", || false, |v| *v = !*v);
-        }
         // 保留本地：dirty 保持 true，下次推送以本地覆盖远端。
         if keep_local {
             let mapped = app
@@ -193,7 +191,7 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 Some(false) => app.toast_ok("已保留本地版本", "该条目无云端映射，纯本地保留"),
                 None => app.toast_err("决策失败", "保险库未解锁"),
             }
-            resolve_front(app, ui);
+            did_resolve = true;
         }
         // 采用远端：本地字段 ← 远端覆盖（保留本地 ID / 创建时间）。
         if take_remote {
@@ -208,7 +206,7 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 None => app.toast_err("决策失败", "保险库未解锁"),
             }
-            resolve_front(app, ui);
+            did_resolve = true;
         }
         // 保留两者：原条目采用远端 + 本地内容另存副本。
         if keep_both {
@@ -226,9 +224,14 @@ fn render_conflicts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 None => app.toast_err("保留两者失败", "原条目已不存在，无法另存本地副本"),
             }
-            resolve_front(app, ui);
+            did_resolve = true;
         }
     });
+    if did_resolve {
+        resolve_front(app, ui);
+    } else if toggle_reveal {
+        ui.local_mut("conflict_reveal", || false, |v| *v = !*v);
+    }
     // Esc / 遮罩关闭：延后处理（多条时队首移到队尾；单条时收起弹窗，
     // 队列保留、下次同步重新提示）。Wave 8：advance / dismiss 都复位
     // `conflict_reveal`——下一条（或下次重新打开）不得带着明文揭示态。
@@ -368,6 +371,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         };
     }
 
+    let mut cleared = false;
     ui.dialog("bw_sync_pw")
         .title("Bitwarden 同步")
         .children(|ui| {
@@ -454,15 +458,10 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 draft.auto_sync = false;
             }
 
-            let next_draft = draft.clone();
-            ui.local_mut("bw_sync_draft", BwSyncDraft::default, |stored| {
-                *stored = next_draft;
-            });
-
             if cancel {
                 draft.password.zeroize();
                 app.bw_sync_target = None;
-                clear_sync_pw(ui);
+                cleared = true;
                 ui.close_dialog("bw_sync_pw");
             } else if go {
                 let Some(bus) = app.bus.clone() else {
@@ -489,7 +488,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 app.bw_sync_target = None;
                 app.sync_busy = true;
                 let password = std::mem::take(&mut *draft.password);
-                clear_sync_pw(ui);
+                cleared = true;
                 ui.close_dialog("bw_sync_pw");
                 start_sync_worker(
                     &bus,
@@ -503,10 +502,16 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 );
             }
         });
-    // Esc / 遮罩关闭：放弃未提交的草稿（口令即弃）。
+    // 读写与清理必须全部在同一外层 ui 作用域（cpui `local_mut` 按 parent 路径寻址）。
     if ui.dialog_dismissed("bw_sync_pw") {
         app.bw_sync_target = None;
         clear_sync_pw(ui);
+    } else if cleared {
+        clear_sync_pw(ui);
+    } else {
+        ui.local_mut("bw_sync_draft", BwSyncDraft::default, |stored| {
+            *stored = draft;
+        });
     }
 }
 

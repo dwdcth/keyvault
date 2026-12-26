@@ -52,6 +52,7 @@ pub struct SecretServiceHandle {
 
 impl SecretServiceHandle {
     /// 通知 D-Bus 服务线程退出并等待其回收（幂等）。
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     pub fn stop(mut self) {
         #[cfg(target_os = "linux")]
         {
