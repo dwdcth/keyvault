@@ -11,9 +11,137 @@ use crate::theme::card_style;
 
 /// 渲染「安全增强」卡片（settings.rs 挂载）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    render_pin(app, ui);
     render_biometric(app, ui);
     render_keyring(app, ui);
     render_hardware(app, ui);
+}
+
+#[derive(Clone, Default)]
+struct PinDraft {
+    epoch: u64,
+    vault_path: std::path::PathBuf,
+    pin: String,
+    confirm: String,
+}
+
+/// 本地 PIN 码快捷解锁卡（Argon2id + XChaCha20-Poly1305 保护主密码，5 次错误自动清除）。
+fn render_pin(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let card = card_style(&t);
+    let enabled = crate::pin_unlock::is_enabled(&app.vault_path);
+    let rem = crate::pin_unlock::remaining_attempts(&app.vault_path);
+    let can_enable = !app.locked && app.master_password.is_some() && !app.first_run;
+
+    let mut draft = ui.local_mut("pin_settings_draft", PinDraft::default, |s| s.clone());
+    if draft.epoch != app.lock_epoch || draft.vault_path != app.vault_path {
+        draft = PinDraft {
+            epoch: app.lock_epoch,
+            vault_path: app.vault_path.clone(),
+            pin: String::new(),
+            confirm: String::new(),
+        };
+    }
+    let mut want_save = false;
+    let mut want_clear = false;
+
+    ui.container(card).children(|ui| {
+        ui.heading("PIN 码快捷解锁");
+        ui.text(
+            "使用 4–12 位本地 PIN 码快速解锁当前保险库（推荐 6 位数字）。\
+             PIN 经 Argon2id + XChaCha20-Poly1305 加密保护主密码；连续输错 5 次自动清除 PIN 并回退主密码解锁。",
+        )
+        .text_sm()
+        .muted();
+
+        form_row(ui, "状态", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if enabled {
+                    let left = rem.unwrap_or(crate::pin_unlock::MAX_FAILED_ATTEMPTS);
+                    ui.badge(format!("已启用 · 剩余 {left} 次容错")).success();
+                } else {
+                    ui.badge("未启用").tone(Tone::Neutral);
+                }
+                ui.text("可与「系统指纹解锁」同时启用，锁定页一键切换。").text_sm().muted();
+            });
+        });
+
+        let mut submitted = false;
+        form_row(ui, if enabled { "新 PIN 码" } else { "设置 PIN 码" }, |ui| {
+            submitted |= ui
+                .text_input(&mut draft.pin)
+                .password()
+                .revealable()
+                .placeholder("4–12 位（建议数字）")
+                .w_fill()
+                .response()
+                .submitted();
+        });
+        form_row(ui, "确认 PIN 码", |ui| {
+            submitted |= ui
+                .text_input(&mut draft.confirm)
+                .password()
+                .revealable()
+                .placeholder("再次输入 PIN 码")
+                .w_fill()
+                .response()
+                .submitted();
+        });
+
+        let ready = can_enable && !draft.pin.is_empty() && !draft.confirm.is_empty();
+        form_row(ui, "操作", |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let label = if enabled { "更新 PIN 码" } else { "启用 PIN 解锁" };
+                let mut btn = ui.button(label).primary().small().icon(IconName::Key);
+                if !ready {
+                    btn = btn.disabled(true);
+                }
+                if btn.clicked() || (submitted && ready) {
+                    want_save = true;
+                }
+                if enabled
+                    && ui
+                        .button("禁用 PIN")
+                        .danger()
+                        .small()
+                        .icon(IconName::Trash)
+                        .clicked()
+                {
+                    want_clear = true;
+                }
+            });
+        });
+    });
+
+    if want_save {
+        if let Err(msg) = crate::pin_unlock::validate_pin(&draft.pin) {
+            app.toast_err("PIN 格式无效", msg);
+        } else if draft.pin != draft.confirm {
+            app.toast_err("两次输入不一致", "请确认两次输入的 PIN 码完全相同");
+        } else if let Some(master_pw) = app.master_password.as_ref().map(|p| p.as_str().to_owned()) {
+            match crate::pin_unlock::enable(&app.vault_path, &draft.pin, &master_pw) {
+                Ok(()) => {
+                    draft.pin.clear();
+                    draft.confirm.clear();
+                    app.toast_ok("PIN 解锁已启用", "锁定后可直接使用 PIN 码快速解锁当前保险库");
+                }
+                Err(e) => app.toast_err("设置 PIN 失败", e),
+            }
+        } else {
+            app.toast_err("设置 PIN 失败", "主密码不可用，请先解锁保险库");
+        }
+    }
+    if want_clear {
+        match crate::pin_unlock::clear(&app.vault_path) {
+            Ok(()) => {
+                draft.pin.clear();
+                draft.confirm.clear();
+                app.toast_ok("PIN 已禁用", "已删除当前保险库的 PIN 解锁数据");
+            }
+            Err(e) => app.toast_err("禁用 PIN 失败", e),
+        }
+    }
+    ui.local_mut("pin_settings_draft", PinDraft::default, |s| *s = draft);
 }
 
 /// 系统指纹 / 生物识别解锁卡（Touch ID / Windows Hello / Linux fprintd）。
@@ -125,7 +253,8 @@ fn render_biometric(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         ui.text(
             "macOS 使用 LocalAuthentication（Touch ID）；Windows 使用 Windows Hello；\
-             Linux 调用 fprintd-verify（零 libdbus 依赖）。",
+             Linux 调用 fprintd-verify（零 libdbus 依赖）。如升级前已开启指纹解锁，\
+             锁定页点击验证一次后会自动补建状态标记。",
         )
         .text_sm()
         .muted();
@@ -243,7 +372,7 @@ fn render_keyring(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         }
 
-        ui.text("Linux 无 Secret Service 守护（如未装 gnome-keyring）时功能自动降级，不影响其他能力；若已启用「系统指纹解锁」，启动时将要求指纹而非自动免密。")
+        ui.text("Linux 无 Secret Service 守护（如未装 gnome-keyring）时功能自动降级，不影响其他能力；若已启用「PIN 码快捷解锁」或「系统指纹解锁」，启动时将跳过自动免密解锁。")
             .text_sm()
             .muted();
     });

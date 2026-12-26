@@ -164,11 +164,12 @@ impl App for KeyVaultApp {
                 crate::biometric::set_bus(bus);
             }
             // Wave 3：启动一次性尝试系统密钥环快捷解锁（未启用 / 未存凭据为
-            // no-op；服务模式已接管或已启用指纹解锁时跳过——后者必须先过指纹验证）。
+            // no-op；服务模式已接管、已启用指纹解锁或已启用 PIN 解锁时跳过）。
             if self.locked
                 && !self.first_run
                 && !crate::views::daemon_vault::is_active()
                 && !self.cfg.biometric_unlock
+                && !crate::pin_unlock::is_enabled(&self.vault_path)
             {
                 if keyvault_core::config::last_load_corrupt() {
                     self.push_toast(

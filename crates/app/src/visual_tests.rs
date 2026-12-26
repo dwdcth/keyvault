@@ -273,4 +273,69 @@ fn export_offscreen_screenshots() {
             assert!(file.is_file());
         }
     }
+
+    // ===== 锁定页（PIN 码 + 系统指纹按钮同时启用；thread-local 重定向零污染真实目录）=====
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pin_store = tmp.path().join("pin-unlock.json");
+        let vault_stub = tmp.path().join("vault.kvlt");
+        std::fs::write(&vault_stub, b"stub").expect("write vault stub");
+        crate::pin_unlock::set_test_store_path(Some(pin_store));
+        crate::pin_unlock::enable(&vault_stub, "258013", "demo-master-pw")
+            .expect("enable demo pin");
+
+        let mut app = make_demo_app(Tab::Vault, false);
+        app.locked = true;
+        app.first_run = false;
+        app.vault_path = vault_stub;
+        app.cfg.biometric_unlock = true;
+        render_case_png(&mut app, &out.join("lock_pin_bio_light.png"), false);
+        crate::pin_unlock::set_test_store_path(None);
+    }
+
+    // ===== 设置页「安全增强」独立全览（PIN + 指纹 + 密钥环）=====
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pin_store = tmp.path().join("pin-unlock.json");
+        let vault_stub = tmp.path().join("vault.kvlt");
+        std::fs::write(&vault_stub, b"stub").expect("write vault stub");
+        crate::pin_unlock::set_test_store_path(Some(pin_store));
+        crate::pin_unlock::enable(&vault_stub, "258013", "demo-master-pw")
+            .expect("enable demo pin");
+
+        let mut app = make_demo_app(Tab::Settings, false);
+        app.vault_path = vault_stub;
+        app.cfg.biometric_unlock = true;
+        let file = out.join("settings_security_light.png");
+        let mut target =
+            Offscreen::new(1040.0, 960.0, 1.0).expect("离屏目标创建失败（需含 CJK 字体）");
+        let mut ctx = Context::new(crate::theme::build_theme(
+            false,
+            app.set_accent,
+            app.set_compact,
+        ));
+        struct SecurityOnly(KeyVaultApp);
+        impl cpui::App for SecurityOnly {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                let bg = ui.theme().background;
+                ui.container(
+                    cpui::Style::column()
+                        .w_fill()
+                        .h_fill()
+                        .bg(bg)
+                        .p(20)
+                        .gap(16),
+                )
+                .children(|ui| {
+                    crate::views::settings_security::render(&mut self.0, ui);
+                });
+            }
+        }
+        let mut view = SecurityOnly(app);
+        let _ = ctx.frame(&mut target, &mut view);
+        let _ = ctx.frame(&mut target, &mut view);
+        save_png(target.snapshot(), &file);
+        crate::pin_unlock::set_test_store_path(None);
+        assert!(file.is_file());
+    }
 }

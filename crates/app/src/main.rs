@@ -19,6 +19,7 @@ mod generator_state;
 pub mod platform;
 mod remote_sync_ui;
 mod keyring_unlock;
+mod pin_unlock;
 mod shell;
 mod ssh_agent_ui;
 mod theme;
