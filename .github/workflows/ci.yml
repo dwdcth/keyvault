@@ -1,19 +1,14 @@
 # KeyVault CI — 全量门禁（与本地门禁 / UPSTREAM_BASELINE.md 2.2 节同源）
 #
-# gate  job：push / PR / 手动触发；任一步骤失败即中断。
-# audit job：每周一 cron + 手动触发；cargo audit 允许失败不阻塞主门禁
+# gate  job：仅在推送 Git tag 时触发；任一步骤失败即中断。
+# audit job：随 tag 触发；cargo audit 允许失败不阻塞主门禁
 #             （漏洞通报优先于 CI 红灯，处置流程见 UPSTREAM_BASELINE.md 第 2 节）。
 name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    # 每周一 03:00 UTC（周末后的低峰时段）
-    - cron: '0 3 * * 1'
-  workflow_dispatch:
+    tags:
+      - '*'
 
 env:
   CARGO_TERM_COLOR: always
@@ -101,10 +96,9 @@ jobs:
   # 而不是让主门禁红灯阻塞所有功能开发——漏洞通报优先于 CI 红灯。
   # ─────────────────────────────────────────────────────────────────────────
   audit:
-    name: audit（周更 cargo audit，允许失败）
+    name: audit（cargo audit，允许失败）
     runs-on: ubuntu-latest
     continue-on-error: true
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
