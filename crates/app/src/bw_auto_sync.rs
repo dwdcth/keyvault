@@ -1,7 +1,7 @@
 //! Bitwarden 自动同步调度器（解锁后一次性拉取 + 可选定时间隔后台拉取）。
 //!
 //! 仅对「记住密码 + 自动同步已开启 + 加密密码非空」的 Bitwarden 账户生效；
-//! 与手动同步共用 `app.cloud_busy` 门控与 `start_sync_worker` 后台通道，
+//! 与手动同步共用 `app.sync_busy` 门控与 `start_sync_worker` 后台通道，
 //! 零 UI 线程阻塞；失败后按间隔退避（`interval == 0` 仅解锁时尝试一次），
 //! 避免离线时连续刷错。
 
@@ -173,7 +173,7 @@ pub fn has_periodic_enabled(app: &KeyVaultApp) -> bool {
 
 /// 每帧在 `App::update` 末尾调用：解锁态且空闲时检查并派发一个到期自动同步。
 pub fn poll(app: &mut KeyVaultApp) {
-    if app.locked || app.first_run || app.cloud_busy || crate::views::daemon_vault::is_active() {
+    if app.locked || app.first_run || app.sync_busy || crate::views::daemon_vault::is_active() {
         return;
     }
     let (Some(vault), Some(bus)) = (app.vault.as_ref(), app.bus.clone()) else {
@@ -226,7 +226,7 @@ pub fn poll(app: &mut KeyVaultApp) {
     };
 
     if let Some((account_id, server_url, email, password)) = candidate {
-        app.cloud_busy = true;
+        app.sync_busy = true;
         start_sync_worker(
             &bus,
             app.lock_epoch,

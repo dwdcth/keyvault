@@ -39,10 +39,11 @@ pub(crate) fn serve_impl(
     let bind_addr = std_listener.local_addr()?;
     std_listener.set_nonblocking(true)?;
 
-    // 2. 自签证书 + 指纹 + rustls 配置（ring provider）
+    // 2. 自签证书 + 指纹 + rustls 配置（ring 或 rustls-pq-rustcrypto X25519MLKEM768）
+    let pqc_tls = cfg.pqc_tls;
     let material = tls::generate(bind.ip())?;
     let fingerprint = material.fingerprint.clone();
-    let tls_config = Arc::new(tls::server_config(&material)?);
+    let tls_config = Arc::new(tls::server_config(&material, pqc_tls)?);
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
 
     // 3. 共享状态（设备表从盘加载；失败 → 空表）
@@ -75,6 +76,7 @@ pub(crate) fn serve_impl(
     Ok(LanStartup {
         bind_addr,
         tls_sha256_fingerprint: fingerprint,
+        pqc_tls,
         handle: LanServerHandle {
             inner: shared,
             thread: Some(handle_join),

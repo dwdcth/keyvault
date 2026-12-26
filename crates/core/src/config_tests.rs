@@ -59,6 +59,7 @@ fn example_config() -> AppConfig {
             enabled: true,
             browser_bridge: true,
             ssh_agent: false,
+            secret_service: true,
         },
         lan: LanSettings {
             enabled: true,
@@ -66,6 +67,7 @@ fn example_config() -> AppConfig {
             read_only: false,
             hide_export: true,
             mdns: true,
+            pqc_tls: true,
         },
     }
 }
@@ -338,4 +340,26 @@ fn default_dir_from_env_priority_and_fallback() {
         default_dir_from_env([None, Some(OsString::from(""))], Path::new(".")),
         PathBuf::from(".")
     );
+}
+
+#[test]
+fn daemon_and_lan_old_toml_default_new_flags_false() {
+    let _guard = LOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "[daemon]\nenabled = true\nbrowser_bridge = false\nssh_agent = true\n\
+         [lan]\nenabled = true\nbind = \"127.0.0.1:8443\"\nread_only = true\nhide_export = false\nmdns = false\n",
+    )
+    .expect("写入失败");
+    let cfg = load(&path);
+    assert!(!last_load_corrupt());
+    assert!(cfg.daemon.enabled);
+    assert!(!cfg.daemon.browser_bridge);
+    assert!(cfg.daemon.ssh_agent);
+    assert!(!cfg.daemon.secret_service);
+    assert!(cfg.lan.enabled);
+    assert_eq!(cfg.lan.bind, "127.0.0.1:8443");
+    assert!(!cfg.lan.pqc_tls);
 }

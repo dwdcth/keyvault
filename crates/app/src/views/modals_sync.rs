@@ -421,8 +421,8 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
 
             let pw_empty = draft.password.is_empty();
-            // Wave 8：云端动作进行中禁用（cloud_busy 门控，防并发会话）。
-            let busy = app.cloud_busy;
+            // Wave 8：同步进行中禁用（sync_busy 门控，防并发会话）。
+            let busy = app.sync_busy;
             let mut cancel = false;
             let mut go = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -487,7 +487,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 };
                 crate::bw_auto_sync::mark_attempted(app.lock_epoch, &account_id);
                 app.bw_sync_target = None;
-                app.cloud_busy = true;
+                app.sync_busy = true;
                 let password = std::mem::take(&mut *draft.password);
                 clear_sync_pw(ui);
                 ui.close_dialog("bw_sync_pw");

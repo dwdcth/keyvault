@@ -22,7 +22,7 @@ use crate::views::sends::{SendRow, into_row};
 pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
-    let cloud_busy = app.cloud_busy;
+    let sends_busy = app.sends_busy;
     let active_account_label: Option<String> = app.bw_session_account.as_deref().and_then(|id| {
         app.vault
             .as_ref()
@@ -50,7 +50,7 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .outline()
                 .small()
                 .icon(IconName::Cloud)
-                .disabled(cloud_busy)
+                .disabled(sends_busy)
                 .tooltip("登录 Bitwarden 后拉取云端 Send 列表")
                 .clicked();
         });
@@ -64,7 +64,7 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         for row in &rows {
             let mut delete = false;
             ui.key(&row.id, |ui| {
-                render_cloud_row(row, ui, cloud_busy, &mut delete);
+                render_cloud_row(row, ui, sends_busy, &mut delete);
             });
             if delete {
                 pending_delete = Some(row.id.clone());
@@ -186,7 +186,7 @@ fn dispatch_cloud_sync(app: &mut KeyVaultApp) {
         return;
     };
     let epoch = app.lock_epoch;
-    app.cloud_busy = true;
+    app.sends_busy = true;
     bus.spawn(move |bus| {
         let result = list_remote_sends(&client)
             .map(CloudSendOutcome::Listed)
@@ -214,7 +214,7 @@ pub fn dispatch_upload(app: &mut KeyVaultApp, id: String) {
         return;
     };
     let epoch = app.lock_epoch;
-    app.cloud_busy = true;
+    app.sends_busy = true;
     bus.spawn(move |bus| {
         let result = create_remote_send(&mut client, &draft)
             .map(CloudSendOutcome::Uploaded)
@@ -232,7 +232,7 @@ fn dispatch_cloud_delete(app: &mut KeyVaultApp, id: String) {
         return;
     };
     let epoch = app.lock_epoch;
-    app.cloud_busy = true;
+    app.sends_busy = true;
     bus.spawn(move |bus| {
         let result = delete_remote_send(&client, &id)
             .map(|_| CloudSendOutcome::Deleted(id.clone()))

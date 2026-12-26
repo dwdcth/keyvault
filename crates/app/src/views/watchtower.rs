@@ -171,7 +171,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .w_fill()
             .truncate();
         // 检测进行中：禁用 + 文案切换（防并发重复请求）。
-        let clicked = if app.cloud_busy {
+        let clicked = if app.hibp_busy {
             ui.button("检测中…").outline().small().disabled(true).clicked()
         } else {
             ui.button("开始检测").outline().small().icon(IconName::Search).clicked()
@@ -197,7 +197,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             })
             .unwrap_or_default();
         let epoch = app.lock_epoch;
-        app.cloud_busy = true;
+        app.hibp_busy = true;
         bus.spawn(move |bus| {
             let result = HibpClient::new()
                 .and_then(|client| client.compromised_item_ids(&items))

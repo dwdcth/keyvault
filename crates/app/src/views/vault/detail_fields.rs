@@ -22,6 +22,19 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             if !app_hint.is_empty() {
                 labeled_copy_row(app, ui, d, "应用提示", app_hint, "应用提示");
             }
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.text("自动输入").text_sm().muted().w(LABEL_W);
+                if ui
+                    .button("自动输入 (Auto-Type)")
+                    .outline()
+                    .small()
+                    .icon(IconName::Key)
+                    .tooltip("默认序列：{USERNAME}{TAB}{PASSWORD}{ENTER}")
+                    .clicked()
+                {
+                    crate::autotype::trigger(app, &d.id);
+                }
+            });
         }
         KindView::Card {
             cardholder,

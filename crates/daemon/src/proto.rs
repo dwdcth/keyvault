@@ -164,6 +164,9 @@ pub enum LanAction {
         /// 新设备默认隐藏导出。
         #[serde(default)]
         hide_export: bool,
+        /// 启用纯 Rust 抗量子混合 TLS（`X25519MLKEM768` 优先）。
+        #[serde(default)]
+        pqc_tls: bool,
     },
     /// 停用。
     Disable,
@@ -234,6 +237,9 @@ pub struct LanInfo {
     pub bind: String,
     /// 证书 SHA-256 指纹（大写冒号分组；未启用为空串）。
     pub tls_sha256: String,
+    /// 是否启用了抗量子混合 TLS（`X25519MLKEM768` 优先）。
+    #[serde(default)]
+    pub pqc_tls: bool,
     /// 是否存在未过期配对码。
     pub code_active: bool,
     /// 已配对设备（按配对时间倒序）。
@@ -382,6 +388,7 @@ mod tests {
                         bind: "192.168.1.5:8443".to_owned(),
                         read_only: true,
                         hide_export: false,
+                        pqc_tls: true,
                     },
                 },
             },
@@ -466,6 +473,7 @@ mod tests {
         }))
         .expect("解析失败");
         assert!(status.locked);
+        assert!(!status.lan.pqc_tls);
         assert_eq!(status.lan.devices.len(), 0);
         let item: GetItem = serde_json::from_value(serde_json::json!({
             "id": "a", "name": "N", "username": "u", "password": "p",

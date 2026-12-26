@@ -1,13 +1,15 @@
-//! 密码学基元：Argon2id 密钥派生、XChaCha20-Poly1305 AEAD 加解密、随机盐与常量时间比较。
+//! 密码学基元：Argon2id 密钥派生、XChaCha20-Poly1305 / AES-256-GCM AEAD 加解密、
+//! 随机盐与常量时间比较。
 //!
 //! 全部基于 RustCrypto 成熟实现（`argon2 0.6` + `chacha20poly1305 0.11` +
-//! `constant_time_eq 0.4`），本模块不自研任何密码学算法。
+//! `aes-gcm 0.11` + `constant_time_eq 0.4`），本模块不自研任何密码学算法。
 //!
 //! - 主密钥统一为 32 字节对称密钥（[`MasterKey`] 在 Drop 时自动擦除内存）；
 //! - [`seal`] 输出布局为 `nonce(24) || ciphertext+tag(16)`；
 //! - [`open`] 解密失败（tag 校验不通过）时返回 `CoreError::Crypto`，
 //!   上层（`store::unlock` / `export::import_backup`）将其归一化为 [`CoreError::BadPassword`]。
 
+use aes_gcm::{Aes256Gcm, Nonce as GcmNonce};
 use argon2::{Algorithm as Argon2Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
@@ -20,14 +22,59 @@ use crate::error::CoreError;
 /// 对称密钥长度（字节）。
 pub const KEY_LEN: usize = 32;
 
-/// XChaCha20 扩展 nonce 长度（字节）。
+/// 保险库文件头 nonce 槽位长度（字节；XChaCha20 用满 24B，AES-256-GCM 仅用前 12B）。
 pub const NONCE_LEN: usize = 24;
 
-/// Poly1305 认证标签长度（字节）。
+/// AES-256-GCM nonce 长度（字节）。
+pub const GCM_NONCE_LEN: usize = 12;
+
+/// AEAD 认证标签长度（字节；Poly1305 与 GCM 均为 16 字节）。
 pub const TAG_LEN: usize = 16;
 
 /// Argon2 盐长度（字节）。
 pub const SALT_LEN: usize = 16;
+
+/// 保险库对称加密算法（随 KVLT v2 文件头落盘）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultCipher {
+    /// XChaCha20-Poly1305（默认 · 256位对称 · 抗量子，192位扩展 nonce）。
+    #[default]
+    XChaCha20Poly1305 = 0,
+    /// AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子，96位 nonce）。
+    Aes256Gcm = 1,
+}
+
+impl VaultCipher {
+    /// 文件头单字节编码。
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// 从文件头单字节编码解码（未知编码 → [`CoreError::Format`]）。
+    pub fn from_code(code: u8) -> Result<Self, CoreError> {
+        match code {
+            0 => Ok(Self::XChaCha20Poly1305),
+            1 => Ok(Self::Aes256Gcm),
+            other => Err(CoreError::Format(format!(
+                "不支持的保险库加密算法编号：{other}"
+            ))),
+        }
+    }
+
+    /// 面向用户的中文显示名。
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::XChaCha20Poly1305 => "XChaCha20-Poly1305（默认 · 256位对称 · 抗量子）",
+            Self::Aes256Gcm => "AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子）",
+        }
+    }
+
+    /// 全部可选算法列表。
+    pub const fn all() -> [VaultCipher; 2] {
+        [Self::XChaCha20Poly1305, Self::Aes256Gcm]
+    }
+}
 
 /// Argon2id KDF 参数（随保险库文件头一起落盘，见 `store` 模块）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +107,43 @@ pub const ARGON2_DEFAULT: KdfParams = KdfParams {
     t_cost: 3,
     p_cost: 4,
 };
+
+/// 增强 Argon2id 参数：128 MiB 内存、4 次迭代、4 并行。
+pub const ARGON2_STRONG: KdfParams = KdfParams {
+    m_kib: 131_072,
+    t_cost: 4,
+    p_cost: 4,
+};
+
+/// 极高 Argon2id 参数：256 MiB 内存、4 次迭代、4 并行。
+pub const ARGON2_PARANOID: KdfParams = KdfParams {
+    m_kib: 262_144,
+    t_cost: 4,
+    p_cost: 4,
+};
+
+/// 返回 KDF 参数对应的中文档位名称。
+pub fn kdf_tier_name(kdf: &KdfParams) -> &'static str {
+    if *kdf == ARGON2_DEFAULT {
+        "标准（64 MiB）"
+    } else if *kdf == ARGON2_STRONG {
+        "增强（128 MiB）"
+    } else if *kdf == ARGON2_PARANOID {
+        "极高（256 MiB）"
+    } else {
+        "自定义"
+    }
+}
+
+/// 根据档位 ID（`"standard"` / `"strong"` / `"paranoid"`）返回对应 Argon2id 参数；
+/// 未知 ID 回退 [`ARGON2_DEFAULT`]。
+pub fn kdf_tier_params(id: &str) -> KdfParams {
+    match id {
+        "strong" => ARGON2_STRONG,
+        "paranoid" => ARGON2_PARANOID,
+        _ => ARGON2_DEFAULT,
+    }
+}
 
 /// 主密钥（32 字节对称密钥）：Drop 时自动擦除，`Debug` 输出永远遮蔽。
 #[derive(Clone, ZeroizeOnDrop)]
@@ -176,6 +260,73 @@ pub(crate) fn random_nonce() -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rng().fill(&mut nonce);
     nonce
+}
+
+/// 按算法生成 24 字节文件头 nonce 槽位：
+/// - [`VaultCipher::XChaCha20Poly1305`]：填满 24 字节随机值；
+/// - [`VaultCipher::Aes256Gcm`]：前 12 字节填随机值，后 12 字节保持全零。
+pub(crate) fn random_nonce_for(cipher: VaultCipher) -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
+    match cipher {
+        VaultCipher::XChaCha20Poly1305 => rand::rng().fill(&mut nonce),
+        VaultCipher::Aes256Gcm => rand::rng().fill(&mut nonce[..GCM_NONCE_LEN]),
+    }
+    nonce
+}
+
+/// 按指定算法与 nonce 加密（返回 `ct+tag`，不含 nonce）。
+///
+/// [`VaultCipher::XChaCha20Poly1305`] 使用完整 24 字节 `nonce`；
+/// [`VaultCipher::Aes256Gcm`] 仅使用前 12 字节（`&nonce[..12]`）。
+pub fn ciphertext_with_cipher(
+    cipher: VaultCipher,
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    match cipher {
+        VaultCipher::XChaCha20Poly1305 => ciphertext_with_nonce(key, nonce, plaintext),
+        VaultCipher::Aes256Gcm => {
+            let gcm_nonce: [u8; GCM_NONCE_LEN] = nonce[..GCM_NONCE_LEN]
+                .try_into()
+                .expect("长度已保证 12");
+            let aead = Aes256Gcm::new(&aes_gcm::Key::<Aes256Gcm>::from(*key));
+            aead.encrypt(&GcmNonce::from(gcm_nonce), plaintext)
+                .map_err(|_| CoreError::Crypto("AES-256-GCM 加密失败".into()))
+        }
+    }
+}
+
+/// 按指定算法与 nonce 解密（输入为 `ct+tag`，不含 nonce）。
+///
+/// [`VaultCipher::XChaCha20Poly1305`] 使用完整 24 字节 `nonce`；
+/// [`VaultCipher::Aes256Gcm`] 仅使用前 12 字节（`&nonce[..12]`）。
+pub fn decrypt_with_cipher(
+    cipher: VaultCipher,
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    match cipher {
+        VaultCipher::XChaCha20Poly1305 => decrypt(key, nonce, ciphertext),
+        VaultCipher::Aes256Gcm => {
+            if ciphertext.len() < TAG_LEN {
+                return Err(CoreError::Format(format!(
+                    "密文过短（{} 字节，最少 {} 字节）",
+                    ciphertext.len(),
+                    TAG_LEN
+                )));
+            }
+            let gcm_nonce: [u8; GCM_NONCE_LEN] = nonce[..GCM_NONCE_LEN]
+                .try_into()
+                .expect("长度已保证 12");
+            let aead = Aes256Gcm::new(&aes_gcm::Key::<Aes256Gcm>::from(*key));
+            aead.decrypt(&GcmNonce::from(gcm_nonce), ciphertext)
+                .map_err(|_| {
+                    CoreError::Crypto("AES-256-GCM 认证失败（密钥错误或数据被篡改）".into())
+                })
+        }
+    }
 }
 
 /// 指定 nonce 的加密（返回 `ct+tag`，不含 nonce）。
@@ -324,5 +475,88 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(&[], &[]));
+    }
+
+    #[test]
+    fn aes_gcm_roundtrip_and_rejections() {
+        let key = rand::random::<[u8; KEY_LEN]>();
+        let other = rand::random::<[u8; KEY_LEN]>();
+        let nonce = random_nonce_for(VaultCipher::Aes256Gcm);
+        assert_eq!(&nonce[GCM_NONCE_LEN..], &[0u8; NONCE_LEN - GCM_NONCE_LEN]);
+
+        for plaintext in [&b""[..], b"a", b"hello aes-256-gcm", &[0x5A; 1024][..]] {
+            let ct = ciphertext_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce, plaintext)
+                .expect("AES-256-GCM 加密失败");
+            assert_eq!(ct.len(), plaintext.len() + TAG_LEN);
+            let plain = decrypt_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce, &ct)
+                .expect("AES-256-GCM 解密失败");
+            assert_eq!(plain, plaintext);
+        }
+
+        let ct = ciphertext_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce, b"secret")
+            .expect("AES-256-GCM 加密失败");
+        // 错误密钥拒绝。
+        assert!(matches!(
+            decrypt_with_cipher(VaultCipher::Aes256Gcm, &other, &nonce, &ct).unwrap_err(),
+            CoreError::Crypto(_)
+        ));
+        // 篡改密文拒绝。
+        let mut tampered = ct.clone();
+        tampered[0] ^= 0x80;
+        assert!(matches!(
+            decrypt_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce, &tampered).unwrap_err(),
+            CoreError::Crypto(_)
+        ));
+        // 短密文报 Format 错误。
+        assert!(matches!(
+            decrypt_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce, b"short").unwrap_err(),
+            CoreError::Format(_)
+        ));
+    }
+
+    #[test]
+    fn wrong_cipher_is_rejected() {
+        let key = rand::random::<[u8; KEY_LEN]>();
+        let nonce_xc = random_nonce_for(VaultCipher::XChaCha20Poly1305);
+        let ct_xc =
+            ciphertext_with_cipher(VaultCipher::XChaCha20Poly1305, &key, &nonce_xc, b"payload")
+                .expect("XChaCha 加密失败");
+        assert!(matches!(
+            decrypt_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce_xc, &ct_xc).unwrap_err(),
+            CoreError::Crypto(_)
+        ));
+
+        let nonce_aes = random_nonce_for(VaultCipher::Aes256Gcm);
+        let ct_aes = ciphertext_with_cipher(VaultCipher::Aes256Gcm, &key, &nonce_aes, b"payload")
+            .expect("AES-GCM 加密失败");
+        assert!(matches!(
+            decrypt_with_cipher(VaultCipher::XChaCha20Poly1305, &key, &nonce_aes, &ct_aes)
+                .unwrap_err(),
+            CoreError::Crypto(_)
+        ));
+    }
+
+    #[test]
+    fn vault_cipher_and_kdf_tiers_match_contract() {
+        assert_eq!(VaultCipher::all(), [VaultCipher::XChaCha20Poly1305, VaultCipher::Aes256Gcm]);
+        for cipher in VaultCipher::all() {
+            assert_eq!(VaultCipher::from_code(cipher.code()).unwrap(), cipher);
+            let json = serde_json::to_string(&cipher).unwrap();
+            assert_eq!(serde_json::from_str::<VaultCipher>(&json).unwrap(), cipher);
+        }
+        assert!(matches!(VaultCipher::from_code(99), Err(CoreError::Format(_))));
+
+        assert_eq!(kdf_tier_params("standard"), ARGON2_DEFAULT);
+        assert_eq!(kdf_tier_params("strong"), ARGON2_STRONG);
+        assert_eq!(kdf_tier_params("paranoid"), ARGON2_PARANOID);
+        assert_eq!(kdf_tier_params("unknown"), ARGON2_DEFAULT);
+
+        assert_eq!(kdf_tier_name(&ARGON2_DEFAULT), "标准（64 MiB）");
+        assert_eq!(kdf_tier_name(&ARGON2_STRONG), "增强（128 MiB）");
+        assert_eq!(kdf_tier_name(&ARGON2_PARANOID), "极高（256 MiB）");
+        assert_eq!(
+            kdf_tier_name(&KdfParams { m_kib: 8192, t_cost: 1, p_cost: 1 }),
+            "自定义"
+        );
     }
 }

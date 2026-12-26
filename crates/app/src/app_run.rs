@@ -335,7 +335,7 @@ impl App for KeyVaultApp {
                 // ===== HIBP 在线泄露检测完成：命中集回写 watchtower =====
                 AppMsg::HibpDone { epoch, result } => {
                     if epoch == self.lock_epoch {
-                        self.cloud_busy = false;
+                        self.hibp_busy = false;
                     }
                     if self.stale_cloud_report_ignored(epoch) {
                         continue;
@@ -368,7 +368,7 @@ impl App for KeyVaultApp {
                     result,
                 } => {
                     if epoch == self.lock_epoch {
-                        self.cloud_busy = false;
+                        self.sync_busy = false;
                     }
                     if self.stale_cloud_report_ignored(epoch) {
                         continue;
@@ -491,7 +491,7 @@ impl App for KeyVaultApp {
                 // 成功过的条目映射照样持久化（重推幂等，丢弃会映射漂移）。
                 AppMsg::BitwardenPushDone { epoch, result } => {
                     if epoch == self.lock_epoch {
-                        self.cloud_busy = false;
+                        self.sync_busy = false;
                     }
                     if self.stale_cloud_report_ignored(epoch) {
                         continue;
@@ -522,7 +522,7 @@ impl App for KeyVaultApp {
                 // ===== 云端 Sends 动作完成：列表缓存 / 链接剪贴板 / 删除 =====
                 AppMsg::CloudSendDone { epoch, result } => {
                     if epoch == self.lock_epoch {
-                        self.cloud_busy = false;
+                        self.sends_busy = false;
                     }
                     if self.stale_cloud_report_ignored(epoch) {
                         continue;
@@ -708,7 +708,7 @@ impl App for KeyVaultApp {
             }
         }
 
-        // ===== Bitwarden 自动同步调度（解锁后与定时后台拉取，复用 cloud_busy）=====
+        // ===== Bitwarden 自动同步调度（解锁后与定时后台拉取，复用 sync_busy）=====
         crate::bw_auto_sync::poll(self);
 
         // ===== 剪贴板自动清空 =====

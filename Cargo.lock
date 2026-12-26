@@ -1015,6 +1015,7 @@ dependencies = [
  "chacha20",
  "cipher 0.5.3",
  "poly1305 0.9.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -3082,6 +3083,7 @@ checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -3120,6 +3122,16 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -3220,6 +3232,7 @@ name = "keyvault-core"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-gcm",
  "argon2",
  "base64 0.23.1",
  "cbc",
@@ -3236,6 +3249,8 @@ dependencies = [
  "hmac 0.13.0",
  "keepass",
  "libc",
+ "ml-dsa",
+ "ml-kem",
  "p256 0.14.0",
  "passwords",
  "pbkdf2",
@@ -3247,6 +3262,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "slh-dsa",
  "ssh-key 0.7.1",
  "tempfile",
  "thiserror 2.0.24",
@@ -3276,6 +3292,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "zbus",
 ]
 
 [[package]]
@@ -3302,6 +3319,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-pq-rustcrypto",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3518,6 +3536,7 @@ version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
 dependencies = [
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
  "hybrid-array",
@@ -3525,6 +3544,24 @@ dependencies = [
  "pkcs8 0.11.0",
  "shake",
  "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c"
+dependencies = [
+ "cpufeatures 0.3.2",
+ "hybrid-array",
+ "keccak",
+ "kem",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha3",
+ "shake",
  "zeroize",
 ]
 
@@ -4220,6 +4257,12 @@ checksum = "bc8d389fea00a0e01b65c2b628e3f608fc817ee7aa52ef184be81249442f9a9e"
 dependencies = [
  "rand 0.10.5",
 ]
+
+[[package]]
+name = "pastey"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
 name = "pbkdf2"
@@ -5108,6 +5151,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-pq-rustcrypto"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6aa0a34e7e1c3cde5ac73936dc61580770a7825276ae339632a0428a75f1cde6"
+dependencies = [
+ "aead 0.6.1",
+ "aes-gcm",
+ "chacha20",
+ "chacha20poly1305",
+ "crypto-common 0.2.2",
+ "der 0.8.3",
+ "digest 0.11.3",
+ "ecdsa 0.17.1",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.4.4",
+ "hmac 0.13.0",
+ "ml-dsa",
+ "ml-kem",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "pastey",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "rsa 0.10.0",
+ "rustls",
+ "rustls-pki-types",
+ "sec1 0.8.1",
+ "sha2 0.11.3",
+ "signature 3.0.0",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "rustls-webpki"
 version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5522,6 +5599,26 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slh-dsa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+dependencies = [
+ "const-oid 0.10.3",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.3",
+ "shake",
+ "signature 3.0.0",
+ "typenum",
+ "zerocopy",
+ "zeroize",
+]
 
 [[package]]
 name = "smallvec"

@@ -119,7 +119,7 @@ fn https_loopback_full_matrix() {
     let startup = serve(
         "127.0.0.1:0".parse().unwrap(),
         Arc::new(FakeBackend),
-        LanConfig { read_only: true, hide_export: true },
+        LanConfig { read_only: true, hide_export: true, pqc_tls: false },
         None, // 纯内存设备表
     )
     .expect("serve 启动失败");
@@ -305,4 +305,22 @@ fn https_loopback_full_matrix() {
     let fresh = make_client();
     let result = fresh.get(format!("{base}/api/items")).send();
     assert!(result.is_err(), "stop 后必须连接失败");
+}
+
+#[test]
+fn https_loopback_pqc_tls_serves() {
+    let startup = serve(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(FakeBackend),
+        LanConfig { read_only: true, hide_export: true, pqc_tls: true },
+        None,
+    )
+    .expect("PQC serve 启动失败");
+    assert!(startup.pqc_tls);
+    let base = format!("https://{}", startup.bind_addr);
+    let client = make_client();
+    let resp = client.get(format!("{base}/api/items")).send().unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    startup.handle.stop();
 }

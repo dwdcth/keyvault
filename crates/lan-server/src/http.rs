@@ -204,6 +204,7 @@ async fn pair(State(st): State<ConnState>, body: Bytes) -> Response {
         let cfg: LanConfig = guard.cfg.clone().unwrap_or(LanConfig {
             read_only: true,
             hide_export: true,
+            pqc_tls: false,
         });
         let (token, dev) = guard
             .devices

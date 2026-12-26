@@ -423,6 +423,7 @@ impl DaemonState {
                 enabled: false,
                 bind: String::new(),
                 tls_sha256: String::new(),
+                pqc_tls: false,
                 code_active: false,
                 devices: Vec::new(),
             };
@@ -431,6 +432,7 @@ impl DaemonState {
             enabled: startup.handle.is_running(),
             bind: startup.bind_addr.to_string(),
             tls_sha256: startup.tls_sha256_fingerprint.clone(),
+            pqc_tls: startup.pqc_tls,
             code_active: guard
                 .lan_code
                 .as_ref()

@@ -58,6 +58,7 @@
 //! totp（6 位）→ generate → backup_now → lock → get 失败 → quit。
 //! 另覆盖：错误密码 `ok:false`、未解锁 list 空、PromptHub 注册 / 应答。
 pub mod proto;
+pub mod secret_service;
 
 mod browser_host;
 mod ipc;

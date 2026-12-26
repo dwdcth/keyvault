@@ -25,7 +25,8 @@
 //! `Entry::new` 在 store 初始化失败时返回 `Error::NoDefaultStore`；条目不存在
 //! 的 `get_password` / `delete_credential` 返回 `Error::NoEntry`（枚举
 //! `#[non_exhaustive]`，匹配需留通配）。
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use keyvault_core::model::SecretString;
 
@@ -33,6 +34,82 @@ use crate::app::KeyVaultApp;
 
 /// 密钥环 service 名（固定，同一应用全部条目共用）。
 const SERVICE: &str = "keyvault";
+
+/// 非敏感存在性标记文件名（与默认库同目录：`<data_home>/keyvault/keyring-markers.json`）。
+const MARKERS_FILE: &str = "keyring-markers.json";
+
+/// 标记文件默认路径（复用 core 的跨平台 `data_home` 语义）。
+fn markers_path() -> PathBuf {
+    keyvault_core::store::vault_default_path().with_file_name(MARKERS_FILE)
+}
+
+/// 读取存在性标记集合（缺失或损坏时视为空集，绝不 panic）。
+fn read_markers(marker_file: &Path) -> BTreeSet<String> {
+    let Ok(bytes) = std::fs::read(marker_file) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_slice::<Vec<String>>(&bytes)
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// 原子写回存在性标记集合（Unix 0o600；失败静默忽略，不影响密钥环主操作）。
+fn write_markers(marker_file: &Path, markers: &BTreeSet<String>) {
+    let Ok(json) = serde_json::to_vec(markers) else {
+        return;
+    };
+    if let Some(parent) = marker_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = marker_file.with_extension("json.tmp");
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut file, &json)?;
+        file.sync_all()
+    })();
+    if write_res.is_ok() {
+        if std::fs::rename(&tmp, marker_file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn marker_contains(marker_file: &Path, vault_path: &Path) -> bool {
+    read_markers(marker_file).contains(&account_for(vault_path))
+}
+
+fn marker_insert(marker_file: &Path, vault_path: &Path) {
+    let mut markers = read_markers(marker_file);
+    if markers.insert(account_for(vault_path)) {
+        write_markers(marker_file, &markers);
+    }
+}
+
+fn marker_remove(marker_file: &Path, vault_path: &Path) {
+    let mut markers = read_markers(marker_file);
+    if markers.remove(&account_for(vault_path)) {
+        write_markers(marker_file, &markers);
+    }
+}
 
 /// account = vault 文件绝对路径；`canonicalize` 失败（如文件尚未创建）时
 /// 退回原路径的 lossy 字符串——保证 store / load / clear 寻址一致。
@@ -100,7 +177,8 @@ fn load_on(entry: &dyn KeyringOps) -> Option<SecretString> {
 }
 
 /// 条目探测（load 语义）：`Ok(_)` 即已存——空串也算（set 空密码是调用方错误），
-/// 错误一律按「未存」。
+/// 错误一律按「未存」。生产侧 `has_stored` 已改查非敏感标记文件，本函数仅保留给单测。
+#[cfg(test)]
 fn has_stored_on(entry: &dyn KeyringOps) -> bool {
     entry.get_password().is_ok()
 }
@@ -115,8 +193,12 @@ fn clear_on(entry: &dyn KeyringOps) -> Result<(), String> {
 }
 
 /// 启动一次性自动解锁（`app.locked && !app.first_run` 由调用方保证；
-/// 此处防御性再校验）。成功 toast、坏凭据静默清除回退手动输入。
-fn try_auto_unlock_on(app: &mut KeyVaultApp, entry: &dyn KeyringOps) {
+/// 此处防御性再校验）。成功 toast 并补写存在性标记；坏凭据静默清除回退手动输入。
+fn try_auto_unlock_with_marker(
+    app: &mut KeyVaultApp,
+    entry: &dyn KeyringOps,
+    marker_file: Option<&Path>,
+) {
     if !app.locked || app.first_run {
         return;
     }
@@ -125,12 +207,18 @@ fn try_auto_unlock_on(app: &mut KeyVaultApp, entry: &dyn KeyringOps) {
     };
     match app.try_unlock(password.as_str()) {
         Ok(()) => {
+            if let Some(mf) = marker_file {
+                marker_insert(mf, &app.vault_path);
+            }
             app.toast_ok("已通过系统密钥环解锁", "快捷解锁生效，无需手动输入主密码");
         }
         Err(keyvault_core::error::CoreError::BadPassword) => {
             // 坏凭据（库文件已换密码等）：静默清除存储，回退手动输密码，不 toast
             // 错误避免启动骚扰。
             let _ = clear_on(entry);
+            if let Some(mf) = marker_file {
+                marker_remove(mf, &app.vault_path);
+            }
         }
         Err(_) => {
             // 瞬态 IO / 格式错误：保留已存凭据，避免误删。
@@ -138,20 +226,32 @@ fn try_auto_unlock_on(app: &mut KeyVaultApp, entry: &dyn KeyringOps) {
     }
 }
 
-// ===== 公开 API（冻结契约） =====
-
-/// 密钥环条目是否存在（任何底层错误一律按「不存在」处理）。
-pub fn has_stored(vault_path: &Path) -> bool {
-    match system_entry(vault_path) {
-        Ok(entry) => has_stored_on(&entry),
-        Err(_) => false,
-    }
+#[cfg(test)]
+fn try_auto_unlock_on(app: &mut KeyVaultApp, entry: &dyn KeyringOps) {
+    try_auto_unlock_with_marker(app, entry, None);
 }
 
-/// 把主密码存入系统密钥环。
+// ===== 公开 API（冻结契约） =====
+
+/// 密钥环条目是否存在（仅查非敏感标记文件，**绝不**在启动/锁定页探测时
+/// 调用 `entry.get_password()`，避免 macOS Keychain 提前弹窗）。
+pub fn has_stored(vault_path: &Path) -> bool {
+    marker_contains(&markers_path(), vault_path)
+}
+
+/// 补写非敏感存在性标记（如升级前已存凭据在自动解锁 / 生物识别成功后调用）。
+pub fn mark_present(vault_path: &Path) {
+    marker_insert(&markers_path(), vault_path);
+}
+
+/// 把主密码存入系统密钥环，并写入非敏感存在性标记。
 pub fn store(vault_path: &Path, password: &str) -> Result<(), String> {
     match system_entry(vault_path) {
-        Ok(entry) => store_on(&entry, password),
+        Ok(entry) => {
+            store_on(&entry, password)?;
+            marker_insert(&markers_path(), vault_path);
+            Ok(())
+        }
         Err(e) => Err(describe_error(&e)),
     }
 }
@@ -162,20 +262,25 @@ pub fn load(vault_path: &Path) -> Option<SecretString> {
     load_on(&entry)
 }
 
-/// 清除系统密钥环中的快捷解锁凭据（条目本就不存在 → `Ok`）。
+/// 清除系统密钥环中的快捷解锁凭据并移除标记（条目本就不存在 → `Ok`）。
 pub fn clear(vault_path: &Path) -> Result<(), String> {
     match system_entry(vault_path) {
-        Ok(entry) => clear_on(&entry),
+        Ok(entry) => {
+            clear_on(&entry)?;
+            marker_remove(&markers_path(), vault_path);
+            Ok(())
+        }
         Err(e) => Err(describe_error(&e)),
     }
 }
 
-/// 启动时的一次性自动解锁尝试（见文件头契约）。
+/// 启动时的一次性自动解锁尝试（见文件头契约；成功后自动补写标记兼容旧用户）。
 pub fn try_auto_unlock(app: &mut KeyVaultApp) {
     let Ok(entry) = system_entry(&app.vault_path) else {
         return; // 密钥环不可用：静默降级（UI 文案已说明）
     };
-    try_auto_unlock_on(app, &entry);
+    let mf = markers_path();
+    try_auto_unlock_with_marker(app, &entry, Some(&mf));
 }
 
 #[cfg(test)]
@@ -421,5 +526,55 @@ mod tests {
         try_auto_unlock_on(&mut app, &entry);
         assert!(app.locked);
         assert!(app.toasts.is_empty());
+    }
+
+    // ===== 非敏感存在性标记文件 =====
+
+    #[test]
+    fn markers_roundtrip_and_corrupt_json_fallback() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mf = dir.path().join("keyring-markers.json");
+        let v1 = dir.path().join("v1.kvlt");
+        let v2 = dir.path().join("v2.kvlt");
+        std::fs::write(&v1, b"stub").expect("write v1");
+        std::fs::write(&v2, b"stub").expect("write v2");
+
+        assert!(!marker_contains(&mf, &v1));
+        marker_insert(&mf, &v1);
+        marker_insert(&mf, &v2);
+        marker_insert(&mf, &v1); // 幂等去重。
+        assert!(marker_contains(&mf, &v1));
+        assert!(marker_contains(&mf, &v2));
+
+        marker_remove(&mf, &v1);
+        assert!(!marker_contains(&mf, &v1));
+        assert!(marker_contains(&mf, &v2));
+
+        // 损坏 JSON 降级为空集合，不 panic。
+        std::fs::write(&mf, b"{not json").expect("write corrupt");
+        assert!(!marker_contains(&mf, &v2));
+        marker_insert(&mf, &v2);
+        assert!(marker_contains(&mf, &v2));
+    }
+
+    #[test]
+    fn try_auto_unlock_seeds_and_clears_marker() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mf = dir.path().join("keyring-markers.json");
+        let mut app = make_locked_app(dir.path(), "right-pw");
+        let entry = MockEntry::default();
+        store_on(&entry, "right-pw").expect("存入失败");
+        assert!(!marker_contains(&mf, &app.vault_path));
+        try_auto_unlock_with_marker(&mut app, &entry, Some(&mf));
+        assert!(!app.locked);
+        assert!(marker_contains(&mf, &app.vault_path), "解锁成功应补写标记");
+
+        let mut app2 = make_locked_app(dir.path(), "right-pw");
+        let bad_entry = MockEntry::default();
+        store_on(&bad_entry, "wrong-pw").expect("存入失败");
+        marker_insert(&mf, &app2.vault_path);
+        try_auto_unlock_with_marker(&mut app2, &bad_entry, Some(&mf));
+        assert!(app2.locked);
+        assert!(!marker_contains(&mf, &app2.vault_path), "坏凭据应清除标记");
     }
 }

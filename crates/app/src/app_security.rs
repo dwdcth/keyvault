@@ -71,7 +71,9 @@ impl KeyVaultApp {
         self.bw_session = None;
         self.bw_session_account = None;
         self.bw_sync_target = None;
-        self.cloud_busy = false;
+        self.sync_busy = false;
+        self.hibp_busy = false;
+        self.sends_busy = false;
         self.sync_conflicts.clear();
         // 待审批的浏览器配对与 SSH 签名请求：先回传拒绝避免对端悬挂，再清空。
         self.browser.modal_pair = false;
@@ -108,6 +110,7 @@ impl KeyVaultApp {
         crate::views::vault::clear_preview();
         crate::views::modals_kdbx::clear_on_lock();
         crate::views::settings_gpg::clear_on_lock();
+        crate::views::settings_crypto::clear_on_lock();
         crate::views::modals_account_edit::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();
         // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。

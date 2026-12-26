@@ -314,6 +314,16 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 密码强度条 + 等级词。
     strength_bar(app, ui);
 
+    // 加密算法（默认 XChaCha20-Poly1305；均属 256 位抗量子对称加密）。
+    let mut cipher_val = ui.local_mut("lock_create_cipher", || "xchacha20".to_owned(), |s| s.clone());
+    let cipher_opts = [("xchacha20".to_owned(), "XChaCha20-Poly1305（默认）"), ("aes256gcm".to_owned(), "AES-256-GCM")];
+    ui.column().gap(4).w_fill().children(|ui| {
+        ui.text("加密算法").text_sm().muted();
+        ui.select(&mut cipher_val, &cipher_opts).w_fill();
+    });
+    let chosen_cipher = if cipher_val == "aes256gcm" { keyvault_core::crypto::VaultCipher::Aes256Gcm } else { keyvault_core::crypto::VaultCipher::XChaCha20Poly1305 };
+    ui.local_mut("lock_create_cipher", || "xchacha20".to_owned(), |s| *s = cipher_val);
+
     // 目标保存路径（明示即将写入的文件位置，避免误覆盖）。
     let target_exists = app.vault_path.exists();
     ui.column().gap(4).w_fill().children(|ui| {
@@ -353,7 +363,7 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         submit = true;
     }
     if submit && can_create {
-        match app.try_create(&password) {
+        match create_vault_with_cipher(app, &password, chosen_cipher) {
             Ok(()) => {
                 *lock_prev_path() = None;
                 app.lock_error = None;
@@ -391,6 +401,25 @@ fn create_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // 错误条。
     error_bar(app, ui);
+}
+
+/// 按选定对称算法创建新保险库（KVLT v2），随后通过 `try_unlock` 同步内部状态。
+fn create_vault_with_cipher(app: &mut KeyVaultApp, password: &str, cipher: keyvault_core::crypto::VaultCipher) -> Result<(), keyvault_core::CoreError> {
+    let mut vault = keyvault_core::model::Vault::default();
+    vault.accounts.push(keyvault_core::model::Account {
+        id: keyvault_core::model::Vault::new_uuid(),
+        label: "本地保险库".to_owned(),
+        kind: keyvault_core::model::AccountKind::Local,
+        color_seed: app.cfg.accent,
+        locked: false,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        last_sync_at: None,
+    });
+    keyvault_core::store::create_with_options(&app.vault_path, password, &vault, cipher, keyvault_core::crypto::ARGON2_DEFAULT)?;
+    app.try_unlock(password)?;
+    app.first_run = false;
+    Ok(())
 }
 
 /// 解锁已有保险库卡片。

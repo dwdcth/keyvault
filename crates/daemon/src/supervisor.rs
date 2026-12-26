@@ -91,6 +91,14 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         eprintln!("[keyvaultd] LAN 服务启动失败：{e}");
     }
 
+    // ---- Linux Secret Service Provider（org.freedesktop.secrets，纯 Rust zbus；
+    // 无会话 D-Bus 时仅告警降级，绝不阻断 keyvaultd）。
+    let secret_service_handle = if app_cfg.daemon.secret_service {
+        Some(crate::secret_service::spawn(Arc::clone(&state)))
+    } else {
+        None
+    };
+
     // ---- 控制 IPC（绑定失败 = daemon 无法被管理，直接报错退出）。
     let socket_path = cfg
         .socket_path
@@ -154,6 +162,9 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     if let Some(handle) = ssh_handle {
         let _ = handle.stop();
     }
+    if let Some(handle) = secret_service_handle {
+        handle.stop();
+    }
     state.shutdown_lan();
     #[cfg(unix)]
     let _ = std::fs::remove_file(&socket_path);
@@ -172,7 +183,11 @@ fn start_lan(state: &Arc<DaemonState>, lan: &LanSettings) -> Result<(), String> 
     match keyvault_lan_server::serve(
         addr,
         backend,
-        keyvault_lan_server::LanConfig { read_only: lan.read_only, hide_export: lan.hide_export },
+        keyvault_lan_server::LanConfig {
+            read_only: lan.read_only,
+            hide_export: lan.hide_export,
+            pqc_tls: lan.pqc_tls,
+        },
         Some(keyvault_lan_server::devices_default_path()),
     ) {
         Ok(startup) => {

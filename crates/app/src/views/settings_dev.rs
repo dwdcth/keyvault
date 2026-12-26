@@ -45,6 +45,7 @@ const PUSH_SOCKET_PLACEHOLDER: &str = r"留空使用 \\.\pipe\openssh-ssh-agent"
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_ssh_agent(app, ui);
     render_gpg_tools(app, ui);
+    crate::views::settings_crypto::render(app, ui);
 }
 
 /// SSH Agent 卡片：工作模式 / 开关 / （模式分支）监听或推送表单。

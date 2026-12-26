@@ -6,6 +6,7 @@
 //! 键盘（cpui 0.4.3 API 事实）：↑/↓ / Enter / Esc 用
 //! `ui.key_pressed(cpui::Key::Up / Key::Down / Key::Enter / Key::Escape)`；
 //! Shift+Enter 用 `ui.key_pressed(Key::Enter) && ui.input().shift`；
+//! Ctrl/Cmd+Enter 用 `ui.input().command`（触发自动输入）；
 //! Ctrl+T 用 `ui.shortcut_pressed(cpui::Shortcut::command('t'))`。
 //!
 //! 搜索复用 `search::filter_items_named`（高级限定语法自动生效）。
@@ -73,6 +74,8 @@ enum QuickAction {
     CopyUsername,
     /// Ctrl+T：复制 TOTP 验证码。
     CopyTotp,
+    /// Ctrl/Cmd+Enter 或行内按钮：自动输入（Auto-Type）。
+    AutoType,
     /// Esc：关闭面板。
     Close,
 }
@@ -126,6 +129,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let pressed_enter = ui.take_key(cpui::Key::Enter);
             let pressed_esc = ui.take_key(cpui::Key::Escape);
             let shift = ui.input().shift;
+            let command = ui.input().command;
 
             // ===== 搜索输入框（自动聚焦；高级限定语法自动生效） =====
             ui.text_input(&mut state.query)
@@ -218,7 +222,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     ui.text("支持 user: / site: / tag: / folder: / type: / has:totp 等限定语法")
                         .text_sm()
                         .muted();
-                    ui.text("Enter 复制密码 · Shift+Enter 复制用户名 · Ctrl+T 复制 TOTP · Esc 关闭")
+                    ui.text("Enter 复制密码 · Shift+Enter 复制用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T 复制 TOTP · Esc 关闭")
                         .text_sm()
                         .muted();
                 });
@@ -232,6 +236,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             } else {
                 ui.column().gap(2).children(|ui| {
                     let mut row_clicked: Option<usize> = None;
+                    let mut autotype_clicked: Option<usize> = None;
                     for (idx, hit) in hits.iter().enumerate() {
                         let selected = idx == state.cursor;
                         let row_style = if selected {
@@ -254,7 +259,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         };
                         ui.key(hit.id.as_str(), |ui| {
                             // Wave 8：整行可点击（children_with_response），
-                            // 点击等价于 Enter（光标移至该行并复制密码）。
+                            // 点击等价于 Enter（光标移至该行并复制密码）；
+                            // Wave 9：行尾提供「自动输入」按钮，优先于整行点击。
                             let (_, resp) = ui.container(row_style).children_with_response(|ui| {
                                 ui.text(if selected { "▶" } else { " " })
                                     .text_sm()
@@ -272,19 +278,31 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 if hit.has_totp {
                                     ui.badge("TOTP").tone(Tone::Accent);
                                 }
+                                if ui
+                                    .button("自动输入")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("自动输入（Ctrl/Cmd+Enter）")
+                                    .clicked()
+                                {
+                                    autotype_clicked = Some(idx);
+                                }
                             });
                             if resp.clicked() {
                                 row_clicked = Some(idx);
                             }
                         });
                     }
-                    // 行点击 → 光标移至该行 + 复制密码（与 Enter 同路径）。
-                    if let Some(idx) = row_clicked {
+                    // 行内自动输入按钮优先于整行点击；否则光标移至该行 + 复制密码。
+                    if let Some(idx) = autotype_clicked {
+                        state.cursor = idx;
+                        action = Some(QuickAction::AutoType);
+                    } else if let Some(idx) = row_clicked {
                         state.cursor = idx;
                         action = Some(QuickAction::CopyPassword);
                     }
                 });
-                ui.text("↑/↓ 选择 · Enter 或点击行复制密码 · Shift+Enter 复制用户名 · Ctrl+T 复制 TOTP · Esc 关闭")
+                ui.text("↑/↓ 选择 · Enter/点击复制密码 · Shift+Enter 用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T TOTP · Esc 关闭")
                     .text_sm()
                     .muted();
             }
@@ -299,7 +317,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     state.cursor = (state.cursor + 1) % len;
                 }
                 if pressed_enter {
-                    action = Some(if shift {
+                    action = Some(if command {
+                        QuickAction::AutoType
+                    } else if shift {
                         QuickAction::CopyUsername
                     } else {
                         QuickAction::CopyPassword
@@ -365,6 +385,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             }
                             None => app.toast_err("无 TOTP", "该条目未配置动态验证码"),
                         }
+                    }
+                }
+                Some(QuickAction::AutoType) => {
+                    if let Some(id) = target {
+                        crate::autotype::trigger(app, &id);
+                        ui.close_dialog("quick_search");
                     }
                 }
                 None => {}

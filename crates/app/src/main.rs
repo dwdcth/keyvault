@@ -6,6 +6,7 @@
 mod app;
 mod app_run;
 mod app_security;
+mod autotype;
 mod biometric;
 mod browser;
 mod bus;

@@ -82,6 +82,9 @@ pub struct LanInfo {
     pub tls_sha256: String,
     /// 是否存在未过期配对码。
     pub code_active: bool,
+    /// 是否启用抗量子混合 TLS（X25519MLKEM768）。
+    #[serde(default)]
+    pub pqc_tls: bool,
     /// 已配对设备（按配对时间倒序）。
     pub devices: Vec<DeviceInfo>,
 }
@@ -248,15 +251,10 @@ impl DaemonClient {
     }
 
     /// 启用 LAN 共享（bind 形如 `192.168.1.5:8443`）。
-    pub fn lan_enable(
-        &mut self,
-        bind: &str,
-        read_only: bool,
-        hide_export: bool,
-    ) -> Result<LanInfo, String> {
+    pub fn lan_enable(&mut self, bind: &str, read_only: bool, hide_export: bool, pqc_tls: bool) -> Result<LanInfo, String> {
         from_value(self.request(json!({
             "op": "lan", "action": "enable",
-            "bind": bind, "read_only": read_only, "hide_export": hide_export,
+            "bind": bind, "read_only": read_only, "hide_export": hide_export, "pqc_tls": pqc_tls,
         }))?)
     }
 
@@ -595,6 +593,7 @@ mod tests {
         }))
         .expect("LanInfo 解析");
         assert!(lan.enabled);
+        assert!(!lan.pqc_tls);
         assert_eq!(lan.devices.len(), 1);
         assert_eq!(lan.devices[0].name, "Pixel 9");
         // last_seen 缺省 → None（#[serde(default)]）。
@@ -686,14 +685,14 @@ mod tests_unix {
         handle.join().expect("伪 daemon 线程");
     }
 
-    /// 端到端：lan_enable 载荷形状（bind / read_only / hide_export）。
+    /// 端到端：lan_enable 载荷形状（bind / read_only / hide_export / pqc_tls）。
     #[test]
     fn roundtrip_lan_enable() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reply = json!({
             "id": 1, "ok": true,
             "result": { "enabled": true, "bind": "192.168.1.5:8443",
-                        "tls_sha256": "AA:BB", "code_active": false, "devices": [] }
+                        "tls_sha256": "AA:BB", "code_active": false, "pqc_tls": true, "devices": [] }
         })
         .to_string();
         let (path, handle) = fake_daemon(
@@ -701,15 +700,13 @@ mod tests_unix {
             "lan.sock",
             vec![(
                 json!({ "id": 1, "op": "lan", "action": "enable",
-                        "bind": "192.168.1.5:8443", "read_only": true, "hide_export": false }),
+                        "bind": "192.168.1.5:8443", "read_only": true, "hide_export": false, "pqc_tls": true }),
                 reply,
             )],
         );
         let mut client = DaemonClient::connect(&path).expect("连接伪 daemon");
-        let lan = client
-            .lan_enable("192.168.1.5:8443", true, false)
-            .expect("lan_enable 应答");
-        assert!(lan.enabled);
+        let lan = client.lan_enable("192.168.1.5:8443", true, false, true).expect("lan_enable 应答");
+        assert!(lan.enabled && lan.pqc_tls);
         assert_eq!(lan.bind, "192.168.1.5:8443");
         handle.join().expect("伪 daemon 线程");
     }

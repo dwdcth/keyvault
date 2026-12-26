@@ -307,7 +307,7 @@ fn status_result(ctx: &IpcContext) -> serde_json::Value {
 fn lan_op(ctx: &IpcContext, id: u64, action: LanAction) -> Response {
     let state = &ctx.state;
     match action {
-        LanAction::Enable { bind, read_only, hide_export } => {
+        LanAction::Enable { bind, read_only, hide_export, pqc_tls } => {
             if state.lan_running() {
                 return Response::err(id, "LAN 服务已在运行");
             }
@@ -319,7 +319,7 @@ fn lan_op(ctx: &IpcContext, id: u64, action: LanAction) -> Response {
             match keyvault_lan_server::serve(
                 addr,
                 backend,
-                keyvault_lan_server::LanConfig { read_only, hide_export },
+                keyvault_lan_server::LanConfig { read_only, hide_export, pqc_tls },
                 Some(keyvault_lan_server::devices_default_path()),
             ) {
                 Ok(startup) => {

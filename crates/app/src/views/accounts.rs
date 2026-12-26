@@ -187,14 +187,14 @@ fn matches_passkey(
 
 /// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
 /// 消费 `bw_sync_target`）；Kdbx 提示写回能力；Local 实时保存无需同步。
-/// Wave 8：云端动作进行中（`cloud_busy`）一律拒绝并提示。
+/// Wave 8：同步进行中（`sync_busy`）一律拒绝并提示。
 fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
     for (id, kind) in pending {
         if is_account_locked(app, &id) {
             app.push_toast(ToastTone::Warning, "账户已锁定", "请先解锁该账户后再执行同步");
             continue;
         }
-        if app.cloud_busy {
+        if app.sync_busy {
             app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
             continue;
         }
@@ -218,7 +218,7 @@ fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
 }
 
 /// 推送按钮：已有**该账户**的登录会话 → 直接推送；否则打开口令弹窗
-/// （登录并拉取云端后即可推送本地修改）。Wave 8：`cloud_busy` 门控。
+/// （登录并拉取云端后即可推送本地修改）。Wave 8：`sync_busy` 门控。
 fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
     for (id, kind) in pending {
         if kind != CardKind::Bitwarden {
@@ -228,7 +228,7 @@ fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
             app.push_toast(ToastTone::Warning, "账户已锁定", "请先解锁该账户后再执行推送");
             continue;
         }
-        if app.cloud_busy {
+        if app.sync_busy {
             app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
             continue;
         }
@@ -321,7 +321,7 @@ fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
             }
             continue;
         }
-        app.cloud_busy = true;
+        app.sync_busy = true;
         start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
     }
 }

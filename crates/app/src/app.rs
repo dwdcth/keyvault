@@ -182,8 +182,12 @@ pub struct KeyVaultApp {
     pub bw_session_account: Option<String>,
     /// 云端发送列表缓存（`list_remote_sends` 回报）。
     pub cloud_sends: Vec<SendItem>,
-    /// 云端动作进行中（HIBP / 同步 / 推送 / Sends），相关按钮禁用。
-    pub cloud_busy: bool,
+    /// 云端同步 / 推送进行中（Bitwarden）。
+    pub sync_busy: bool,
+    /// HIBP 在线泄露检测进行中。
+    pub hibp_busy: bool,
+    /// 云端 Sends 操作进行中。
+    pub sends_busy: bool,
     /// 同步冲突队列 + 弹窗触发（见 `views::modals_sync`）。
     pub sync_conflicts: SyncConflictUi,
 
@@ -361,7 +365,9 @@ impl KeyVaultApp {
             bw_session: None,
             bw_session_account: None,
             cloud_sends: Vec::new(),
-            cloud_busy: false,
+            sync_busy: false,
+            hibp_busy: false,
+            sends_busy: false,
             sync_conflicts: SyncConflictUi::default(),
             send_draft: SendDraft::default(),
             set_theme: cfg.theme,
@@ -467,11 +473,9 @@ impl KeyVaultApp {
     /// 以主密码解锁保险库文件。
     pub fn try_unlock(&mut self, password: &str) -> Result<(), CoreError> {
         let file = store::open(&self.vault_path)?;
-        let vault = file.unlock(password)?;
-        // Wave 8：顺手派生并缓存主密钥（salt / kdf 与 unlock 内部一致），
-        // 之后每次 `save_vault` 免二次 Argon2id；失败不影响解锁结果。
-        self.cached_master_key =
-            keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+        let key = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf)?;
+        let vault = file.unlock_with_key(&key)?;
+        self.cached_master_key = Some(key);
         self.vault_file = Some(file);
         self.vault = Some(vault);
         self.vault_rev += 1;
@@ -487,6 +491,7 @@ impl KeyVaultApp {
     }
 
     /// 首次创建主密码并初始化空保险库（含本地默认账户）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_create(&mut self, password: &str) -> Result<(), CoreError> {
         let mut vault = keyvault_core::model::Vault::default();
         vault.accounts.push(keyvault_core::model::Account {

@@ -1,8 +1,9 @@
-//! 自签 TLS 证书生成（rcgen 0.14 + rustls ring provider）。
+//! 自签 TLS 证书生成（rcgen 0.14 + rustls ring / rustls-pq-rustcrypto provider）。
 //!
 //! 安全红线：
 //! - 每次 `serve()` 启动都重新生成密钥对（不落盘、不复用）；
-//! - 显式 `ServerConfig::with_crypto_provider(ring)`，绝不走 aws-lc-rs 路径；
+//! - 默认显式 `ring` provider；`pqc_tls = true` 时显式使用纯 Rust
+//!   `rustls-pq-rustcrypto` provider（`X25519MLKEM768` 优先，零 C / 绝不走 aws-lc-rs）；
 //! - 指纹 = 证书 DER 的 SHA-256，大写 hex、冒号两两分组（95 字符），
 //!   供主机 UI 与手机浏览器用户人工比对。
 
@@ -52,19 +53,23 @@ pub(crate) fn fingerprint_hex_colons(der: &[u8]) -> String {
         .join(":")
 }
 
-/// 由 TLS 材料构建 rustls 服务端配置（显式 ring provider，无客户端认证）。
+/// 由 TLS 材料构建 rustls 服务端配置（无客户端认证）。
 ///
-/// 注：`rustls::crypto::ring::default_provider` 自 0.23.48 起 deprecated，仅因
-/// ring 无抗量子算法；workspace rustls 已 default-features=false + ring（禁
-/// aws-lc-rs 路径），ring 是唯一后端，故显式 allow。0.23.49 的等价 API 为
-/// `builder_with_provider(...)` + `with_safe_default_protocol_versions()`。
-pub(crate) fn server_config(m: &TlsMaterial) -> std::io::Result<rustls::ServerConfig> {
+/// - `pqc_tls == true`：显式 `rustls-pq-rustcrypto` 纯 Rust provider（优先协商
+///   `X25519MLKEM768` 混合密钥交换，保留经典组回退，零 C 依赖）；
+/// - `pqc_tls == false`：显式 `ring` provider（`rustls::crypto::ring::default_provider`
+///   自 0.23.48 起因无抗量子算法而 deprecated，故显式 allow）。
+pub(crate) fn server_config(m: &TlsMaterial, pqc_tls: bool) -> std::io::Result<rustls::ServerConfig> {
     let certs = vec![rustls::pki_types::CertificateDer::from(m.cert_der.clone())];
     let key = rustls::pki_types::PrivateKeyDer::from(rustls::pki_types::PrivatePkcs8KeyDer::from(
         m.key_pkcs8_der.clone(),
     ));
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = if pqc_tls {
+        Arc::new(rustls_pq_rustcrypto::provider())
+    } else {
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    };
     rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("TLS 协议版本失败: {e}")))?
@@ -107,6 +112,68 @@ mod tests {
     #[test]
     fn server_config_builds() {
         let m = generate("192.168.1.10".parse().unwrap()).unwrap();
-        assert!(server_config(&m).is_ok());
+        assert!(server_config(&m, false).is_ok());
+    }
+
+    #[test]
+    fn server_config_pqc_builds() {
+        let m = generate("192.168.1.10".parse().unwrap()).unwrap();
+        let srv_cfg = server_config(&m, true).expect("PQC ServerConfig 构建失败");
+        assert_eq!(
+            srv_cfg.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "PQC provider 必须优先提供 X25519MLKEM768"
+        );
+
+        let cert = rustls::pki_types::CertificateDer::from(m.cert_der.clone());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("加入自签根证书失败");
+        let cli_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls_pq_rustcrypto::provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 版本配置失败")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+        let server_name = rustls::pki_types::ServerName::try_from("keyvault.local")
+            .unwrap()
+            .to_owned();
+        let mut client = rustls::ClientConnection::new(Arc::new(cli_cfg), server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+        for _ in 0..10 {
+            let mut to_server = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut to_server).unwrap();
+            }
+            let mut rd = &to_server[..];
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).unwrap();
+            }
+            server.process_new_packets().unwrap();
+
+            let mut to_client = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut to_client).unwrap();
+            }
+            let mut rd = &to_client[..];
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).unwrap();
+            }
+            client.process_new_packets().unwrap();
+
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking(), "PQC TLS 1.3 握手未完成");
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            server.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 }

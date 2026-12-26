@@ -111,11 +111,12 @@ pub fn reprobe_availability_async(bus: &UiBus) {
     probe_availability_async(bus);
 }
 
-/// 带路径缓存的凭据存在性查询（锁定页避免每帧查询 OS Keychain）。
+/// 带路径缓存的凭据存在性查询（底层仅查 `keyring-markers.json` 非敏感标记，
+/// 不读取 OS Keychain / 不弹权限框）。
 ///
-/// Wave 8：缓存未命中**立即返回 `false`**（绝不在 UI 线程同步做 D-Bus /
-/// Keychain IO），同时经登记的 UiBus 起后台线程刷新缓存——结果写回
-/// `stored_cache` 后，用户下一次输入 / 交互触发的重绘帧自然看到新值。
+/// Wave 8：缓存未命中**立即返回 `false`**（绝不在 UI 线程同步做 IO），
+/// 同时经登记的 UiBus 起后台线程刷新缓存——结果写回 `stored_cache` 后，
+/// 用户下一次输入 / 交互触发的重绘帧自然看到新值。
 pub fn has_stored_cached(vault_path: &Path) -> bool {
     {
         let st = lock_state();
@@ -224,6 +225,8 @@ pub fn on_done(
             };
             match app.try_unlock(password.as_str()) {
                 Ok(()) => {
+                    keyring_unlock::mark_present(&app.vault_path);
+                    refresh_stored_cache(&app.vault_path);
                     app.lock_error = None;
                     app.lock_password.clear();
                     app.lock_confirm.clear();

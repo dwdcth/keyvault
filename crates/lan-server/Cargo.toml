@@ -13,6 +13,7 @@ axum = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
+rustls-pq-rustcrypto = { workspace = true }
 rcgen = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

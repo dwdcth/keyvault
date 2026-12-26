@@ -77,8 +77,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .as_ref()
         .map(|v| v.sends.iter().map(into_row).collect())
         .unwrap_or_default();
-    // Wave 8：云端动作进行中 → 行内云端按钮禁用（防并发重复请求）。
-    let cloud_busy = app.cloud_busy;
+    // Wave 8：云端发送动作进行中 → 行内云端按钮禁用（不与同步 / HIBP 互斥）。
+    let sends_busy = app.sends_busy;
 
     if rows.is_empty() {
         empty_state(
@@ -107,7 +107,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let mut toggle = false;
                 let mut delete = false;
                 ui.key(&row.id, |ui| {
-                    render_row(row, ui, cloud_busy, &mut copy, &mut upload, &mut toggle, &mut delete);
+                    render_row(row, ui, sends_busy, &mut copy, &mut upload, &mut toggle, &mut delete);
                 });
                 if copy {
                     pending_copy = Some(row.id.clone());

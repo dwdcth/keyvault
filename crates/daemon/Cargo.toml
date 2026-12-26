@@ -27,5 +27,9 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 
+# Wave 9：Linux org.freedesktop.secrets Secret Service Provider（纯 Rust zbus，无 libdbus）。
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }

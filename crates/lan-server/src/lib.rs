@@ -18,8 +18,9 @@
 //!   `tokio::runtime::Builder::new_current_thread()` 中跑 TLS + HTTP 服务循环
 //!   （调用方无需自带异步运行时；与 daemon 的 current_thread 纪律一致）；
 //! - TLS：`rcgen` 每次启动生成自签证书（SAN 含 bind 的 IP 与 `keyvault.local`），
-//!   `rustls` 显式 `ServerConfig::with_crypto_provider(ring)`；服务端**只讲 TLS**，
-//!   绝无明文 HTTP 端口；
+//!   默认 `rustls` 显式 `ring` provider；启用 `LanConfig.pqc_tls` 时切换为纯 Rust
+//!   `rustls-pq-rustcrypto`（`X25519MLKEM768` 抗量子混合密钥交换优先，保留经典回退）；
+//!   服务端**只讲 TLS**，绝无明文 HTTP 端口；
 //! - `LanStartup.bind_addr`：实际监听地址（`bind` 端口为 0 时为系统分配端口）；
 //! - `LanStartup.tls_sha256_fingerprint`：证书 DER 的 SHA-256 hex（**大写、冒号
 //!   两两分组**，如 `AA:BB:…`，共 95 字符）——主机 UI 展示给用户比对；
@@ -38,9 +39,9 @@
 //!
 //! ### 设备配对 / 会话 Token / 限速（安全红线逐条落实）
 //! ```ignore
-//! pub struct LanConfig { pub read_only: bool, pub hide_export: bool }  // 新设备默认权限
+//! pub struct LanConfig { pub read_only: bool, pub hide_export: bool, pub pqc_tls: bool }
 //! pub struct LanStartup { pub bind_addr: SocketAddr,
-//!     pub tls_sha256_fingerprint: String, pub handle: LanServerHandle }
+//!     pub tls_sha256_fingerprint: String, pub pqc_tls: bool, pub handle: LanServerHandle }
 //! impl LanServerHandle {
 //!     pub fn paired_devices(&self) -> Vec<LanDevice>;
 //!     pub fn new_pairing_code(&self) -> PairingCode;   // 6 位数字、5 分钟有效、一次性
@@ -215,13 +216,16 @@ impl Default for GenerateParams {
     }
 }
 
-/// 服务配置（新配对设备的默认权限）。
+/// 服务配置（新配对设备的默认权限与 TLS 模式）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanConfig {
     /// 只读模式（不能取明文密码 / 导出）。
     pub read_only: bool,
     /// 隐藏导出。
     pub hide_export: bool,
+    /// 启用纯 Rust 抗量子混合 TLS 密钥交换（`X25519MLKEM768` 优先，保留经典回退）。
+    #[serde(default)]
+    pub pqc_tls: bool,
 }
 
 /// 一次性配对码（6 位数字、5 分钟有效、一次性）。
@@ -250,12 +254,14 @@ pub struct LanDevice {
     pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// 服务启动结果（同步返回：绑定地址 + TLS 指纹 + 控制句柄）。
+/// 服务启动结果（同步返回：绑定地址 + TLS 指纹 + PQC 标记 + 控制句柄）。
 pub struct LanStartup {
     /// 实际监听地址（端口 0 → 系统分配）。
     pub bind_addr: SocketAddr,
     /// 证书 DER SHA-256 指纹（大写冒号分组 hex）。
     pub tls_sha256_fingerprint: String,
+    /// 是否启用了抗量子混合 TLS（`X25519MLKEM768` 优先）。
+    pub pqc_tls: bool,
     /// 服务控制句柄。
     pub handle: LanServerHandle,
 }

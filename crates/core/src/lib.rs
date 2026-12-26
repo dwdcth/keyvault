@@ -544,6 +544,7 @@ pub mod kdbx;
 pub mod model;
 pub mod passkeys;
 pub mod placeholders;
+pub mod pqc;
 pub mod search;
 pub mod search_query;
 pub mod sends;

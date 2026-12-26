@@ -147,11 +147,18 @@ pub struct DaemonSettings {
     pub browser_bridge: bool,
     /// keyvaultd 是否托管 SSH Agent（UDS）。
     pub ssh_agent: bool,
+    /// 是否启用 Linux Secret Service D-Bus Provider（默认关闭）。
+    pub secret_service: bool,
 }
 
 impl Default for DaemonSettings {
     fn default() -> Self {
-        Self { enabled: false, browser_bridge: true, ssh_agent: true }
+        Self {
+            enabled: false,
+            browser_bridge: true,
+            ssh_agent: true,
+            secret_service: false,
+        }
     }
 }
 
@@ -170,6 +177,8 @@ pub struct LanSettings {
     pub hide_export: bool,
     /// mDNS 局域网发现广播（需 lan-server `mdns` feature；默认关）。
     pub mdns: bool,
+    /// 是否启用抗量子混合 TLS 密钥交换（X25519MLKEM768；默认关）。
+    pub pqc_tls: bool,
 }
 
 impl Default for LanSettings {
@@ -180,6 +189,7 @@ impl Default for LanSettings {
             read_only: true,
             hide_export: false,
             mdns: false,
+            pqc_tls: false,
         }
     }
 }
