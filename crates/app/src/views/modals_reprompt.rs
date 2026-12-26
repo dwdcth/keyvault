@@ -449,4 +449,20 @@ mod tests {
         app.vault_file = None;
         assert!(!verify_master_password(&app, "master-pw"));
     }
+
+    /// Wave 11：`drop_ciphertext` 后 `cached_master_key = None` 时验证主密码仍经透明重读工作。
+    #[test]
+    fn verify_master_password_works_after_drop_ciphertext() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dropped.kvlt");
+        keyvault_core::store::create(&path, "master-pw", &crate::demo::demo_vault()).expect("create");
+        let mut file = keyvault_core::store::open(&path).expect("open");
+        file.drop_ciphertext();
+        assert_eq!(file.ciphertext.capacity(), 0);
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        app.vault_file = Some(file);
+        app.cached_master_key = None;
+        assert!(verify_master_password(&app, "master-pw"));
+        assert!(!verify_master_password(&app, "wrong-pw"));
+    }
 }

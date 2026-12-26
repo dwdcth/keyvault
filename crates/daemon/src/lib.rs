@@ -117,15 +117,9 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
-/// KDF 峰值内存回收：Linux 上 `malloc_trim(0)` 把 Argon2id 的 64 MiB 临时
-/// arena 立刻归还内核（glibc 的 free 不缩 RSS）；其他平台 no-op。
+/// KDF 峰值内存回收：委托 `keyvault_core::crypto::trim_heap()`（Linux/glibc 归还 arena，其他平台 no-op）。
 pub fn trim_heap() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::malloc_trim(0);
-    }
-    #[cfg(not(target_os = "linux"))]
-    {}
+    keyvault_core::crypto::trim_heap();
 }
 
 /// 阻塞运行 daemon（契约见模块文档；实现见 `supervisor` 模块）。

@@ -7,7 +7,7 @@
 //!   [`RowView`]，行点击收集到 `pending_select`，退出闭包后统一派发；
 //! - 循环内交互控件包 `ui.key(稳定 ID, ...)`。
 
-use cpui::{Align, Color, IconName, Style, TableColumn, Tone, Ui};
+use cpui::{Align, IconName, Style, TableColumn, Tone, Ui};
 
 use keyvault_core::model::{ItemKindTag, Vault, VaultItem};
 use keyvault_core::watchtower::Check;
@@ -23,11 +23,14 @@ pub(crate) mod detail;
 mod detail_fields;
 mod env_io;
 mod passkeys;
+mod rows_cache;
 mod search_ac;
 mod vault_sort;
 mod vault_toolbar;
 
 pub(crate) use attachments::clear_preview;
+pub(crate) use rows_cache::clear_rows_cache;
+use rows_cache::{RowView, RowsCacheKey};
 // P0-4：reprompt 门控公共辅助与延迟动作出口（模块内部定义，供
 // `modals_reprompt::execute` 与 `quick_search`（Track 3 接线）跨模块复用）。
 pub(crate) use bulk::export_selected_json;
@@ -97,47 +100,75 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let danger = t.danger;
 
     let kpis = kpi_snapshot(vault, app.wt_report.as_ref());
-    // 条目索引：单次 O(N) 建 `HashMap`，替代逐条 `app.item()` 的 O(N²) 线性查找。
-    let by_id: std::collections::HashMap<&str, &VaultItem> = vault
-        .items
-        .iter()
-        .map(|item| (item.id.as_str(), item))
-        .collect();
-    // 标签 / 账户下拉（local_mut 承载，不进 app.rs）激活时在
-    // `filtered_item_ids()`（修订号缓存）结果之上做 narrowing——重扫与
-    // 排序由 app.rs 缓存承担，重绘帧本模块只付 O(命中数) 的过滤代价。
+    // 标签 / 账户下拉（local_mut 承载，不进 app.rs）。
     let pickers: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
-    let mut ids = if pickers.tag.is_empty()
-        && pickers.account.is_empty()
-        && !pickers.passkey_only
-        && !pickers.totp_only
-        && pickers.wt_filter.is_empty()
-    {
-        app.filtered_item_ids()
-    } else if pickers.passkey_only {
-        let stamp = vault_stamp(vault);
-        let pk_ids = ui.local_mut(
-            "vault_passkey_ids_cache",
-            || (VaultStamp::empty(), std::collections::HashSet::<String>::new()),
-            |(cached_stamp, set)| {
-                if *cached_stamp != stamp {
-                    *cached_stamp = stamp;
-                    *set = compute_passkey_item_ids(vault);
-                }
-                set.clone()
-            },
-        );
-        filtered_with_pickers_cached(app, vault, &pickers, &by_id, Some(&pk_ids))
-    } else {
-        filtered_with_pickers_cached(app, vault, &pickers, &by_id, None)
+    let fav_enabled = app.cfg.display.favicon_enabled;
+    let cache_key = RowsCacheKey {
+        vault_rev: app.vault_rev,
+        lock_epoch: app.lock_epoch,
+        search: app.vault_search.clone(),
+        filter_kind: app.vault_filter_kind,
+        favorites_only: app.vault_favorites_only,
+        show_trash: app.vault_show_trash,
+        folder: app.vault_folder.clone(),
+        tag: pickers.tag.clone(),
+        account: pickers.account.clone(),
+        passkey_only: pickers.passkey_only,
+        totp_only: pickers.totp_only,
+        wt_filter: pickers.wt_filter.clone(),
+        sort_key: pickers.sort_key.clone(),
+        sort_desc: pickers.sort_desc,
+        wt_stamp: app.wt_report.as_ref().map(|r| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for f in &r.findings {
+                (f.item_id.as_str(), std::mem::discriminant(&f.check)).hash(&mut h);
+            }
+            (r.findings.len(), r.score, h.finish())
+        }),
+        minute_bucket: chrono::Utc::now().timestamp().div_euclid(60),
+        fav_enabled,
+        fav_epoch: crate::favicons::epoch(),
+        colors: (muted_fg, accent, danger),
     };
-    // ===== 排序（P1-9；默认 Updated 降序 = app.rs 既有行为，纯重排不改缓存）=====
-    {
+    let rows: std::sync::Arc<Vec<RowView>> = if let Some(cached) = rows_cache::get(&cache_key) {
+        cached
+    } else {
+        // 条目索引：单次 O(N) 建 `HashMap`，仅缓存未命中时构建。
+        let by_id: std::collections::HashMap<&str, &VaultItem> = vault
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item))
+            .collect();
+        let mut ids = if pickers.tag.is_empty()
+            && pickers.account.is_empty()
+            && !pickers.passkey_only
+            && !pickers.totp_only
+            && pickers.wt_filter.is_empty()
+        {
+            app.filtered_item_ids()
+        } else if pickers.passkey_only {
+            let stamp = vault_stamp(vault);
+            let pk_ids = ui.local_mut(
+                "vault_passkey_ids_cache",
+                || (VaultStamp::empty(), std::collections::HashSet::<String>::new()),
+                |(cached_stamp, set)| {
+                    if *cached_stamp != stamp {
+                        *cached_stamp = stamp;
+                        *set = compute_passkey_item_ids(vault);
+                    }
+                    set.clone()
+                },
+            );
+            filtered_with_pickers_cached(app, vault, &pickers, &by_id, Some(&pk_ids))
+        } else {
+            filtered_with_pickers_cached(app, vault, &pickers, &by_id, None)
+        };
+        // 原地排序并复用强度档缓存（零 HashMap clone/回写）。
         let sort_key = vault_sort::SortKey::parse(&pickers.sort_key);
-        // 密码强度档缓存：保险库签名推进即失效（改密必然推进 updated_at）。
         let strength_stamp = vault_stamp(vault);
-        let mut strength: std::collections::HashMap<String, u8> = ui.local_mut(
+        ui.local_mut(
             "vault_strength_cache",
             || (VaultStamp::empty(), std::collections::HashMap::<String, u8>::new()),
             |(cached, m): &mut (VaultStamp, std::collections::HashMap<String, u8>)| {
@@ -145,54 +176,42 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     *cached = strength_stamp;
                     m.clear();
                 }
-                m.clone()
+                vault_sort::sort_ids(vault, &by_id, &mut ids, sort_key, pickers.sort_desc, m);
             },
         );
-        vault_sort::sort_ids(
-            vault,
-            &by_id,
-            &mut ids,
-            sort_key,
-            pickers.sort_desc,
-            &mut strength,
+        let waker = ui.waker();
+        let built = std::sync::Arc::new(
+            ids.iter()
+                .filter_map(|id| {
+                    let item = *by_id.get(id.as_str())?;
+                    Some(RowView {
+                        id: id.clone(),
+                        name: item.name.clone(),
+                        icon: kind_icon(item.kind_tag()),
+                        icon_color: if item.deleted { danger } else { muted_fg },
+                        favicon: (!item.deleted)
+                            .then(|| item.primary_url())
+                            .flatten()
+                            .and_then(|u| {
+                                crate::favicons::get_or_queue(fav_enabled, u, waker.clone())
+                            }),
+                        kind_label: item.kind_tag().label(),
+                        username: if item.username.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            item.username.clone()
+                        },
+                        url: item.primary_url().unwrap_or("—").to_owned(),
+                        star_color: if item.favorite { accent } else { muted_fg },
+                        updated: fmt_rel_time(item.updated_at),
+                        deleted: item.deleted,
+                    })
+                })
+                .collect(),
         );
-        ui.local_mut(
-            "vault_strength_cache",
-            || (VaultStamp::empty(), std::collections::HashMap::<String, u8>::new()),
-            |(_, m): &mut (VaultStamp, std::collections::HashMap<String, u8>)| {
-                *m = strength
-            },
-        );
-    }
-
-    let (fav_enabled, waker) = (app.cfg.display.favicon_enabled, ui.waker());
-    let rows: Vec<RowView> = ids
-        .iter()
-        .filter_map(|id| {
-            // 同帧内 `filtered_item_ids` 与保险库状态一致，缺项静默跳过。
-            let item = *by_id.get(id.as_str())?;
-            Some(RowView {
-                id: id.clone(),
-                name: item.name.clone(),
-                icon: kind_icon(item.kind_tag()),
-                icon_color: if item.deleted { danger } else { muted_fg },
-                favicon: (!item.deleted)
-                    .then(|| item.primary_url())
-                    .flatten()
-                    .and_then(|u| crate::favicons::get_or_queue(fav_enabled, u, waker.clone())),
-                kind_label: item.kind_tag().label(),
-                username: if item.username.is_empty() {
-                    "—".to_owned()
-                } else {
-                    item.username.clone()
-                },
-                url: item.primary_url().unwrap_or("—").to_owned(),
-                star_color: if item.favorite { accent } else { muted_fg },
-                updated: fmt_rel_time(item.updated_at),
-                deleted: item.deleted,
-            })
-        })
-        .collect();
+        rows_cache::put(cache_key, std::sync::Arc::clone(&built));
+        built
+    };
 
     let filters_active = !app.vault_search.is_empty()
         || app.vault_filter_kind != ItemKindTag::All
@@ -392,7 +411,7 @@ fn item_table(
         row.cell(|ui| {
             ui.row().gap(7).items_center().children(|ui| {
                 if let Some(bmp) = &r.favicon {
-                    ui.image(bmp).size(16, 16);
+                    ui.image(bmp.as_ref()).size(16, 16);
                 } else {
                     ui.icon(r.icon).size(14).text_color(r.icon_color);
                 }
@@ -431,32 +450,6 @@ fn item_table(
             app.vault_selected = Some(r.id.clone());
             app.vault_reveal_pw = false;
         }
-}
-
-/// 表格行渲染快照（`.show()` 闭包内只读）。
-struct RowView {
-    /// 条目 ID。
-    id: String,
-    /// 名称。
-    name: String,
-    /// 类型图标。
-    icon: IconName,
-    /// 类型图标颜色（回收站条目偏红）。
-    icon_color: Color,
-    /// 可选网站图标（启用 Favicon 且命中缓存时渲染）。
-    favicon: Option<cpui::Bitmap>,
-    /// 类型中文名。
-    kind_label: &'static str,
-    /// 用户名（空显示为 —）。
-    username: String,
-    /// 主 URL（空显示为 —）。
-    url: String,
-    /// 收藏星颜色。
-    star_color: Color,
-    /// 相对更新时间。
-    updated: String,
-    /// 是否回收站条目。
-    deleted: bool,
 }
 
 /// KPI 数值快照。

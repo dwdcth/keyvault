@@ -346,17 +346,29 @@ impl VaultFile {
         self.unlock_with_key(&key)
     }
 
+    /// 释放内存中的密文缓冲（解锁后保留头部元数据，需要时 `unlock_with_key` 自动重读磁盘）。
+    pub fn drop_ciphertext(&mut self) {
+        self.ciphertext.clear();
+        self.ciphertext.shrink_to_fit();
+    }
+
     /// 用已派生的主密钥解密并反序列化（Wave 8 daemon 契约：解锁与缓存
-    /// 同一把密钥，免二次 Argon2id；明文缓冲以 [`zeroize::Zeroizing`]
-    /// 包裹，Drop 擦除）。
+    /// 同一把密钥，免二次 Argon2id；若密文已被 [`Self::drop_ciphertext`]
+    /// 释放则透明重读磁盘并校验盐/KDF 未漂移）。
     pub fn unlock_with_key(&self, key: &crypto::MasterKey) -> Result<Vault, CoreError> {
-        let plain = Zeroizing::new(
+        let plain_bytes = if self.ciphertext.is_empty() {
+            let fresh = open(&self.path)?;
+            if fresh.salt != self.salt || fresh.kdf != self.kdf || fresh.cipher != self.cipher {
+                return Err(CoreError::other("保险库文件已被外部修改，请重新解锁"));
+            }
+            crypto::decrypt_with_cipher(fresh.cipher, key.as_array(), &fresh.nonce, &fresh.ciphertext)
+        } else {
             crypto::decrypt_with_cipher(self.cipher, key.as_array(), &self.nonce, &self.ciphertext)
-                .map_err(|e| match e {
-                    CoreError::Crypto(_) => CoreError::BadPassword,
-                    other => other,
-                })?,
-        );
+        };
+        let plain = Zeroizing::new(plain_bytes.map_err(|e| match e {
+            CoreError::Crypto(_) => CoreError::BadPassword,
+            other => other,
+        })?);
         serde_json::from_slice(&plain).map_err(CoreError::from)
     }
 

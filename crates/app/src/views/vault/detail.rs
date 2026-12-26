@@ -134,7 +134,7 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             })
             .flatten();
         if let Some(bmp) = fav {
-            ui.image(&bmp).size(18, 18);
+            ui.image(bmp.as_ref()).size(18, 18);
         } else {
             ui.icon(kind_icon(d.tag)).size(16).text_color(muted_fg);
         }

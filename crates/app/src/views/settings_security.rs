@@ -289,9 +289,10 @@ fn apply_change_password(
                 Ok((file, key))
             });
             match reopen {
-                Ok((file, key)) => {
+                Ok((mut file, key)) => {
                     app.master_password =
                         Some(keyvault_core::model::SecretString::new(new.to_owned()));
+                    file.drop_ciphertext();
                     app.vault_file = Some(file);
                     if app.cached_master_key.is_some() {
                         app.cached_master_key = Some(key);

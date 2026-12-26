@@ -58,8 +58,9 @@ impl DaemonState {
         auto_lock_minutes: u32,
         backup: BackupConfig,
     ) -> Result<Self, String> {
-        let vault_file = store::open(vault_path)
+        let mut vault_file = store::open(vault_path)
             .map_err(|e| format!("保险库文件打开失败（{}）：{e}", vault_path.display()))?;
+        vault_file.drop_ciphertext();
         Ok(Self {
             inner: Mutex::new(Inner {
                 vault_path: vault_path.to_path_buf(),
@@ -106,13 +107,17 @@ impl DaemonState {
             if guard.vault.is_some() {
                 return Err("保险库已解锁".to_owned());
             }
+            let mut fresh = store::open(&guard.vault_path)
+                .map_err(|e| format!("保险库文件打开失败：{e}"))?;
             let key = keyvault_core::crypto::MasterKey::derive(
                 password,
-                &guard.vault_file.salt,
-                &guard.vault_file.kdf,
+                &fresh.salt,
+                &fresh.kdf,
             )
             .map_err(|e| e.to_string())?;
-            let vault = guard.vault_file.unlock_with_key(&key).map_err(|e| e.to_string())?;
+            let vault = fresh.unlock_with_key(&key).map_err(|e| e.to_string())?;
+            fresh.drop_ciphertext();
+            guard.vault_file = fresh;
             guard.vault = Some(vault);
             guard.master_key = Some(key);
         }
@@ -122,15 +127,17 @@ impl DaemonState {
         Ok(())
     }
 
-    /// 立即锁定：丢弃明文保险库与缓存主密钥（`MasterKey` Drop 自动 zeroize）。
+    /// 立即锁定：丢弃明文保险库、密文缓存与主密钥（`MasterKey` Drop 自动 zeroize），并归还 heap arena。
     pub fn lock_now(&self) {
         {
             let mut guard = lock(&self.inner);
             guard.vault = None;
             guard.master_key = None;
             guard.auto_lock_deadline = None;
+            guard.vault_file.drop_ciphertext();
         }
         self.refresh_ssh_snapshot();
+        crate::trim_heap();
     }
 
     /// 刷新活动计时（任何 IPC 请求调用；解锁态且分钟数 > 0 才排期）。
@@ -166,6 +173,7 @@ impl DaemonState {
                 .map_err(|e| format!("保险库保存失败：{e}"))?;
             guard.vault_file = store::open(&guard.vault_path)
                 .map_err(|e| format!("保险库保存后重开失败：{e}"))?;
+            guard.vault_file.drop_ciphertext();
         }
         crate::trim_heap();
         Ok(())

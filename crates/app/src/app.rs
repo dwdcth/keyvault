@@ -305,7 +305,7 @@ pub struct KeyVaultApp {
     pub browser_bootstrapped: bool,
     // ===== 过滤缓存（纯内部：无外部访问者） =====
     /// 保险库修订号（任何保险库内容变更时递增，作缓存失效依据）。
-    vault_rev: u64,
+    pub(crate) vault_rev: u64,
     /// 过滤结果缓存（RefCell 内部可变性：`filtered_item_ids` 保持 `&self`，
     /// 避免纯重绘帧的重复字符串筛选；key 含修订号 + 全部过滤维度）。
     filtered_cache: std::cell::RefCell<Option<FilteredCache>>,
@@ -474,9 +474,10 @@ impl KeyVaultApp {
 
     /// 以主密码解锁保险库文件。
     pub fn try_unlock(&mut self, password: &str) -> Result<(), CoreError> {
-        let file = store::open(&self.vault_path)?;
+        let mut file = store::open(&self.vault_path)?;
         let key = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf)?;
         let vault = file.unlock_with_key(&key)?;
+        file.drop_ciphertext();
         self.cached_master_key = Some(key);
         self.vault_file = Some(file);
         self.vault = Some(vault);
@@ -506,9 +507,10 @@ impl KeyVaultApp {
             updated_at: chrono::Utc::now(),
             last_sync_at: None,
         });
-        let file = store::create(&self.vault_path, password, &vault)?;
+        let mut file = store::create(&self.vault_path, password, &vault)?;
         self.cached_master_key =
             keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+        file.drop_ciphertext();
         self.vault_file = Some(file);
         self.vault = Some(vault);
         self.vault_rev += 1;
@@ -527,9 +529,10 @@ impl KeyVaultApp {
     pub fn seed_demo(&mut self) {
         let vault = crate::demo::demo_vault();
         let password = crate::demo::DEMO_PASSWORD;
-        if let Ok(file) = store::create(&self.vault_path, password, &vault) {
+        if let Ok(mut file) = store::create(&self.vault_path, password, &vault) {
             self.cached_master_key =
                 keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+            file.drop_ciphertext();
             self.vault_file = Some(file);
             self.vault = Some(vault);
             self.vault_rev += 1;

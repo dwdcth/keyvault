@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use cpui::{Bitmap, Waker};
@@ -40,7 +40,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(|| Mutex::new(CacheState::new()));
 
 enum CacheSlot {
-    Ready(Bitmap),
+    Ready(Arc<Bitmap>),
     Missing(Instant),
     Pending(Instant),
 }
@@ -90,9 +90,7 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// 返回当前单调纪元（新图标就绪、清缓存或锁定时递增，供行缓存失效）。
-/// 图标缓存版本（供 Stage 4 列表行缓存失效）。
-#[allow(dead_code)]
+/// 图标缓存版本（供列表行缓存 `VaultRowsCache` 失效）。
 pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
 }
@@ -112,7 +110,7 @@ fn is_live(start_gen: u64) -> bool {
 
 /// 查询缓存图标；未命中时入队后台拉取并在完成后调用 `waker.wake()`。
 /// `enabled == false` 时立即返回 `None`（零锁、零盘、零网）。
-pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Bitmap> {
+pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Arc<Bitmap>> {
     if !enabled {
         ENABLED.store(false, Ordering::Release);
         return None;
@@ -122,7 +120,7 @@ pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Bitmap
     let should_spawn = {
         let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         match state.entries.get(&host) {
-            Some(CacheSlot::Ready(bmp)) => return Some(bmp.clone()),
+            Some(CacheSlot::Ready(bmp)) => return Some(Arc::clone(bmp)),
             Some(CacheSlot::Pending(since)) if since.elapsed() < PENDING_TTL => return None,
             Some(CacheSlot::Missing(when)) if when.elapsed() < MISSING_BACKOFF => return None,
             Some(CacheSlot::Pending(_)) | Some(CacheSlot::Missing(_)) | None => {}
@@ -346,7 +344,7 @@ fn worker_loop(waker: Waker) {
             if ENABLED.load(Ordering::Acquire) && state.clear_gen == start_gen {
                 match outcome {
                     Some(bmp) => {
-                        insert_slot(&mut state, host, CacheSlot::Ready(bmp));
+                        insert_slot(&mut state, host, CacheSlot::Ready(Arc::new(bmp)));
                         EPOCH.fetch_add(1, Ordering::Release);
                     }
                     None => insert_slot(&mut state, host, CacheSlot::Missing(Instant::now())),

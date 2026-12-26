@@ -496,3 +496,28 @@ fn change_password_rekeys_attachments() {
     // 主库 .tmp 亦无残留。
     assert!(!dir.path().join("vault.kvlt.tmp").is_file(), "kvlt .tmp 残留");
 }
+
+#[test]
+fn drop_ciphertext_frees_capacity_and_reloads_transparently() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("drop_ct.kvlt");
+    let vault = test_vault();
+    create(&path, "drop-pw", &vault).expect("创建失败");
+
+    let mut file = open(&path).expect("打开失败");
+    assert!(!file.ciphertext.is_empty());
+    let key = crypto::MasterKey::derive("drop-pw", &file.salt, &file.kdf).expect("derive");
+    let wrong = crypto::MasterKey::derive("wrong-pw", &file.salt, &file.kdf).expect("derive wrong");
+
+    file.drop_ciphertext();
+    assert!(file.ciphertext.is_empty());
+    assert_eq!(file.ciphertext.capacity(), 0);
+
+    assert_eq!(file.unlock_with_key(&key).expect("透明重读解锁应成功"), vault);
+    assert!(matches!(file.unlock_with_key(&wrong), Err(CoreError::BadPassword)));
+
+    // 外部换库/盐漂移时应返回明确错误而非误导性 BadPassword。
+    create(&path, "other-pw", &vault).expect("外部重建");
+    let drift = file.unlock_with_key(&key).expect_err("盐漂移应报错");
+    assert!(drift.to_string().contains("外部修改"), "实际: {drift}");
+}

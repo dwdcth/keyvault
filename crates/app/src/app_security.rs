@@ -106,8 +106,9 @@ impl KeyVaultApp {
         // 云端 Sends 缓存与新建 Send 草稿。
         self.cloud_sends.clear();
         self.send_draft = Default::default();
-        // 附件明文预览缓存与各模块级草稿 / 会话状态清空。
+        // 附件明文预览缓存、列表行缓存与各模块级草稿 / 会话状态清空。
         crate::views::vault::clear_preview();
+        crate::views::vault::clear_rows_cache();
         crate::views::modals_kdbx::clear_on_lock();
         crate::views::settings_gpg::clear_on_lock();
         crate::views::settings_pass_import::clear_on_lock();
@@ -126,6 +127,7 @@ impl KeyVaultApp {
         self.lock_epoch += 1;
         self.clear_clipboard_now();
         self.refresh_tray();
+        keyvault_core::crypto::trim_heap();
     }
 
     /// 迟到的云端完成消息是否应被忽略（Wave 8 P0-9）。

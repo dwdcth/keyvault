@@ -139,8 +139,9 @@ fn drain_outcomes(app: &mut KeyVaultApp, st: &mut CryptoState) {
             CryptoOutcome::Rekeyed { epoch, result } => {
                 if epoch != app.lock_epoch || app.locked { continue; }
                 match result {
-                    Ok((vf, key)) if vf.path == app.vault_path => {
+                    Ok((mut vf, key)) if vf.path == app.vault_path => {
                         let desc = format!("{} · {}", vf.cipher.display_name(), kdf_tier_name(&vf.kdf));
+                        vf.drop_ciphertext();
                         app.vault_file = Some(vf);
                         app.cached_master_key = Some(key);
                         app.toast_ok("保险库已重新加密", desc);
