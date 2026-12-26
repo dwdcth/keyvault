@@ -31,6 +31,7 @@ mod ssh_agent_ui;
 mod theme;
 mod toast_state;
 mod views;
+mod webauthn_2fa;
 mod window_privacy;
 #[cfg(test)]
 mod visual_tests;

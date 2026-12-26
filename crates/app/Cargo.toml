@@ -9,6 +9,11 @@ publish.workspace = true
 name = "keyvault-app"
 path = "src/main.rs"
 
+[features]
+default = []
+# 可选 Linux 原生 CTAP2/libfido2 接入边界（默认关闭，零额外依赖）。
+ctap2-native = []
+
 [dependencies]
 keyvault-core = { path = "../core" }
 keyvault-browser-bridge = { path = "../browser-bridge" }

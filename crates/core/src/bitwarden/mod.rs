@@ -43,6 +43,7 @@ pub use auth_requests::{
 };
 pub use client::{
     BitwardenClient, LoginSecrets, TwoFactorCallback, TwoFactorPrompt, TwoFactorProvider,
+    TwoFactorSubmission,
 };
 pub use client_extra::encode_fido2_credentials;
 pub use send_extra::{

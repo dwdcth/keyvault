@@ -681,7 +681,7 @@ fn render_lock_after_reboot(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 硬件密钥信息卡（YubiKey trait 边界说明，Wave 3 无交互）。
+/// 硬件密钥信息卡（YubiKey OTP / FIDO2 WebAuthn 2FA / KDBX Challenge-Response 边界）。
 fn render_hardware(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let _ = app;
     let t = ui.theme();
@@ -689,16 +689,17 @@ fn render_hardware(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         ui.heading("硬件密钥");
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("YubiKey Challenge-Response").text_sm().muted();
-            ui.badge("接口就绪 · 待硬件接入").tone(Tone::Neutral);
+            ui.text("YubiKey OTP & FIDO2 / WebAuthn 2FA").text_sm().muted();
+            ui.badge("已支持（浏览器连接器）").success();
         });
-        ui.text(
-            "核心已提供统一 Challenge-Response trait（含离线 mock），\
-             真实硬件适配（keepass challenge_response / USB HID）在后续版本接入，\
-             届时 .kdbx 导入可选用质询响应凭据。",
-        )
-        .text_sm()
-        .muted();
+        ui.text(crate::webauthn_2fa::platform_capability_summary()).text_sm().muted();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("KDBX Challenge-Response").text_sm().muted();
+            ui.badge("接口就绪").tone(Tone::Neutral);
+        });
+        ui.text("离线质询响应 trait 已就绪；Linux 可选 ctap2-native 边界（默认零额外依赖）。")
+            .text_sm()
+            .muted();
     });
 }
 

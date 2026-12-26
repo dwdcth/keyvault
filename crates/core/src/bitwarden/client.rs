@@ -40,13 +40,17 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 
 // ===== 两步验证回调契约 =====
 
-/// 两步验证提供方（官方 API 数值：`0` = Authenticator、`1` = Email）。
+/// 两步验证提供方（官方 API 数值：`0` Authenticator / `1` Email / `3` YubiKeyOtp / `7` WebAuthn）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TwoFactorProvider {
     /// TOTP 认证器 App。
     Authenticator,
     /// 邮箱验证码。
     Email,
+    /// YubiKey OTP（USB HID 键盘直出）。
+    YubiKeyOtp,
+    /// FIDO2 / WebAuthn 安全密钥或跨设备手机通行密钥（caBLEv2）。
+    WebAuthn,
 }
 
 impl TwoFactorProvider {
@@ -55,32 +59,70 @@ impl TwoFactorProvider {
         match self {
             Self::Authenticator => 0,
             Self::Email => 1,
+            Self::YubiKeyOtp => 3,
+            Self::WebAuthn => 7,
         }
     }
 
-    /// 从官方 API 数值解析（`0` / `1` 之外 → `None`）。
+    /// 从官方 API 数值解析（支持 `0` / `1` / `3` / `7`）。
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Authenticator),
             1 => Some(Self::Email),
+            3 => Some(Self::YubiKeyOtp),
+            7 => Some(Self::WebAuthn),
             _ => None,
+        }
+    }
+
+    /// 中文显示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Authenticator => "验证器",
+            Self::Email => "邮箱",
+            Self::YubiKeyOtp => "YubiKey OTP",
+            Self::WebAuthn => "安全密钥 / 手机",
         }
     }
 }
 
-/// 两步验证提示（回调入参：该用哪种提供方、验证码发往哪个邮箱）。
+/// 两步验证提交载荷（允许回调从服务端提供的列表中切换提供方）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TwoFactorPrompt {
-    /// 要求的两步验证提供方。
+pub struct TwoFactorSubmission {
+    /// 实际使用的两步验证提供方。
     pub provider: TwoFactorProvider,
-    /// 邮箱提示（验证码接收邮箱）。
-    pub email_hint: Option<String>,
+    /// 验证码、YubiKey OTP 或 WebAuthn 断言 JSON 字符串。
+    pub token: String,
 }
 
-/// 两步验证回调：UI 层向用户索要验证码（弹窗 / 等待输入）。
+/// 两步验证提示（回调入参：默认提供方、全部可选提供方、邮箱提示与 WebAuthn 挑战）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoFactorPrompt {
+    /// 默认推荐的两步验证提供方（优先级：Authenticator > YubiKeyOtp > WebAuthn > Email）。
+    pub provider: TwoFactorProvider,
+    /// 服务端提供的全部受支持提供方（去重，按优先级排列）。
+    pub available_providers: Vec<TwoFactorProvider>,
+    /// 邮箱提示（优先取 `TwoFactorProviders2["1"]["Email"]`，回退登录邮箱）。
+    pub email_hint: Option<String>,
+    /// WebAuthn 挑战载荷（来自 `TwoFactorProviders2["7"]`）。
+    pub webauthn_challenge: Option<serde_json::Value>,
+}
+
+/// 两步验证回调：UI 层向用户索要验证码或安全密钥断言（弹窗 / 等待输入）。
 pub trait TwoFactorCallback {
     /// 返回用户输入的验证码（取消 / 失败 → `Err`）。
     fn obtain(&self, prompt: &TwoFactorPrompt) -> Result<String, CoreError>;
+
+    /// 返回实际选择的提供方与凭据载荷（默认沿用 `prompt.provider` + `obtain`）。
+    fn obtain_submission(
+        &self,
+        prompt: &TwoFactorPrompt,
+    ) -> Result<TwoFactorSubmission, CoreError> {
+        Ok(TwoFactorSubmission {
+            provider: prompt.provider,
+            token: self.obtain(prompt)?,
+        })
+    }
 }
 
 // ===== 登录载荷 =====
@@ -337,16 +379,26 @@ impl BitwardenClient {
             // 可能是 2FA 要求（也可能只是密码错误，交由下方统一报错）。
             let body = response.text().map_err(io_err)?;
             let Some(prompt) = parse_two_factor_prompt(&body, email) else {
-                // 非 2FA 的 400（用户名 / 密码错误等）：带响应体报出。
+                if has_unsupported_two_factor(&body) {
+                    return Err(CoreError::Other(
+                        "账户仅启用了暂不支持的两步验证方式（如 Duo），请在网页端启用验证器 / 邮箱 / YubiKey OTP / WebAuthn".into(),
+                    ));
+                }
                 let head: String = body.chars().take(200).collect();
                 return Err(CoreError::Other(format!("Bitwarden 登录失败: HTTP 400: {head}")));
             };
             let callback = two_factor.ok_or_else(|| {
                 CoreError::Other("Bitwarden 账户需要两步验证，但未提供两步验证回调".into())
             })?;
-            let code = callback.obtain(&prompt)?;
-            form.push(("twoFactorToken", code));
-            form.push(("twoFactorProvider", prompt.provider.as_u8().to_string()));
+            let sub = callback.obtain_submission(&prompt)?;
+            if !prompt.available_providers.contains(&sub.provider) {
+                return Err(CoreError::Other(format!(
+                    "所选两步验证方式（{}）不在服务端支持列表内",
+                    sub.provider.label()
+                )));
+            }
+            form.push(("twoFactorToken", sub.token));
+            form.push(("twoFactorProvider", sub.provider.as_u8().to_string()));
             response = self
                 .http
                 .post(&url)
@@ -357,10 +409,12 @@ impl BitwardenClient {
             if response.status().as_u16() == 400 {
                 let retry_body = response.text().map_err(io_err)?;
                 if parse_two_factor_prompt(&retry_body, email).is_some() {
-                    // 带码重试仍是 2FA 要求 → 验证码错误。
-                    return Err(CoreError::Other("Bitwarden 两步验证码不正确".into()));
+                    let detail = extract_error_detail(&retry_body);
+                    return match detail {
+                        Some(msg) => Err(CoreError::Other(format!("Bitwarden 两步验证码不正确：{msg}"))),
+                        None => Err(CoreError::Other("Bitwarden 两步验证码不正确".into())),
+                    };
                 }
-                // 带 2FA 的重试仍失败（其他 400）：带响应体报出。
                 let head: String = retry_body.chars().take(200).collect();
                 return Err(CoreError::Other(format!("Bitwarden 登录失败: HTTP 400: {head}")));
             }
@@ -639,42 +693,92 @@ fn auth_email_header(email: &str) -> String {
         .encode(email.trim().to_ascii_lowercase().as_bytes())
 }
 
-/// 解析 2FA 提示：响应体 JSON 含 `TwoFactorProviders`（数组或对象键）且非空。
-///
-/// 提供方选择：优先 Authenticator（0），其次 Email（1），其他忽略；
-/// `email_hint` 用登录邮箱兜底（验证码接收邮箱）。
-fn parse_two_factor_prompt(body: &str, email: &str) -> Option<TwoFactorPrompt> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let providers = value.get("TwoFactorProviders")?;
-    let mut nums: Vec<u8> = Vec::new();
+fn extract_provider_nums(value: &serde_json::Value) -> Vec<u8> {
+    let Some(providers) = value.get("TwoFactorProviders") else {
+        return Vec::new();
+    };
+    let mut nums = Vec::new();
     match providers {
         serde_json::Value::Array(items) => {
             for item in items {
-                if let Some(num) = item.as_u64()
-                    && num <= u64::from(u8::MAX)
-                {
+                if let Some(num) = item.as_u64() && num <= u64::from(u8::MAX) {
                     nums.push(num as u8);
+                } else if let Some(s) = item.as_str() && let Ok(num) = s.trim().parse::<u8>() {
+                    nums.push(num);
                 }
             }
         }
         serde_json::Value::Object(map) => {
             for key in map.keys() {
-                if let Ok(num) = key.parse::<u8>() {
+                if let Ok(num) = key.trim().parse::<u8>() {
+                    nums.push(num);
+                }
+            }
+        }
+        serde_json::Value::String(s) => {
+            for part in s.split(',') {
+                if let Ok(num) = part.trim().parse::<u8>() {
                     nums.push(num);
                 }
             }
         }
         _ => {}
     }
-    let provider = if nums.contains(&TwoFactorProvider::Authenticator.as_u8()) {
-        TwoFactorProvider::Authenticator
-    } else if nums.contains(&TwoFactorProvider::Email.as_u8()) {
-        TwoFactorProvider::Email
-    } else {
-        // 非官方提供方（Duo 等）：本客户端不支持。
-        return None;
-    };
-    Some(TwoFactorPrompt { provider, email_hint: Some(email.to_owned()) })
+    nums
+}
+
+fn has_unsupported_two_factor(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| !extract_provider_nums(&v).is_empty())
+}
+
+fn extract_error_detail(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    v.get("error_description")
+        .or_else(|| v.get("ErrorModel").and_then(|m| m.get("Message")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect())
+}
+
+/// 解析 2FA 提示：解析 `TwoFactorProviders`（数组/对象键/逗号串）与 `TwoFactorProviders2`。
+///
+/// 优先级：Authenticator(0) > YubiKeyOtp(3) > WebAuthn(7) > Email(1)。
+fn parse_two_factor_prompt(body: &str, email: &str) -> Option<TwoFactorPrompt> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let nums = extract_provider_nums(&value);
+    let priority = [
+        TwoFactorProvider::Authenticator,
+        TwoFactorProvider::YubiKeyOtp,
+        TwoFactorProvider::WebAuthn,
+        TwoFactorProvider::Email,
+    ];
+    let available_providers: Vec<TwoFactorProvider> = priority
+        .into_iter()
+        .filter(|p| nums.contains(&p.as_u8()))
+        .collect();
+    let provider = *available_providers.first()?;
+    let p2 = value.get("TwoFactorProviders2").and_then(serde_json::Value::as_object);
+    let email_hint = p2
+        .and_then(|m| m.get("1"))
+        .and_then(|v| v.get("Email").or_else(|| v.get("email")))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| Some(email.to_owned()));
+    let webauthn_challenge = p2.and_then(|m| m.get("7")).and_then(|raw| match raw {
+        serde_json::Value::Object(_) => Some(raw.clone()),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
+        _ => None,
+    });
+    Some(TwoFactorPrompt {
+        provider,
+        available_providers,
+        email_hint,
+        webauthn_challenge,
+    })
 }
 
 /// 条目 → 写回载荷的构造在 `client_extra.rs`（Wave 10：card / identity /
@@ -685,9 +789,11 @@ fn parse_two_factor_prompt(body: &str, email: &str) -> Option<TwoFactorPrompt> {
 #[cfg(test)]
 use super::client_extra::cipher_request_payload;
 
-// 内联测试整体拆分至独立文件（Wave 8 行数红线；`#[path]` 挂载为
-// `bitwarden::client::tests`，`use super::*` 语义不变）。
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "webauthn_2fa_tests.rs"]
+mod webauthn_2fa_tests;
 

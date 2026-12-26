@@ -427,7 +427,7 @@ pub(crate) fn open_url(app: &mut KeyVaultApp, url: &str) {
 /// 外部 URL 安全校验（红线）：优先 `url::Url::parse` 解析，要求 scheme 为
 /// `http` / `https` 且 host 非空、不以 `-` 开头；同时拒绝控制字符与空白
 /// （防 `file://` / `javascript:` 与命令行参数注入；解析失败即拒绝）。
-fn is_safe_external_url(raw: &str) -> bool {
+pub(crate) fn is_safe_external_url(raw: &str) -> bool {
     if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
@@ -453,20 +453,20 @@ fn spawn_browser(app: &KeyVaultApp, url: &str) -> std::io::Result<()> {
 /// 平台默认打开器（校验已由调用方完成）。
 /// 按平台拉起系统默认浏览器（校验已由调用方完成）。
 #[cfg(target_os = "linux")]
-fn spawn_browser_default(url: &str) -> std::io::Result<()> {
+pub(crate) fn spawn_browser_default(url: &str) -> std::io::Result<()> {
     std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
 }
 
 /// 按平台拉起系统默认浏览器（校验已由调用方完成）。
 #[cfg(target_os = "macos")]
-fn spawn_browser_default(url: &str) -> std::io::Result<()> {
+pub(crate) fn spawn_browser_default(url: &str) -> std::io::Result<()> {
     std::process::Command::new("open").arg(url).spawn().map(|_| ())
 }
 
 /// 按平台拉起系统默认浏览器（不经 `cmd.exe` shell 解析：查询串中的
 /// `&` / `|` / `%` 等元字符不会被二次解释，防命令注入）。
 #[cfg(target_os = "windows")]
-fn spawn_browser_default(url: &str) -> std::io::Result<()> {
+pub(crate) fn spawn_browser_default(url: &str) -> std::io::Result<()> {
     std::process::Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn()
@@ -475,7 +475,7 @@ fn spawn_browser_default(url: &str) -> std::io::Result<()> {
 
 /// 其余平台占位（保持跨目标可编译）。
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn spawn_browser_default(_url: &str) -> std::io::Result<()> {
+pub(crate) fn spawn_browser_default(_url: &str) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Other,
         "当前平台未实现外部打开",

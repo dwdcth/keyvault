@@ -15,18 +15,21 @@
 //!
 //! - 唤醒走 `cpui::Ui::waker()` 的跨线程 [`cpui::Waker`]（Send + Sync，
 //!   官方即为此用法设计）——**不新增 AppMsg 变体**，`app_run.rs` 零改动；
-//! - P0-1 范围：TOTP（Authenticator）与 Email 验证码 + 重发邮件；
-//!   **YubiKey OTP（HID）与 FIDO2 2FA 明确延期**（不引 `nusb`，见 spec 红线）；
+//! - P0-1 / Phase 4 范围：TOTP（Authenticator）、Email（含重发）、
+//!   YubiKey OTP（USB HID 键盘直出，`type=3`）与 FIDO2 / WebAuthn
+//!   （`type=7`，浏览器连接器支持 USB 安全密钥、本机生物识别及手机扫码
+//!   `caBLEv2`，并保留手动粘贴断言 JSON 兜底）；
 //! - 回调由 `accounts::sync_worker_body` 接入（不再硬传 `None`）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpui::{IconName, Ui};
 use keyvault_core::bitwarden::{
     BitwardenClient, PreloginResponse, TwoFactorCallback, TwoFactorPrompt, TwoFactorProvider,
+    TwoFactorSubmission,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -78,17 +81,28 @@ struct PendingTwoFactor {
     id: u64,
     prompt: TwoFactorPrompt,
     reply: mpsc::Sender<TwoFactorReply>,
+    webauthn_cancel: Arc<AtomicBool>,
+    webauthn_busy: bool,
+    /// 当前弹窗输入草稿（模块级 Zeroizing 托管，锁定 clear_on_lock 立即擦除）。
+    draft_code: Zeroizing<String>,
 }
 
 static PENDING: Mutex<Option<PendingTwoFactor>> = Mutex::new(None);
 
-/// UI → worker 的回复（验证码 / 重发邮件 / 取消）。
+/// UI → worker 的回复（提交凭据 / 重发邮件 / 启动 WebAuthn / 取消）。
 #[derive(Debug)]
 pub enum TwoFactorReply {
-    /// 用户提交的验证码。
-    Code(String),
+    /// 用户提交指定提供方的验证码 / YubiKey OTP / WebAuthn 断言 JSON。
+    Submit {
+        /// 实际使用的提供方。
+        provider: TwoFactorProvider,
+        /// 凭据载荷。
+        token: String,
+    },
     /// 重发验证码邮件（仅 Email 提供方）。
     ResendEmail,
+    /// 启动浏览器连接器执行 FIDO2 / WebAuthn 验证（支持 USB 安全密钥与手机扫码 caBLEv2）。
+    StartWebAuthn,
     /// 用户取消。
     Cancel,
 }
@@ -100,7 +114,23 @@ fn wake_ui() {
     }
 }
 
-/// 写反馈行并唤醒（重发结果展示）。
+/// 仅当 `PENDING` 当前仍为 `id` 时写反馈行并唤醒（防止旧 worker 污染新弹窗）。
+fn set_status_for(id: u64, text: String, is_error: bool) {
+    let updated = {
+        let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.as_ref().is_some_and(|p| p.id == id) {
+            *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(StatusLine { text, is_error });
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        wake_ui();
+    }
+}
+
+#[cfg(test)]
 fn set_status(text: String, is_error: bool) {
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(StatusLine { text, is_error });
     wake_ui();
@@ -135,28 +165,77 @@ impl UiTwoFactorCallback {
         }
     }
 
-    /// 带自定义超时的取码主体（测试可注入短超时）。
-    fn obtain_with_timeout(
+    /// 带自定义超时的取码主体（测试可注入短超时），返回 `(provider, token)`。
+    fn obtain_submission_with_timeout(
         &self,
         prompt: &TwoFactorPrompt,
         timeout: Duration,
-    ) -> Result<String, keyvault_core::CoreError> {
+    ) -> Result<TwoFactorSubmission, keyvault_core::CoreError> {
         let (reply_tx, reply_rx) = mpsc::channel::<TwoFactorReply>();
+        let (wa_tx, wa_rx) = mpsc::channel::<Result<String, crate::webauthn_2fa::WebAuthn2faError>>();
+        let webauthn_cancel = Arc::new(AtomicBool::new(false));
         let my_id = next_request_id();
         {
             let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            // 新提示覆盖旧槽（sync_busy 门控下不应并发；防御性清理）。
+            if let Some(old) = pending.as_ref() {
+                old.webauthn_cancel.store(true, Ordering::Release);
+            }
             *pending = Some(PendingTwoFactor {
                 id: my_id,
                 prompt: prompt.clone(),
                 reply: reply_tx,
+                webauthn_cancel: Arc::clone(&webauthn_cancel),
+                webauthn_busy: false,
+                draft_code: Zeroizing::new(String::new()),
             });
             *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         wake_ui();
+        let deadline = Instant::now() + timeout;
+        let mut wa_started = false;
         let result = loop {
-            match reply_rx.recv_timeout(timeout) {
-                Ok(TwoFactorReply::Code(code)) => break Ok(code),
+            if wa_started {
+                match wa_rx.try_recv() {
+                    Ok(wa_res) => {
+                        wa_started = false;
+                        set_webauthn_busy(my_id, false);
+                        match wa_res {
+                            Ok(token) => {
+                                break Ok(TwoFactorSubmission {
+                                    provider: TwoFactorProvider::WebAuthn,
+                                    token,
+                                });
+                            }
+                            Err(crate::webauthn_2fa::WebAuthn2faError::Cancelled) => {
+                                set_status_for(my_id, "已取消安全密钥验证，可重试或改用其他方式。".to_owned(), false);
+                            }
+                            Err(err) => {
+                                set_status_for(my_id, format!("{err}（也可手动粘贴断言 JSON）"), true);
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        wa_started = false;
+                        set_webauthn_busy(my_id, false);
+                        set_status_for(my_id, "WebAuthn 后台线程异常退出，请重试或手动粘贴断言 JSON。".to_owned(), true);
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err("两步验证输入超时".to_owned());
+            }
+            let wait = if wa_started {
+                remaining.min(Duration::from_millis(50))
+            } else {
+                remaining
+            };
+            match reply_rx.recv_timeout(wait) {
+                Ok(TwoFactorReply::Submit { provider, token }) => {
+                    webauthn_cancel.store(true, Ordering::Release);
+                    break Ok(TwoFactorSubmission { provider, token });
+                }
                 Ok(TwoFactorReply::ResendEmail) => {
                     let outcome = BitwardenClient::new(&self.base_url)
                         .and_then(|client| {
@@ -168,33 +247,86 @@ impl UiTwoFactorCallback {
                         })
                         .map_err(|e| e.to_string());
                     match outcome {
-                        Ok(()) => set_status(
+                        Ok(()) => set_status_for(
+                            my_id,
                             format!("验证码邮件已重发至 {}", prompt.email_hint.as_deref().unwrap_or(&self.email)),
                             false,
                         ),
-                        Err(text) => set_status(format!("重发失败：{text}"), true),
+                        Err(text) => set_status_for(my_id, format!("重发失败：{text}"), true),
                     }
                 }
-                Ok(TwoFactorReply::Cancel) => break Err("用户取消了两步验证".to_owned()),
+                Ok(TwoFactorReply::StartWebAuthn) => {
+                    if wa_started {
+                        continue;
+                    }
+                    let Some(challenge) = prompt.webauthn_challenge.clone() else {
+                        set_status_for(my_id, "服务端未返回 WebAuthn 挑战参数，请改用其他验证方式。".to_owned(), true);
+                        continue;
+                    };
+                    webauthn_cancel.store(false, Ordering::Release);
+                    wa_started = true;
+                    set_webauthn_busy(my_id, true);
+                    set_status_for(my_id, "已在浏览器打开验证页，请使用安全密钥、生物识别或手机扫码完成验证…".to_owned(), false);
+                    let req = crate::webauthn_2fa::WebAuthn2faRequest {
+                        base_url: self.base_url.clone(),
+                        challenge,
+                        timeout: remaining.min(Duration::from_secs(120)),
+                    };
+                    let cancel_bg = Arc::clone(&webauthn_cancel);
+                    let tx_bg = wa_tx.clone();
+                    if std::thread::Builder::new()
+                        .name("keyvault-webauthn-2fa".to_owned())
+                        .spawn(move || {
+                            let _ = tx_bg.send(crate::webauthn_2fa::obtain_assertion(&req, &cancel_bg));
+                        })
+                        .is_err()
+                    {
+                        wa_started = false;
+                        set_webauthn_busy(my_id, false);
+                        set_status_for(my_id, "启动 WebAuthn 线程失败，请重试或手动粘贴断言 JSON。".to_owned(), true);
+                    }
+                }
+                Ok(TwoFactorReply::Cancel) => {
+                    webauthn_cancel.store(true, Ordering::Release);
+                    break Err("用户取消了两步验证".to_owned());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break Err("两步验证输入超时".to_owned())
+                    if !wa_started {
+                        break Err("两步验证输入超时".to_owned());
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err("两步验证弹窗已关闭".to_owned())
+                    webauthn_cancel.store(true, Ordering::Release);
+                    break Err("两步验证弹窗已关闭".to_owned());
                 }
             }
         };
-        // 收尾：仅清理**自身**请求的槽位（P1-8：迟到收尾不得误清覆盖上来的
-        // 新请求）+ 唤醒（弹窗据此收起）。
+        webauthn_cancel.store(true, Ordering::Release);
         clear_pending_if(my_id);
         wake_ui();
         result.map_err(keyvault_core::CoreError::Other)
     }
 }
 
+fn set_webauthn_busy(id: u64, busy: bool) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = pending.as_mut() && p.id == id {
+        p.webauthn_busy = busy;
+    }
+    drop(pending);
+    wake_ui();
+}
+
 impl TwoFactorCallback for UiTwoFactorCallback {
     fn obtain(&self, prompt: &TwoFactorPrompt) -> Result<String, keyvault_core::CoreError> {
-        self.obtain_with_timeout(prompt, PROMPT_TIMEOUT)
+        self.obtain_submission_with_timeout(prompt, PROMPT_TIMEOUT).map(|s| s.token)
+    }
+
+    fn obtain_submission(
+        &self,
+        prompt: &TwoFactorPrompt,
+    ) -> Result<TwoFactorSubmission, keyvault_core::CoreError> {
+        self.obtain_submission_with_timeout(prompt, PROMPT_TIMEOUT)
     }
 }
 
@@ -215,9 +347,10 @@ pub fn pending_prompt() -> Option<(TwoFactorProvider, Option<String>)> {
 pub fn clear_on_lock() {
     let cancelled = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        pending
-            .take()
-            .map(|p| p.reply.send(TwoFactorReply::Cancel).is_ok())
+        pending.take().map(|p| {
+            p.webauthn_cancel.store(true, Ordering::Release);
+            p.reply.send(TwoFactorReply::Cancel).is_ok()
+        })
     };
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *WAKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -242,7 +375,7 @@ pub fn render(ui: &mut Ui<'_>) {
     // WAKER 每帧刷新（Arc 克隆，开销可忽略）。
     *WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ui.waker());
 
-    let pending: Option<(u64, TwoFactorProvider, Option<String>)> = PENDING
+    let pending = PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -250,15 +383,20 @@ pub fn render(ui: &mut Ui<'_>) {
             (
                 pending.id,
                 pending.prompt.provider,
+                pending.prompt.available_providers.clone(),
                 pending.prompt.email_hint.clone(),
+                pending.prompt.webauthn_challenge.is_some(),
+                pending.webauthn_busy,
+                pending.draft_code.clone(),
             )
         });
-    let Some((pending_id, provider, email_hint)) = pending else {
-        // 无待决：收起弹窗并清反馈（worker 已返回 / 超时 / 已提交）。
+    let Some((pending_id, default_provider, available, email_hint, has_wa_challenge, wa_busy, mut code)) =
+        pending
+    else {
         if ui.is_dialog_open("bw_2fa") {
             ui.close_dialog("bw_2fa");
         }
-        clear_code_draft(ui);
+        ui.local_mut("bw_2fa_provider", || (0u64, 0u8), |s| *s = (0, 0));
         *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     };
@@ -266,12 +404,29 @@ pub fn render(ui: &mut Ui<'_>) {
         ui.open_dialog("bw_2fa");
     }
 
-    let mut code = ui.local("bw_2fa_code", String::new);
+    let mut active_provider = ui.local_mut("bw_2fa_provider", || (0u64, default_provider.as_u8()), |s| {
+        if s.0 != pending_id {
+            *s = (pending_id, default_provider.as_u8());
+        }
+        TwoFactorProvider::from_u8(s.1).unwrap_or(default_provider)
+    });
+    if !available.is_empty() && !available.contains(&active_provider) {
+        active_provider = default_provider;
+    }
+    let prev_provider = active_provider;
     let mut submitted = false;
     let mut cancelled = false;
     let mut resend = false;
+    let mut start_webauthn = false;
     ui.dialog("bw_2fa").title("两步验证").children(|ui| {
-        match provider {
+        if available.len() > 1 {
+            ui.segmented(&mut active_provider).children(|group| {
+                for &p in &available {
+                    group.item(p, p.label());
+                }
+            });
+        }
+        match active_provider {
             TwoFactorProvider::Authenticator => {
                 ui.text("该账户已启用两步验证，请输入验证器 App 中的动态验证码。")
                     .text_sm()
@@ -283,8 +438,37 @@ pub fn render(ui: &mut Ui<'_>) {
                     .text_sm()
                     .muted();
             }
+            TwoFactorProvider::YubiKeyOtp => {
+                ui.text("请插入 YubiKey 并轻触按键，OTP（USB HID 键盘直出）将自动输入并提交。")
+                    .text_sm()
+                    .muted();
+            }
+            TwoFactorProvider::WebAuthn => {
+                ui.text("支持 USB 安全密钥、本机生物识别以及手机扫码跨设备通行密钥（caBLEv2）。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if wa_busy {
+                        ui.spinner();
+                    }
+                    let btn_label = if wa_busy {
+                        "等待浏览器完成验证…"
+                    } else {
+                        "在浏览器中验证（安全密钥 / 手机扫码）"
+                    };
+                    if ui
+                        .button(btn_label)
+                        .primary()
+                        .small()
+                        .icon(IconName::ShieldCheck)
+                        .disabled(wa_busy || !has_wa_challenge)
+                        .clicked()
+                    {
+                        start_webauthn = true;
+                    }
+                });
+            }
         }
-        // worker 反馈行（重发结果）。
         let status = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(status) = status {
             if status.is_error {
@@ -293,73 +477,70 @@ pub fn render(ui: &mut Ui<'_>) {
                 ui.alert(&status.text).primary();
             }
         }
+        let placeholder = match active_provider {
+            TwoFactorProvider::Authenticator | TwoFactorProvider::Email => "6 位验证码",
+            TwoFactorProvider::YubiKeyOtp => "轻触 YubiKey 自动填入 OTP（Enter 提交）",
+            TwoFactorProvider::WebAuthn => "或手动粘贴 WebAuthn 断言 JSON",
+        };
         let response = ui
             .text_input(&mut code)
-            .placeholder("6 位验证码")
+            .placeholder(placeholder)
             .w_fill()
             .autofocus()
             .response();
         submitted = response.submitted();
-        let is_email = provider == TwoFactorProvider::Email;
+        let is_email = active_provider == TwoFactorProvider::Email;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
             if is_email
-                && ui
-                    .button("重发邮件")
-                    .outline()
-                    .small()
-                    .icon(IconName::Mail)
-                    .clicked()
+                && ui.button("重发邮件").outline().small().icon(IconName::Mail).clicked()
             {
                 resend = true;
             }
             if ui.button("取消").outline().small().clicked() {
                 cancelled = true;
             }
-            if ui
-                .button("验证")
-                .primary()
-                .small()
-                .disabled(code.trim().is_empty())
-                .clicked()
-            {
+            if ui.button("验证").primary().small().disabled(code.trim().is_empty()).clicked() {
                 submitted = true;
             }
         });
     });
 
+    // 切换提供方时清空草稿，避免 WebAuthn JSON 残留拼进 YubiKey HID 输入。
+    if active_provider != prev_provider {
+        code.zeroize();
+    }
+    ui.local_mut("bw_2fa_provider", || (0u64, 0u8), |s| *s = (pending_id, active_provider.as_u8()));
     let send_reply = |reply: TwoFactorReply| {
-        if let Some(pending) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(pending) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && pending.id == pending_id
+        {
             let _ = pending.reply.send(reply);
         }
     };
     if resend {
         send_reply(TwoFactorReply::ResendEmail);
     }
+    if start_webauthn {
+        send_reply(TwoFactorReply::StartWebAuthn);
+    }
     if cancelled || ui.dialog_dismissed("bw_2fa") {
         send_reply(TwoFactorReply::Cancel);
-        // P1-8：只清理本帧渲染的那个请求（期间被新请求覆盖时不误清）。
         clear_pending_if(pending_id);
-        clear_code_draft(ui);
+        code.zeroize();
         ui.close_dialog("bw_2fa");
     } else if submitted && !code.trim().is_empty() {
-        // 不 take：code 归还 else 分支的 local_mut 回写路径；提交即整体
-        // 清草稿（clear_code_draft）+ 关弹窗，输入不会残留。
-        send_reply(TwoFactorReply::Code(code.trim().to_owned()));
-        // 提交后清槽（worker 返回时不再需要 UI）。
+        send_reply(TwoFactorReply::Submit {
+            provider: active_provider,
+            token: code.trim().to_owned(),
+        });
         clear_pending_if(pending_id);
-        clear_code_draft(ui);
+        code.zeroize();
         ui.close_dialog("bw_2fa");
-    } else {
-        ui.local_mut("bw_2fa_code", String::new, |stored| *stored = code);
+    } else if let Some(pending) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && pending.id == pending_id
+    {
+        pending.draft_code = code;
     }
-}
-
-/// 清空验证码草稿（提交 / 取消 / 收起时）。
-fn clear_code_draft(ui: &mut Ui<'_>) {
-    ui.local_mut("bw_2fa_code", String::new, |stored| {
-        stored.zeroize();
-        *stored = String::new();
-    });
 }
 
 // ===== 内联测试（线程协议：不走 UI，直接驱动回调） =====
@@ -405,7 +586,9 @@ mod tests {
     fn prompt(provider: TwoFactorProvider) -> TwoFactorPrompt {
         TwoFactorPrompt {
             provider,
+            available_providers: vec![provider],
             email_hint: Some("alice@example.com".to_owned()),
+            webauthn_challenge: None,
         }
     }
 
@@ -426,16 +609,20 @@ mod tests {
         let _iso = isolate();
         let callback = callback("http://127.0.0.1:1");
         let handle = std::thread::spawn(move || {
-            callback.obtain_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_secs(5))
+            callback.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_secs(5))
         });
         let reply = wait_pending();
         assert_eq!(
             pending_prompt(),
             Some((TwoFactorProvider::Authenticator, Some("alice@example.com".to_owned())))
         );
-        reply.send(TwoFactorReply::Code("654321".to_owned())).expect("发送失败");
-        let code = handle.join().expect("join 失败").expect("应返回验证码");
-        assert_eq!(code, "654321");
+        reply.send(TwoFactorReply::Submit {
+            provider: TwoFactorProvider::Authenticator,
+            token: "654321".to_owned(),
+        }).expect("发送失败");
+        let sub = handle.join().expect("join 失败").expect("应返回验证码");
+        assert_eq!(sub.provider, TwoFactorProvider::Authenticator);
+        assert_eq!(sub.token, "654321");
         assert!(pending_prompt().is_none(), "返回后 PENDING 应清空");
     }
 
@@ -443,18 +630,16 @@ mod tests {
     fn obtain_cancel_and_timeout_paths() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _iso = isolate();
-        // 取消。
         let cb1 = callback("http://127.0.0.1:1");
         let handle = std::thread::spawn(move || {
-            cb1.obtain_with_timeout(&prompt(TwoFactorProvider::Email), Duration::from_secs(5))
+            cb1.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Email), Duration::from_secs(5))
         });
         wait_pending().send(TwoFactorReply::Cancel).expect("发送失败");
         let err = handle.join().expect("join 失败").unwrap_err();
         assert!(err.to_string().contains("取消"), "实际: {err:?}");
-        // 超时。
         let cb2 = callback("http://127.0.0.1:1");
         let handle = std::thread::spawn(move || {
-            cb2.obtain_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_millis(80))
+            cb2.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_millis(80))
         });
         let err = handle.join().expect("join 失败").unwrap_err();
         assert!(err.to_string().contains("超时"), "实际: {err:?}");
@@ -492,11 +677,10 @@ mod tests {
         });
         let callback = callback(&format!("http://127.0.0.1:{port}"));
         let handle = std::thread::spawn(move || {
-            callback.obtain_with_timeout(&prompt(TwoFactorProvider::Email), Duration::from_secs(5))
+            callback.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Email), Duration::from_secs(5))
         });
         let reply = wait_pending();
         reply.send(TwoFactorReply::ResendEmail).expect("发送失败");
-        // 等反馈行出现（重发成功）。
         for _ in 0..1200 {
             if STATUS.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 break;
@@ -507,31 +691,29 @@ mod tests {
         let status = status.expect("重发后应有反馈行");
         assert!(!status.is_error, "重发应成功：{status:?}");
         assert!(status.text.contains("已重发"), "实际: {status:?}");
-        reply.send(TwoFactorReply::Code("123456".to_owned())).expect("发送失败");
-        assert_eq!(handle.join().expect("join 失败").expect("应成功"), "123456");
-        // mock 收到的请求：路径 + masterPasswordHash 非空。
+        reply.send(TwoFactorReply::Submit {
+            provider: TwoFactorProvider::Email,
+            token: "123456".to_owned(),
+        }).expect("发送失败");
+        assert_eq!(handle.join().expect("join 失败").expect("应成功").token, "123456");
         let head = server.join().expect("server join 失败");
         assert!(head.contains("/api/two-factor/send-email-login"), "请求头: {head}");
         assert!(head.contains("masterPasswordHash"), "请求体: {head}");
     }
 
-    /// P1-8 回归：迟到的旧请求收尾不得误清覆盖上来的新请求。
     #[test]
     fn stale_worker_cleanup_keeps_newer_pending() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _iso = isolate();
-        // worker A（短超时）：入槽后立刻被 worker B 覆盖。
         let cb_a = callback("http://127.0.0.1:1");
         let handle_a = std::thread::spawn(move || {
-            cb_a.obtain_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_millis(60))
+            cb_a.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_millis(60))
         });
         let _reply_a = wait_pending();
-        // worker B 覆盖同一槽（sync_busy 门控失效时的防御路径）。
         let cb_b = callback("http://127.0.0.1:1");
         let handle_b = std::thread::spawn(move || {
-            cb_b.obtain_with_timeout(&prompt(TwoFactorProvider::Email), Duration::from_secs(5))
+            cb_b.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Email), Duration::from_secs(5))
         });
-        // 等 B 的提示确实占据槽位。
         for _ in 0..1200 {
             if pending_prompt().is_some_and(|(p, _)| p == TwoFactorProvider::Email) {
                 break;
@@ -539,7 +721,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(pending_prompt().map(|(p, _)| p), Some(TwoFactorProvider::Email));
-        // A 超时收尾（旧 id）：不得清掉 B 的待决槽。
         let err_a = handle_a.join().expect("join A").unwrap_err();
         assert!(err_a.to_string().contains("超时"), "实际: {err_a:?}");
         assert_eq!(
@@ -547,14 +728,15 @@ mod tests {
             Some(TwoFactorProvider::Email),
             "旧请求收尾后新请求必须仍在"
         );
-        // B 正常完成路径不受影响。
         let reply_b = wait_pending();
-        reply_b.send(TwoFactorReply::Code("999999".to_owned())).expect("发送失败");
-        assert_eq!(handle_b.join().expect("join B").expect("应成功"), "999999");
+        reply_b.send(TwoFactorReply::Submit {
+            provider: TwoFactorProvider::Email,
+            token: "999999".to_owned(),
+        }).expect("发送失败");
+        assert_eq!(handle_b.join().expect("join B").expect("应成功").token, "999999");
         assert!(pending_prompt().is_none());
     }
 
-    /// P1-8 回归：clear_on_lock 回传 Cancel、清空 PENDING / STATUS。
     #[test]
     fn clear_on_lock_cancels_pending_and_clears_state() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -563,7 +745,7 @@ mod tests {
         assert!(STATUS.lock().unwrap_or_else(|e| e.into_inner()).is_some());
         let cb = callback("http://127.0.0.1:1");
         let handle = std::thread::spawn(move || {
-            cb.obtain_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_secs(5))
+            cb.obtain_submission_with_timeout(&prompt(TwoFactorProvider::Authenticator), Duration::from_secs(5))
         });
         let _reply = wait_pending();
         assert!(pending_prompt().is_some());
@@ -572,7 +754,30 @@ mod tests {
         assert!(STATUS.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "STATUS 已清空");
         let err = handle.join().expect("join").unwrap_err();
         assert!(err.to_string().contains("取消"), "worker 应收到 Cancel：{err:?}");
-        // 幂等：空槽再清一次不 panic。
         clear_on_lock();
+    }
+
+    #[test]
+    fn yubikey_and_webauthn_provider_switch_submit_correctly() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _iso = isolate();
+        let p = TwoFactorPrompt {
+            provider: TwoFactorProvider::YubiKeyOtp,
+            available_providers: vec![TwoFactorProvider::YubiKeyOtp, TwoFactorProvider::WebAuthn],
+            email_hint: None,
+            webauthn_challenge: Some(serde_json::json!({"challenge": "c1"})),
+        };
+        let cb = callback("http://127.0.0.1:1");
+        let handle = std::thread::spawn(move || {
+            cb.obtain_submission_with_timeout(&p, Duration::from_secs(5))
+        });
+        let reply = wait_pending();
+        reply.send(TwoFactorReply::Submit {
+            provider: TwoFactorProvider::WebAuthn,
+            token: r#"{"id":"cid","type":"public-key"}"#.to_owned(),
+        }).expect("发送失败");
+        let sub = handle.join().expect("join").expect("ok");
+        assert_eq!(sub.provider, TwoFactorProvider::WebAuthn);
+        assert!(sub.token.contains("cid"));
     }
 }
