@@ -22,14 +22,19 @@ mod bulk;
 pub(crate) mod detail;
 mod detail_fields;
 mod env_io;
+mod pagination;
 mod passkeys;
+mod row_actions;
 mod rows_cache;
 mod search_ac;
 mod vault_sort;
 mod vault_toolbar;
 
 pub(crate) use attachments::clear_preview;
+pub(crate) use row_actions::open_duplicate;
 pub(crate) use rows_cache::clear_rows_cache;
+use pagination::PageState;
+use row_actions::RowAction;
 use rows_cache::{RowView, RowsCacheKey};
 // P0-4：reprompt 门控公共辅助与延迟动作出口（模块内部定义，供
 // `modals_reprompt::execute` 与 `quick_search`（Track 3 接线）跨模块复用）。
@@ -100,9 +105,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let danger = t.danger;
 
     let kpis = kpi_snapshot(vault, app.wt_report.as_ref());
-    // 标签 / 账户下拉（local_mut 承载，不进 app.rs）。
+    // 标签 / 账户下拉与分页状态（均在 render 最外层 local_mut 承载，宽窄屏共享同槽）。
     let pickers: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    let mut page_state: PageState =
+        ui.local_mut("vault_page_state", PageState::default, |s| s.clone());
     let fav_enabled = app.cfg.display.favicon_enabled;
     let cache_key = RowsCacheKey {
         vault_rev: app.vault_rev,
@@ -202,6 +209,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             item.username.clone()
                         },
                         url: item.primary_url().unwrap_or("—").to_owned(),
+                        has_username: !item.username.is_empty(),
+                        has_password: !item.password.as_str().is_empty(),
+                        favorite: item.favorite,
+                        reprompt: item.reprompt,
                         star_color: if item.favorite { accent } else { muted_fg },
                         updated: fmt_rel_time(item.updated_at),
                         deleted: item.deleted,
@@ -223,6 +234,29 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         || pickers.totp_only
         || !pickers.wt_filter.is_empty();
     let show_trash = app.vault_show_trash;
+    // 分页签名刻意不含 `vault_rev`：编辑/收藏/恢复不会重置当前页码。
+    let filter_sig = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        app.lock_epoch.hash(&mut h);
+        app.vault_search.hash(&mut h);
+        std::mem::discriminant(&app.vault_filter_kind).hash(&mut h);
+        app.vault_favorites_only.hash(&mut h);
+        app.vault_show_trash.hash(&mut h);
+        app.vault_folder.hash(&mut h);
+        pickers.tag.hash(&mut h);
+        pickers.account.hash(&mut h);
+        pickers.passkey_only.hash(&mut h);
+        pickers.totp_only.hash(&mut h);
+        pickers.wt_filter.hash(&mut h);
+        pickers.sort_key.hash(&mut h);
+        pickers.sort_desc.hash(&mut h);
+        h.finish()
+    };
+    let page_range = pagination::reconcile(&mut page_state, rows.len(), filter_sig);
+    let page_rows: &[RowView] = &rows[page_range.clone()];
+    let page_ids: Vec<&str> = page_rows.iter().map(|r| r.id.as_str()).collect();
+    let all_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
 
     // ===== KPI 指标条 =====
     ui.row().w_fill().gap(12).children(|ui| {
@@ -287,7 +321,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     vault_toolbar::search_row(app, ui);
 
     // ===== 批量操作栏（Wave 4：选中为空时整体不渲染） =====
-    bulk::action_bar(app, ui, &mut bulk_sel);
+    bulk::action_bar(app, ui, &mut bulk_sel, &page_ids, &all_ids);
 
     // ===== 回收站模式提示 =====
     if show_trash {
@@ -342,114 +376,206 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         }
     } else if app.vault_selected.is_some() && ui.available_width() >= 1100.0 {
-        // 宽屏（≥1100px）主从横向分栏：表格在左、详情在右固定栏——详情
-        // 不再以追加卡片形式出现在折叠线以下（Wave 8 性能 / UX 优化）。
+        // 宽屏（≥1100px）主从横向分栏：表格与分页栏在左、详情在右固定栏。
         ui.row().w_fill().gap(14).children(|ui| {
-            ui.column().w_fill().children(|ui| {
-                item_table(app, ui, &rows, row_h, &mut bulk_sel)
+            ui.column().w_fill().gap(8).children(|ui| {
+                item_table(app, ui, page_rows, row_h, true, &mut bulk_sel);
+                pagination::render_bar(
+                    ui,
+                    &mut page_state,
+                    rows.len(),
+                    &page_range,
+                    &page_ids,
+                    &mut bulk_sel,
+                );
             });
             ui.column().w(430).children(|ui| detail::render(app, ui));
         });
     } else {
-        item_table(app, ui, &rows, row_h, &mut bulk_sel);
+        item_table(app, ui, page_rows, row_h, false, &mut bulk_sel);
+        pagination::render_bar(
+            ui,
+            &mut page_state,
+            rows.len(),
+            &page_range,
+            &page_ids,
+            &mut bulk_sel,
+        );
         // ===== 详情面板（窄屏：表格下方追加卡片） =====
         if app.vault_selected.is_some() {
             detail::render(app, ui);
         }
     }
 
-    // P1-7：选中集合回写——与上方读取完全同层（宽窄屏一致）。
+    // P1-7：选中集合与分页状态回写——与上方读取完全同层（宽窄屏一致）。
     ui.local_mut("vault_bulk_sel", Vec::new, |s| *s = bulk_sel);
+    ui.local_mut("vault_page_state", PageState::default, |s| *s = page_state);
 }
 
-/// 条目表格（列：多选 / 名称 / 类型 / 用户名 / URL / 收藏 / 更新）。
+/// 条目表格（全宽 8 列 / 分栏 5 列：多选 / 名称 / 类型 / 用户名 / URL / 收藏 / 更新 / 操作）。
 ///
-/// 行点击 → `pending_select` → 退出 `.show()` 后统一写回
-/// `app.vault_selected` / `app.vault_reveal_pw`；复选框 → `pending_toggle`
-/// → 退出闭包后统一写回选中集合（P1-7：`bulk_sel` 经参数传入，读写都
-/// 发生在 `vault::render` 外层作用域）。
+/// 延迟收集铁律：`.show()` 闭包内严禁 `&mut app`，所有行交互收集为
+/// [`RowAction`] 后在闭包外统一经 [`row_actions::dispatch`] 执行。
 fn item_table(
     app: &mut KeyVaultApp,
     ui: &mut Ui<'_>,
     rows: &[RowView],
     row_h: f32,
+    split_open: bool,
     bulk_sel: &mut Vec<String>,
 ) {
-    // 对齐约定：首列（多选框）与「收藏」列同为窄图标列，均 Center 居中
-    // （cell 容器 justify_center），星标图标与「收藏」表头同中线、无偏移。
-    let cols = [
-        TableColumn::new("").w(36).align(Align::Center),
+    let cols_full = [
+        TableColumn::new("").w(34).align(Align::Center),
         TableColumn::new("名称").w_fill(),
-        TableColumn::new("类型").w(96),
-        TableColumn::new("用户名").w(150),
-        TableColumn::new("URL").w(230),
-        // 列宽 56：表头「收藏」（约 28px）与 14px 星标都居中且留出节奏。
-        TableColumn::new("收藏").w(56).align(Align::Center),
-        TableColumn::new("更新").w(110),
+        TableColumn::new("类型").w(78),
+        TableColumn::new("用户名").w(136),
+        TableColumn::new("URL").w(190),
+        TableColumn::new("收藏").w(44).align(Align::Center),
+        TableColumn::new("更新").w(88),
+        TableColumn::new("操作").w(128).align(Align::Center),
     ];
-    let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 480.0);
+    let cols_split = [
+        TableColumn::new("").w(34).align(Align::Center),
+        TableColumn::new("名称").w_fill(),
+        TableColumn::new("用户名").w(116),
+        TableColumn::new("收藏").w(42).align(Align::Center),
+        TableColumn::new("操作").w(124).align(Align::Center),
+    ];
+    let cols: &[TableColumn] = if split_open { &cols_split } else { &cols_full };
+    let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 340.0);
 
-    // 延迟收集铁律：`.show()` 闭包内不触碰 `app`。
-    // 复选框状态快照（Wave 8：单次快照进 HashSet，替代逐行 contains 的
-    // O(N²) 线性查找）。
-    let selected_set: std::collections::HashSet<String> = bulk_sel.iter().cloned().collect();
-    let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(&r.id)).collect();
-    let mut pending_select: Option<usize> = None;
-    let mut pending_toggle: Option<usize> = None;
-    let _ = ui.table(&cols, rows.len()).h(table_h).show(|row, idx| {
+    let selected_set: std::collections::HashSet<&str> =
+        bulk_sel.iter().map(String::as_str).collect();
+    let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(r.id.as_str())).collect();
+    let mut pending_action: Option<RowAction> = None;
+    let _ = ui.table(cols, rows.len()).h(table_h).show(|row, idx| {
         let r = &rows[idx];
         if r.deleted {
-            row.tooltip("回收站条目 · 详情面板可恢复");
+            row.tooltip("回收站条目 · 可快捷恢复");
         }
-        // 多选复选框（Wave 4）。
         row.cell(|ui| {
             if bulk::checkbox(ui, &r.id, checked[idx]) != checked[idx] {
-                pending_toggle = Some(idx);
+                pending_action = Some(RowAction::ToggleBulk(r.id.clone()));
             }
         });
-        // 名称：类型图标 + ghost 按钮（整行可点击）。
         row.cell(|ui| {
-            ui.row().gap(7).items_center().children(|ui| {
-                if let Some(bmp) = &r.favicon {
-                    ui.image(bmp.as_ref()).size(16, 16);
-                } else {
-                    ui.icon(r.icon).size(14).text_color(r.icon_color);
-                }
-                if ui
-                    .button(r.name.as_str())
-                    .ghost()
-                    .small()
-                    .w_fill()
-                    .clicked()
-                {
-                    pending_select = Some(idx);
+            ui.key(("row_sel", r.id.as_str()), |ui| {
+                let (_, resp) = ui
+                    .container(Style::row().w_fill().gap(7).items_center().px(4).py(2).rounded(4))
+                    .children_with_response(|ui| {
+                        if let Some(bmp) = &r.favicon {
+                            ui.image(bmp.as_ref()).size(16, 16);
+                        } else {
+                            ui.icon(r.icon).size(14).text_color(r.icon_color);
+                        }
+                        ui.text(r.name.as_str()).text_sm().truncate().w_fill();
+                    });
+                if resp.clicked() {
+                    pending_action = Some(RowAction::Select(r.id.clone()));
                 }
             });
         });
-        row.text(r.kind_label).text_sm().muted();
+        if !split_open {
+            row.text(r.kind_label).text_sm().muted();
+        }
         row.text(r.username.as_str()).text_sm().truncate();
-        row.text(r.url.as_str()).text_sm().mono().muted().truncate();
+        if !split_open {
+            row.text(r.url.as_str()).text_sm().mono().muted().truncate();
+        }
         row.cell(|ui| {
-            ui.icon(IconName::Star).size(14).text_color(r.star_color);
-        });
-        row.text(r.updated.as_str()).text_sm().muted();
-    });
-    // 退出 `.show()` 之后才允许 `&mut app` / 写回选中集合。
-    if let Some(i) = pending_toggle
-        && let Some(r) = rows.get(i) {
-            let id = r.id.clone();
-            match bulk_sel.iter().position(|x| *x == id) {
-                Some(pos) => {
-                    bulk_sel.remove(pos);
+            ui.key(("row_star", r.id.as_str()), |ui| {
+                let tip = if r.favorite { "取消收藏" } else { "加入收藏" };
+                let (_, resp) = ui
+                    .container(Style::row().p(4).rounded(4))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Star).size(14).text_color(r.star_color);
+                    });
+                ui.tooltip(&resp, tip);
+                if resp.clicked() {
+                    pending_action = Some(RowAction::ToggleFavorite(r.id.clone()));
                 }
-                None => bulk_sel.push(id),
-            }
+            });
+        });
+        if !split_open {
+            row.text(r.updated.as_str()).text_sm().muted();
         }
-    if let Some(i) = pending_select
-        && let Some(r) = rows.get(i) {
-            app.vault_selected = Some(r.id.clone());
-            app.vault_reveal_pw = false;
-        }
+        row.cell(|ui| {
+            ui.row().gap(2).items_center().justify_center().children(|ui| {
+                ui.key(("row_edit", r.id.as_str()), |ui| {
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(IconName::Edit)
+                        .tooltip("编辑条目")
+                        .clicked()
+                    {
+                        pending_action = Some(RowAction::Edit {
+                            id: r.id.clone(),
+                            reprompt: r.reprompt,
+                        });
+                    }
+                });
+                ui.key(("row_cp_user", r.id.as_str()), |ui| {
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(IconName::User)
+                        .tooltip("复制用户名")
+                        .disabled(!r.has_username)
+                        .clicked()
+                    {
+                        pending_action = Some(RowAction::CopyUsername(r.id.clone()));
+                    }
+                });
+                ui.key(("row_cp_pw", r.id.as_str()), |ui| {
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(IconName::Key)
+                        .tooltip("复制密码")
+                        .disabled(!r.has_password)
+                        .clicked()
+                    {
+                        pending_action = Some(RowAction::CopyPassword {
+                            id: r.id.clone(),
+                            reprompt: r.reprompt,
+                        });
+                    }
+                });
+                ui.key(("row_del", r.id.as_str()), |ui| {
+                    let (icon, tip) = if r.deleted {
+                        (IconName::Refresh, "恢复条目")
+                    } else {
+                        (IconName::Trash, "移入回收站")
+                    };
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(icon)
+                        .tooltip(tip)
+                        .clicked()
+                    {
+                        pending_action = Some(if r.deleted {
+                            RowAction::Restore(r.id.clone())
+                        } else {
+                            RowAction::Trash(r.id.clone())
+                        });
+                    }
+                });
+            });
+        });
+    });
+    if let Some(action) = pending_action {
+        row_actions::dispatch(app, ui, action, bulk_sel);
+    }
 }
 
 /// KPI 数值快照。

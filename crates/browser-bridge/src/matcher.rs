@@ -7,10 +7,11 @@
 //! - [`url_matches`]：`BaseDomain` 模式的直通；
 //! - [`item_matches`]：按条目自身模式匹配（回收站条目恒 `false`）。
 //!
-//! `BaseDomain` 语义（与 `url_match::matches_with_mode` 一致）：scheme
-//! `http`/`https` 等价、其他 scheme 须完全相等；host 大小写不敏感；端口双方
-//! 均未显式时视为相等（其余按已知缺省对齐）；子域单向（页面是条目 host 的
-//! 子域才命中）；路径 / 查询忽略；任一 URL 解析失败 → 不命中。
+//! `BaseDomain` 语义（与 `url_match::matches_with_mode` 一致，对齐 Bitwarden
+//! eTLD+1）：宽松解析裸主机（默认 `https://`）、scheme `http`/`https` 等价
+//! （其他须完全相等）、host 大小写不敏感剥尾点、端口对齐、可注册域名相等
+//! 即命中（支持兄弟子域如 `passport.isstech.com` ↔ `mail.isstech.com`），
+//! 公共后缀 / 多租户托管与 IP / `.local` 严格隔离；路径 / 查询忽略。
 
 use keyvault_core::model::VaultItem;
 use keyvault_core::url_match::{effective_mode, matches_with_mode, matches_with_mode_domains, MatchMode};
@@ -35,8 +36,7 @@ pub fn item_matches(item: &VaultItem, page_url: &str, submit_url: Option<&str>) 
 ///   优先于条目级遗留 `url-match-mode` 字段）——同一条件目各 URL 可有各自
 ///   匹配模式；
 /// - **等价域名**：经 `url_match::matches_with_mode_domains` 按 `BaseDomain` /
-///   `Host` 语义生效（调用方从保险库配置注入等价组；桥接侧暂传空表，
-///   接线由主控 / Track 1 后续打通）。
+///   `Host` 语义生效（调用方从保险库配置 `sync_state.equivalent_domains` 注入）。
 pub fn item_matches_domains(
     item: &VaultItem,
     page_url: &str,
@@ -119,13 +119,27 @@ mod tests {
         assert!(url_matches("https://example.com", "https://ExAmPlE.CoM/"));
     }
 
-    /// 子域命中：条目是可注册后缀、页面是其子域。
+    /// 子域与兄弟子域命中（对齐 Bitwarden eTLD+1 可注册域名）。
     #[test]
-    fn subdomain_matches_one_way() {
+    fn subdomain_and_sibling_subdomains_match() {
         assert!(url_matches("https://example.com", "https://sub.example.com"));
         assert!(url_matches("https://example.com", "https://a.b.example.com"));
-        // 反向不算：条目是子域、页面是裸父域 → 不命中（安全保守）。
-        assert!(!url_matches("https://sub.example.com", "https://example.com"));
+        assert!(url_matches("https://sub.example.com", "https://example.com"));
+        assert!(url_matches(
+            "https://passport.isstech.com/",
+            "https://mail.isstech.com/owa/auth/logon.aspx"
+        ));
+        assert!(url_matches("https://mail.isstech.com/", "https://passport.isstech.com/"));
+        // 裸主机自动按 https 补齐。
+        assert!(url_matches("isstech.com", "https://mail.isstech.com/"));
+        assert!(url_matches("passport.isstech.com", "https://mail.isstech.com/"));
+        // 公共后缀 / 多租户平台隔离。
+        assert!(!url_matches("https://a.com.cn", "https://b.com.cn"));
+        assert!(!url_matches("https://alice.github.io", "https://bob.github.io"));
+        assert!(url_matches("https://sso.corp.com.cn", "https://mail.corp.com.cn"));
+        // IP / 内网保留 TLD 仅精确匹配。
+        assert!(!url_matches("http://192.168.1.1", "http://192.168.1.2"));
+        assert!(!url_matches("http://nas.local", "http://router.local"));
     }
 
     /// 伪后缀不算命中：badexample.com ≠ example.com。
@@ -175,7 +189,10 @@ mod tests {
         assert!(!url_matches("not a url", "https://example.com"));
         assert!(!url_matches("https://example.com", "not a url"));
         assert!(!url_matches("", "https://example.com"));
-        assert!(!url_matches("example.com", "https://example.com"));
+        assert!(!url_matches("singleword", "https://example.com"));
+        assert!(!url_matches("mailto:a@b.com", "https://example.com"));
+        // 裸域可解析并匹配（对齐 Bitwarden 默认补 https）。
+        assert!(url_matches("example.com", "https://example.com"));
         // 条目 URL 为空字符串在 item_matches 中同样安全。
         assert!(!item_matches(&item(&[""], false), "https://example.com", None));
     }

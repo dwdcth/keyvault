@@ -26,6 +26,12 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
     let now = chrono::Utc::now();
     match &req.uuid {
         Some(uuid) => {
+            let Some(acc_id) = vault.item(uuid).map(|i| i.account_id.clone()) else {
+                return Err(format!("条目不存在：{uuid}"));
+            };
+            if vault.accounts.iter().any(|a| a.id == acc_id && a.locked) {
+                return Err("所属账户已锁定，无法修改条目".to_owned());
+            }
             let Some(item) = vault.item_mut(uuid) else {
                 return Err(format!("条目不存在：{uuid}"));
             };
@@ -44,6 +50,9 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
             keyvault_core::bitwarden::sync::mark_dirty(vault, uuid);
         }
         None => {
+            if vault.accounts.iter().any(|a| a.id == account_id && a.locked) {
+                return Err("账户已锁定，无法保存浏览器凭据".to_owned());
+            }
             let notes = if req.group.is_empty() {
                 String::new()
             } else {
@@ -307,6 +316,34 @@ mod tests {
                 "https://b.com".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn set_login_rejects_locked_account() {
+        let (mut app, _dir) = app_with_real_vault();
+        let id = id_of(&app, "GitHub");
+        let acc_id = app.vault.as_ref().unwrap().item(&id).unwrap().account_id.clone();
+        app.vault
+            .as_mut()
+            .unwrap()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == acc_id)
+            .unwrap()
+            .locked = true;
+        let err = set_login_item(
+            &mut app,
+            &SetLoginRequest {
+                url: "https://github.com".to_owned(),
+                submit_url: None,
+                login: "evil".to_owned(),
+                password: "evil".to_owned(),
+                group: String::new(),
+                uuid: Some(id),
+            },
+        )
+        .expect_err("锁定账户必须拒绝覆写");
+        assert!(err.contains("锁定"));
     }
 
     /// 最小登录条目 fixture。

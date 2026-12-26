@@ -28,6 +28,7 @@ ssh-key = { workspace = true }
 passwords = { workspace = true }
 diceware_wordlists = { workspace = true }
 url = { workspace = true }
+psl = { workspace = true }
 sha1 = { workspace = true }
 # sha2：workspace 已声明（0.11.3，经 rsa 传递编译），EncString 的 HMAC/HKDF/PBKDF2/
 # Argon2id 需要；此前漏挂到 core —— 补挂（同一 crate 实例，非新增依赖）。

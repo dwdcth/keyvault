@@ -374,6 +374,8 @@ fn get_logins_association_gating() {
         }),
     );
     assert_eq!(r["success"], "true");
+    assert_eq!(r["id"], "client-1");
+    assert_eq!(r["hash"], "a1b2c3d4".repeat(8));
     assert_eq!(r["count"], 1);
     assert_eq!(r["entries"][0]["login"], "user");
     assert_eq!(r["entries"][0]["password"], "pass");

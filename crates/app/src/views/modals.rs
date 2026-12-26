@@ -192,15 +192,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         }
         if show_secret {
-            field(ui, "密码", |ui| {
-                submitted |= ui
-                    .text_input(&mut app.edit_draft.password)
-                    .password()
-                    .revealable()
-                    .w_fill()
-                    .response()
-                    .submitted();
-            });
+            super::modals_fields::render_password_row(app, ui, &mut submitted);
             // 确认密码仅在新建登录条目时需要（编辑已有条目不强制再次确认）。
             if app.edit_draft.editing_id.is_none() {
                 field(ui, "确认密码", |ui| {

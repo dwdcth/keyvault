@@ -88,8 +88,9 @@ fn base_domain_equivalence_keeps_scheme_port_and_adds_subdomains() {
     // scheme：http/https 等价照旧，非 web scheme 与 https 不等价。
     assert!(m("http://example.com", "https://example.org"));
     assert!(!m("ftp://example.com", "https://example.org"));
-    // 反向子域（条目是子域、页面是父域）不算——保守语义保持。
-    assert!(!m("https://sub.example.org", "https://example.com"));
+    // 兄弟子域 + 等价域名（条目 passport.example.com，页面 mail.example.org）→ 命中。
+    assert!(m("https://sub.example.org", "https://example.com"));
+    assert!(m("https://passport.example.org", "https://mail.example.com"));
 }
 
 /// P1-10：`Exact` / `StartsWith` 不再套用等价域名放宽。
@@ -144,4 +145,42 @@ fn effective_mode_prefers_per_url_bw_code() {
     it.uri_match_modes
         .insert("https://b.example.com".to_owned(), 9);
     assert_eq!(effective_mode(&it, "https://b.example.com"), MatchMode::Host);
+}
+
+#[test]
+fn bare_host_cannot_bypass_is_blocked() {
+    let blocked = vec!["https://evil.com".to_owned()];
+    assert!(is_blocked(&blocked, "evil.com"));
+    assert!(is_blocked(&blocked, "sub.evil.com/login"));
+    assert!(is_blocked(&blocked, "evil.com:8443/phish"));
+    assert!(!is_blocked(&blocked, "not a url"));
+}
+
+#[test]
+fn adversarial_public_suffixes_and_equivalent_domains_stay_isolated() {
+    assert!(!matches_with_mode(MatchMode::BaseDomain, "https://a.sd.cn", "https://b.sd.cn"));
+    assert!(!matches_with_mode(MatchMode::BaseDomain, "https://a.com.co", "https://b.com.co"));
+    assert!(!matches_with_mode(
+        MatchMode::BaseDomain,
+        "https://ec2-1.compute-1.amazonaws.com",
+        "https://ec2-2.compute-1.amazonaws.com"
+    ));
+    assert!(!matches_with_mode(
+        MatchMode::BaseDomain,
+        "https://my-lb.us-east-1.elb.amazonaws.com",
+        "https://other-lb.us-east-1.elb.amazonaws.com"
+    ));
+    let injected = vec![vec!["com.cn".to_owned(), "github.io".to_owned()]];
+    assert!(!matches_with_mode_domains(
+        MatchMode::BaseDomain,
+        "https://a.com.cn",
+        "https://b.github.io",
+        &injected
+    ));
+    assert!(!matches_with_mode_domains(
+        MatchMode::BaseDomain,
+        "https://a.com.cn",
+        "https://b.com.cn",
+        &injected
+    ));
 }

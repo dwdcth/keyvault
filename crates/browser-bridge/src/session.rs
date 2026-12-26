@@ -254,17 +254,19 @@ fn dispatch(
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let keys: &[AssociatedKey] = inner.keys.as_deref().unwrap_or(&[]);
-            let any_paired = keys.iter().any(|k| handler.is_associated(&k.id, &k.key));
-            if !any_paired {
+            let matched_key = keys.iter().find(|k| handler.is_associated(&k.id, &k.key));
+            let Some(matched_key) = matched_key else {
                 resp.error = Some("no associated key".to_owned());
                 resp.success = Some("false".to_owned());
-            } else {
-                let url = inner.url.clone().unwrap_or_default();
-                let entries = handler.get_logins(&url, inner.submit_url.as_deref());
-                resp.count = Some(entries.len() as u32);
-                resp.entries = Some(entries);
-                resp.success = Some("true".to_owned());
-            }
+                return Some(resp);
+            };
+            let url = inner.url.clone().unwrap_or_default();
+            let entries = handler.get_logins(&url, inner.submit_url.as_deref());
+            resp.id = Some(matched_key.id.clone());
+            resp.hash = Some(handler.database_hash());
+            resp.count = Some(entries.len() as u32);
+            resp.entries = Some(entries);
+            resp.success = Some("true".to_owned());
         }
 
         // 按条目 UUID 取当前 TOTP；锁定 → 错误码 1。

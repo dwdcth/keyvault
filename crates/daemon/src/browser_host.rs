@@ -109,11 +109,25 @@ impl SessionHandler for DaemonBridgeHandler {
             let Some(vault) = vault else {
                 return Vec::new();
             };
-            // matcher 内部已按条目级 url_match 模式（Wave 4 六模式）匹配并排除回收站。
+            let locked_accounts: std::collections::HashSet<&str> = vault
+                .accounts
+                .iter()
+                .filter(|a| a.locked)
+                .map(|a| a.id.as_str())
+                .collect();
+            // matcher 内部已按逐 URL / 条目级 url_match 模式与等价域名匹配并排除回收站。
             vault
                 .items
                 .iter()
-                .filter(|item| bridge::matcher::item_matches(item, url, submit_url))
+                .filter(|item| {
+                    !locked_accounts.contains(item.account_id.as_str())
+                        && bridge::matcher::item_matches_domains(
+                            item,
+                            url,
+                            submit_url,
+                            &vault.sync_state.equivalent_domains,
+                        )
+                })
                 .map(|item| {
                     let group = vault
                         .folder_name(item.folder_id.as_deref())
@@ -146,7 +160,27 @@ impl SessionHandler for DaemonBridgeHandler {
     }
 
     fn get_totp(&self, uuid: &str) -> Option<String> {
-        self.state.totp_info(uuid).map(|t| t.code)
+        self.state.with_vault(|vault| {
+            let vault = vault?;
+            let item = vault.items.iter().find(|i| i.id == uuid && !i.deleted)?;
+            if vault
+                .accounts
+                .iter()
+                .any(|a| a.id == item.account_id && a.locked)
+            {
+                return None;
+            }
+            if item
+                .urls
+                .iter()
+                .any(|u| url_match::is_blocked(&self.blocked_uris, u))
+            {
+                return None;
+            }
+            let cfg = item.totp.as_ref()?;
+            let now = Utc::now().timestamp().max(0) as u64;
+            Some(keyvault_core::totp::code(cfg, now))
+        })
     }
 
     fn generate_password(&self) -> String {
@@ -396,5 +430,69 @@ mod tests {
         // 锁定后 → 空（一次取全也不越权）。
         state.lock_now();
         assert!(state.export_all().is_empty());
+    }
+
+    #[test]
+    fn get_logins_supports_sibling_subdomains_equivalent_domains_and_locked_accounts() {
+        let mut vault = vault_with_login();
+        vault.items[0].urls = vec!["https://passport.isstech.com/".to_owned()];
+        vault.sync_state.equivalent_domains =
+            vec![vec!["isstech.com".to_owned(), "isstech.cn".to_owned()]];
+        let (_state, handler) = setup(vault.clone());
+        assert_eq!(
+            handler
+                .get_logins("https://mail.isstech.com/owa/auth/logon.aspx", None)
+                .len(),
+            1
+        );
+        assert_eq!(
+            handler.get_logins("https://portal.isstech.cn/", None).len(),
+            1
+        );
+
+        // 所属账户锁定 → 不返回凭据。
+        vault.accounts[0].locked = true;
+        let (_state2, handler2) = setup(vault);
+        assert!(
+            handler2
+                .get_logins("https://mail.isstech.com/", None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn get_totp_and_set_login_respect_locked_accounts_blocked_uris_and_stable_hash() {
+        let mut vault = vault_with_login();
+        vault.items[0].totp = Some(keyvault_core::model::TotpConfig {
+            secret: keyvault_core::model::SecretString::new("JBSWY3DPEHPK3PXP"),
+            algorithm: keyvault_core::model::TotpAlgorithm::Sha1,
+            digits: 6,
+            period: 30,
+            issuer: None,
+            account_name: None,
+        });
+        let (_state, handler) = setup(vault.clone());
+        assert!(handler.get_totp("item-login").is_some());
+        let hash_before = handler.database_hash();
+        handler
+            .set_login(&set_login_req("https://example.com", "u2", "p2", Some("item-login")))
+            .expect("unlocked set_login");
+        assert_eq!(handler.database_hash(), hash_before, "database_hash 须保持稳定");
+
+        // 黑名单站点禁止 get_totp。
+        let (state_blk, mut handler_blk) = setup(vault.clone());
+        handler_blk.blocked_uris = vec!["https://example.com".to_owned()];
+        assert!(handler_blk.get_totp("item-login").is_none());
+        let _ = state_blk;
+
+        // 账户锁定禁止 get_totp 与 set_login。
+        vault.accounts[0].locked = true;
+        let (_state_lk, handler_lk) = setup(vault);
+        assert!(handler_lk.get_totp("item-login").is_none());
+        assert!(
+            handler_lk
+                .set_login(&set_login_req("https://example.com", "evil", "evil", Some("item-login")))
+                .is_err()
+        );
     }
 }

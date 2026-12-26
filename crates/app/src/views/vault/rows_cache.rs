@@ -28,6 +28,14 @@ pub(super) struct RowView {
     pub(super) username: String,
     /// 主 URL（空显示为 —）。
     pub(super) url: String,
+    /// 是否含用户名（空则禁用快捷复制）。
+    pub(super) has_username: bool,
+    /// 是否含密码（仅非敏感布尔位，绝不缓存明文密码）。
+    pub(super) has_password: bool,
+    /// 是否收藏（驱动星标按钮提示文案）。
+    pub(super) favorite: bool,
+    /// 是否开启主密码重验（驱动快捷操作门控）。
+    pub(super) reprompt: bool,
     /// 收藏星颜色。
     pub(super) star_color: Color,
     /// 相对更新时间。

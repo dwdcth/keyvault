@@ -45,6 +45,8 @@ pub(crate) enum PendingSecret {
     AutoType,
     /// 打开条目编辑器（编辑表单内可见明文：密码 / 私钥 / TOTP）。
     EditItem,
+    /// 复制条目为新草稿（编辑器内可见明文，须先过门控）。
+    DuplicateItem,
     /// 批量导出 JSON（P0-4：选中集合含 reprompt 条目时整批先过门控；
     /// 携带选中 ID 快照——验证通过后按快照导出）。
     BulkExportJson(Vec<String>),
@@ -327,6 +329,7 @@ fn execute(app: &mut KeyVaultApp, item_id: &str, action: &PendingSecret) {
         }
         PendingSecret::AutoType => crate::autotype::trigger(app, item_id),
         PendingSecret::EditItem => app.open_edit(Some(item_id)),
+        PendingSecret::DuplicateItem => crate::views::vault::open_duplicate(app, item_id),
         PendingSecret::BulkExportJson(selected) => {
             crate::views::vault::export_selected_json(app, selected);
         }

@@ -54,7 +54,9 @@ pub fn checkbox(ui: &mut Ui<'_>, row_id: &str, checked: bool) -> bool {
 
 /// 批量操作动作（容器闭包内延迟收集，退出闭包后统一执行）。
 enum BulkAction {
-    /// 全选当前过滤结果（去重加入选中集合）。
+    /// 全选当前页条目（去重加入选中集合）。
+    SelectPage,
+    /// 全选全部过滤结果（去重加入选中集合）。
     SelectAll,
     /// 清空选中集合。
     Clear,
@@ -80,7 +82,13 @@ enum BulkAction {
 ///
 /// P1-7：选中集合经 `sel` 参数传入 / 传回（读写都在 `vault::render`
 /// 外层作用域的同一 `ui.local` 槽）。
-pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>) {
+pub fn action_bar(
+    app: &mut KeyVaultApp,
+    ui: &mut Ui<'_>,
+    sel: &mut Vec<String>,
+    page_ids: &[&str],
+    all_ids: &[&str],
+) {
     // 视觉验收种子（仅测试构建存在；见 `crate::visual_wave5_tests`）：测试侧
     // 注入批量选中集合，令操作栏与复选框选中态可离屏拍摄；drain 一次即
     // 清空，不跨用例 / 不跨帧残留。生产构建（cfg(test) 外）零变化。
@@ -106,6 +114,9 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>)
         // 无选中时不应残留待确认删除（防御：条目被清后弹窗失去意义）。
         if local.purge_pending {
             local.purge_pending = false;
+            if ui.is_dialog_open(PURGE_DIALOG) {
+                ui.close_dialog(PURGE_DIALOG);
+            }
             ui.local_mut("vault_bulk_local", BulkLocal::default, |s| *s = local);
         }
         return;
@@ -162,8 +173,17 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>)
         ui.flow().gap(8).children(|ui| {
             ui.badge(format!("已选 {count} 项")).primary();
 
+            let paginated = all_ids.len() > page_ids.len();
+            if paginated {
+                ui.key("bulk_select_page", |ui| {
+                    if ui.button("全选本页").small().outline().clicked() {
+                        pending.push(BulkAction::SelectPage);
+                    }
+                });
+            }
             ui.key("bulk_select_all", |ui| {
-                if ui.button("全选").small().outline().clicked() {
+                let label = if paginated { "全选全部" } else { "全选" };
+                if ui.button(label).small().outline().clicked() {
                     pending.push(BulkAction::SelectAll);
                 }
             });
@@ -274,10 +294,19 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>)
     // 退出容器闭包后统一派发（此时才允许 `&mut app` 与写回选中集合）。
     for action in pending {
         match action {
+            BulkAction::SelectPage => {
+                let mut seen = selected_set.clone();
+                for &id in page_ids {
+                    if seen.insert(id.to_owned()) {
+                        selected.push(id.to_owned());
+                    }
+                }
+            }
             BulkAction::SelectAll => {
-                for id in app.filtered_item_ids() {
-                    if !selected_set.contains(&id) && !selected.contains(&id) {
-                        selected.push(id);
+                let mut seen = selected_set.clone();
+                for &id in all_ids {
+                    if seen.insert(id.to_owned()) {
+                        selected.push(id.to_owned());
                     }
                 }
             }
@@ -285,103 +314,108 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>)
                 selected.clear();
             }
             BulkAction::MoveToFolder(folder_id) => {
-                // Wave 8：按文件夹 ID 直写（选择器值即 ID）。
-                let dest = if folder_id.is_empty() {
-                    None
-                } else {
-                    Some(folder_id.clone())
-                };
-                let mut moved = 0usize;
+                let dest = (!folder_id.is_empty()).then_some(folder_id);
+                let now = Utc::now();
+                let mut touched = Vec::new();
                 for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.folder_id = dest.clone();
-                        moved += 1;
+                        item.updated_at = now;
+                        touched.push(id.clone());
                     }
                 }
-                let _ = app.save_vault();
-                app.refresh_watchtower();
+                mark_dirty_ids(app, &touched);
                 let dest_disp = app
                     .vault
                     .as_ref()
                     .and_then(|v| v.folder_name(dest.as_deref()))
                     .unwrap_or("无文件夹")
                     .to_owned();
-                app.toast_ok("已移入文件夹", format!("{moved} 项已移入「{dest_disp}」"));
+                let moved = touched.len();
+                save_and_toast(app, "已移入文件夹", format!("{moved} 项已移入「{dest_disp}」"));
             }
             BulkAction::Star(star) => {
-                let mut changed = 0usize;
+                let now = Utc::now();
+                let mut touched = Vec::new();
                 for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.favorite = star;
-                        changed += 1;
+                        item.updated_at = now;
+                        touched.push(id.clone());
                     }
                 }
-                let _ = app.save_vault();
-                app.refresh_watchtower();
+                mark_dirty_ids(app, &touched);
+                let changed = touched.len();
                 if star {
-                    app.toast_ok("已标星", format!("{changed} 项已添加星标"));
+                    save_and_toast(app, "已标星", format!("{changed} 项已添加星标"));
                 } else {
-                    app.toast_ok("已取消标星", format!("{changed} 项已取消星标"));
+                    save_and_toast(app, "已取消标星", format!("{changed} 项已取消星标"));
                 }
             }
             BulkAction::Trash => {
                 let now = Utc::now();
-                let mut moved = 0usize;
+                let mut touched = Vec::new();
                 for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.deleted = true;
                         item.deleted_at = Some(now);
-                        moved += 1;
+                        item.updated_at = now;
+                        touched.push(id.clone());
                     }
                 }
+                mark_dirty_ids(app, &touched);
+                let moved = touched.len();
                 selected.clear();
-                let _ = app.save_vault();
-                app.refresh_watchtower();
-                app.toast_ok("已移入回收站", format!("{moved} 项已移入回收站，可随时恢复"));
+                save_and_toast(app, "已移入回收站", format!("{moved} 项已移入回收站，可随时恢复"));
             }
             BulkAction::Restore => {
-                let mut restored = 0usize;
+                let now = Utc::now();
+                let mut touched = Vec::new();
                 for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.deleted = false;
                         item.deleted_at = None;
-                        restored += 1;
+                        item.updated_at = now;
+                        touched.push(id.clone());
                     }
                 }
+                mark_dirty_ids(app, &touched);
+                let restored = touched.len();
                 selected.clear();
-                let _ = app.save_vault();
-                app.refresh_watchtower();
-                app.toast_ok("已恢复", format!("{restored} 项已从回收站恢复"));
+                save_and_toast(app, "已恢复", format!("{restored} 项已从回收站恢复"));
             }
             BulkAction::Archive => {
                 let now = Utc::now();
-                let mut moved = 0usize;
+                let mut touched = Vec::new();
                 for id in selected.iter() {
                     if let Some(item) = app.item_mut(id)
                         && !item.is_archived()
                     {
                         item.archived_at = Some(now);
-                        moved += 1;
+                        item.updated_at = now;
+                        touched.push(id.clone());
                     }
                 }
+                mark_dirty_ids(app, &touched);
+                let moved = touched.len();
                 selected.clear();
-                let _ = app.save_vault();
-                app.refresh_watchtower();
-                app.toast_ok("已归档", format!("{moved} 项已归档（is:archived 可查看）"));
+                save_and_toast(app, "已归档", format!("{moved} 项已归档（is:archived 可查看）"));
             }
             BulkAction::Unarchive => {
-                let mut restored = 0usize;
+                let now = Utc::now();
+                let mut touched = Vec::new();
                 for id in selected.iter() {
                     if let Some(item) = app.item_mut(id)
                         && item.is_archived()
                     {
                         item.archived_at = None;
-                        restored += 1;
+                        item.updated_at = now;
+                        touched.push(id.clone());
                     }
                 }
-                let _ = app.save_vault();
-                app.refresh_watchtower();
-                app.toast_ok("已取消归档", format!("{restored} 项已恢复到默认列表"));
+                mark_dirty_ids(app, &touched);
+                let restored = touched.len();
+                save_and_toast(app, "已取消归档", format!("{restored} 项已恢复到默认列表"));
             }
             BulkAction::Purge => {} // 经确认弹窗执行（见下方 purge_confirmed 块）。
             BulkAction::ExportJson => {
@@ -419,13 +453,29 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>)
             app.vault_selected = None;
         }
         selected.clear();
-        let _ = app.save_vault();
-        app.refresh_watchtower();
-        app.toast_ok("已彻底删除", format!("{purged} 项已永久删除，无法恢复"));
+        save_and_toast(app, "已彻底删除", format!("{purged} 项已永久删除，无法恢复"));
     }
 
     // 写回确认弹窗局部状态（P1-7：选中集合由调用方经参数统一回写）。
     ui.local_mut("vault_bulk_local", BulkLocal::default, |s| *s = local);
+}
+
+/// 批量标记 Bitwarden 同步脏位。
+fn mark_dirty_ids(app: &mut KeyVaultApp, ids: &[String]) {
+    if let Some(vault) = app.vault.as_mut() {
+        for id in ids {
+            keyvault_core::bitwarden::sync::mark_dirty(vault, id);
+        }
+    }
+}
+
+/// 保存保险库并刷新体检，失败时显式 toast 报错。
+fn save_and_toast(app: &mut KeyVaultApp, ok_title: &str, ok_body: String) {
+    match app.save_vault() {
+        Ok(()) => app.toast_ok(ok_title, ok_body),
+        Err(e) => app.toast_err("保存失败", e.to_string()),
+    }
+    app.refresh_watchtower();
 }
 
 /// 批量导出选中条目为 JSON 并复制到剪贴板（P0-4 抽出：操作栏直接路径与
@@ -499,5 +549,33 @@ mod tests {
             super::reprompt_anchor(&app, &[String::from("no-such-id")]),
             None
         );
+    }
+
+    #[test]
+    fn mark_dirty_ids_sets_mapping_dirty_flags() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let ids: Vec<String> = app
+            .vault
+            .as_ref()
+            .expect("演示库")
+            .items
+            .iter()
+            .take(2)
+            .map(|i| i.id.clone())
+            .collect();
+        let vault = app.vault.as_mut().expect("演示库");
+        for (idx, id) in ids.iter().enumerate() {
+            vault.sync_state.mappings.insert(
+                id.clone(),
+                keyvault_core::model::CipherMapping {
+                    cipher_id: format!("c-{idx}"),
+                    revision_date: chrono::Utc::now(),
+                    dirty: false,
+                },
+            );
+        }
+        super::mark_dirty_ids(&mut app, &ids);
+        let mappings = &app.vault.as_ref().expect("演示库").sync_state.mappings;
+        assert!(ids.iter().all(|id| mappings.get(id).is_some_and(|m| m.dirty)));
     }
 }

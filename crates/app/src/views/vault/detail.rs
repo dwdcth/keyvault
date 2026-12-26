@@ -114,14 +114,32 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 ui.icon(IconName::Star).size(16).text_color(star_color);
             });
         if resp.clicked() {
-            let mut toggled = false;
-            if let Some(it) = app.item_mut(&d.id) {
-                it.favorite = !it.favorite;
-                toggled = true;
-            }
-            if toggled && let Err(e) = app.save_vault() {
-                app.toast_err("保存失败", e.to_string());
-            }
+            super::row_actions::toggle_favorite_and_save(app, &d.id);
+        }
+        // 快捷编辑 / 复制为新条目（reprompt 条目先过主密码门控）。
+        if ui
+            .button("")
+            .ghost()
+            .small()
+            .icon_only()
+            .icon(IconName::Edit)
+            .tooltip("编辑条目")
+            .clicked()
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::EditItem)
+        {
+            app.open_edit(Some(&d.id));
+        }
+        if ui
+            .button("")
+            .ghost()
+            .small()
+            .icon_only()
+            .icon(IconName::Copy)
+            .tooltip("复制为新条目")
+            .clicked()
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::DuplicateItem)
+        {
+            super::row_actions::open_duplicate(app, &d.id);
         }
         // 类型图标 / Favicon + 关闭按钮。
         let fav = (!d.url.is_empty())
@@ -223,20 +241,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 .tooltip("恢复条目")
                 .clicked()
             {
-                let mut restored = false;
-                if let Some(it) = app.item_mut(&d.id) {
-                    it.deleted = false;
-                    it.deleted_at = None;
-                    restored = true;
-                }
-                if restored {
-                    if let Err(e) = app.save_vault() {
-                        app.toast_err("保存失败", e.to_string());
-                    } else {
-                        app.toast_ok("已恢复", "条目已移回密码库");
-                    }
-                    app.refresh_watchtower();
-                }
+                super::row_actions::restore_and_save(app, &d.id);
             }
             if ui
                 .button("")
@@ -277,11 +282,13 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 .clicked()
             {
                 let mut toggled = false;
-                if let Some(it) = app.item_mut(&d.id) {
+                if let Some(vault) = app.vault.as_mut()
+                    && let Some(it) = vault.item_mut(&d.id)
+                {
                     let now = chrono::Utc::now();
                     it.archived_at = if it.is_archived() { None } else { Some(now) };
-                    // KDBX 同步 / 修订可见性：归档也是一次内容变更。
                     it.updated_at = now;
+                    keyvault_core::bitwarden::sync::mark_dirty(vault, &d.id);
                     toggled = true;
                 }
                 if toggled

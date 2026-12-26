@@ -366,4 +366,25 @@ fn export_offscreen_screenshots() {
         save_png(target.snapshot(), &file);
         assert!(file.is_file());
     }
+
+    // ===== 分页全宽视图（45 条演示条目：验证 8 列与第 1/3 页分页栏）=====
+    {
+        let mut app = make_demo_app(Tab::Vault, false);
+        app.vault_selected = None;
+        if let Some(vault) = app.vault.as_mut() {
+            let base = vault.items.clone();
+            if !base.is_empty() {
+                let mut idx = 0usize;
+                while vault.items.len() < 45 {
+                    let mut clone = base[idx % base.len()].clone();
+                    clone.id = format!("page-demo-{idx:02}");
+                    clone.name = format!("{} #{:02}", clone.name, idx + 1);
+                    clone.deleted = false;
+                    vault.items.push(clone);
+                    idx += 1;
+                }
+            }
+        }
+        render_case_png(&mut app, &out.join("vault_paginated_light.png"), false);
+    }
 }

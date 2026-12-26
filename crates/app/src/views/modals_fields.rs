@@ -349,6 +349,85 @@ fn render_row(ui: &mut Ui<'_>, r: &mut KindRow<'_>, submitted: &mut bool) {
     }
 }
 
+/// 编辑弹窗密码行：密码输入 + 一键生成强密码 + 哈希缓存强度徽章（绝不缓存明文）。
+pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut bool) {
+    let mut gen_clicked = false;
+    super::modals::field(ui, "密码", |ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            *submitted |= ui
+                .text_input(&mut app.edit_draft.password)
+                .password()
+                .revealable()
+                .w_fill()
+                .response()
+                .submitted();
+            gen_clicked = ui
+                .button("")
+                .outline()
+                .small()
+                .icon_only()
+                .icon(IconName::Sparkle)
+                .tooltip("一键生成强密码")
+                .clicked();
+        });
+    });
+    if gen_clicked {
+        let primary = keyvault_core::generator::generate_password(&app.gen_pw_opts);
+        let generated = match primary {
+            Ok(pw) => Ok(pw),
+            Err(_) => {
+                app.push_toast(
+                    crate::toast_state::ToastTone::Info,
+                    "已按默认规则生成",
+                    "当前生成器配置无效，已临时使用默认强密码规则",
+                );
+                keyvault_core::generator::generate_password(&Default::default())
+            }
+        };
+        match generated {
+            Ok(pw) => {
+                app.edit_draft.password = pw;
+                if app.edit_draft.editing_id.is_none() {
+                    app.edit_draft.password_confirm = app.edit_draft.password.clone();
+                }
+            }
+            Err(e) => app.toast_err("生成失败", e.to_string()),
+        }
+    }
+    let pw_len = app.edit_draft.password.chars().count();
+    if pw_len > 0 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        app.edit_draft.password.hash(&mut h);
+        let pw_hash = h.finish();
+        let score: u8 = ui.local_mut(
+            "edit_pw_score_cache",
+            || (0_u64, 0_usize, 0_u8),
+            |(cached_h, cached_len, cached_score)| {
+                if *cached_h != pw_hash || *cached_len != pw_len {
+                    *cached_h = pw_hash;
+                    *cached_len = pw_len;
+                    *cached_score =
+                        keyvault_core::generator::zxcvbn_score(&app.edit_draft.password);
+                }
+                *cached_score
+            },
+        );
+        let (label, tone) = match score {
+            0 => ("极弱", cpui::Tone::Danger),
+            1 => ("较弱", cpui::Tone::Danger),
+            2 => ("一般", cpui::Tone::Warning),
+            3 => ("强", cpui::Tone::Success),
+            _ => ("极强", cpui::Tone::Success),
+        };
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.container(cpui::Style::row().w(96)).children(|_| {});
+            ui.badge(format!("强度：{label}")).tone(tone);
+            ui.text(format!("{pw_len} 字符")).text_sm().muted();
+        });
+    }
+}
+
 // ===== 多 URL 行（P1-1）=====
 
 /// 多 URL 编辑区（仅登录类显示；增删 + 逐 URL 模式下拉）。

@@ -237,16 +237,16 @@ impl DaemonState {
         keyvault_core::generator::generate_password(&opts).map_err(|e| e.to_string())
     }
 
-    /// 保险库内容 SHA-256 hex（浏览器协议 databaseHash；锁定 → 空串）。
+    /// 数据库稳定标识：保险库文件路径 SHA-256 hex（与 app 侧完全一致；锁定 → 空串）。
     pub fn database_hash(&self) -> String {
         let guard = lock(&self.inner);
-        let Some(vault) = &guard.vault else {
+        if guard.vault.is_none() {
             return String::new();
-        };
+        }
         use sha2::Digest;
-        serde_json::to_vec(vault)
-            .map(|bytes| hex::encode(sha2::Sha256::digest(&bytes)))
-            .unwrap_or_default()
+        hex::encode(sha2::Sha256::digest(
+            guard.vault_path.as_os_str().as_encoded_bytes(),
+        ))
     }
 
     /// 浏览器保存 / 更新登录条目（Wave 8 P0-7 语义）：
@@ -267,6 +267,12 @@ impl DaemonState {
                 .ok_or("缺少本地账户，无法保存浏览器凭据")?;
             let dirty_target: Option<String> = match &req.uuid {
                 Some(uuid) => {
+                    let Some(acc_id) = vault.item(uuid).map(|i| i.account_id.clone()) else {
+                        return Err(format!("条目不存在：{uuid}"));
+                    };
+                    if vault.accounts.iter().any(|a| a.id == acc_id && a.locked) {
+                        return Err("所属账户已锁定，无法修改条目".to_owned());
+                    }
                     let Some(item) = vault.item_mut(uuid) else {
                         return Err(format!("条目不存在：{uuid}"));
                     };
@@ -285,6 +291,9 @@ impl DaemonState {
                     Some(uuid.clone())
                 }
                 None => {
+                    if vault.accounts.iter().any(|a| a.id == account_id && a.locked) {
+                        return Err("账户已锁定，无法保存浏览器凭据".to_owned());
+                    }
                     let now = Utc::now();
                     let notes = if req.group.is_empty() {
                         String::new()

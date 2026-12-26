@@ -784,8 +784,9 @@ impl KeyVaultApp {
         if purge {
             vault.items.retain(|item| item.id != id);
         } else if let Some(item) = vault.item_mut(id) {
-            item.deleted = true;
-            item.deleted_at = Some(chrono::Utc::now());
+            let now = chrono::Utc::now();
+            (item.deleted, item.deleted_at, item.updated_at) = (true, Some(now), now);
+            keyvault_core::bitwarden::sync::mark_dirty(vault, id);
         }
         if self.vault_selected.as_deref() == Some(id) {
             self.vault_selected = None;

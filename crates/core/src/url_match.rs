@@ -10,6 +10,12 @@ use crate::config::UrlOverride;
 use crate::model::VaultItem;
 use url::Url;
 
+#[path = "url_match_domain.rs"]
+mod domain;
+
+use domain::parse_url_lenient;
+pub use domain::registrable_domain;
+
 /// 承载条目匹配模式的自定义字段名。
 pub const MODE_FIELD: &str = "url-match-mode";
 
@@ -105,12 +111,7 @@ pub fn item_match_mode(item: &VaultItem) -> MatchMode {
         .unwrap_or_default()
 }
 
-/// 比较 / 索引用 host 规范形（P1-10）：trim + 小写 + 剥 FQDN 绝对形式
-/// 尾点（`https://evil.com.` 与 `https://evil.com` 同一站点，尾点不剥会
-/// 绕过黑名单与域名匹配）。
-fn canonical_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
-}
+use domain::canonical_host;
 
 /// 主机名归一（等价域名比较用）：小写 + 去掉 `www.` 前缀 + 剥尾点。
 fn normalize_host(host: &str) -> String {
@@ -170,45 +171,51 @@ pub fn matches_with_mode_domains(
     }
 }
 
-/// `BaseDomain` 语义下的等价域名命中（P1-10）：scheme（http/https 等价、
-/// 其余须相等）与端口校验**照旧**，host 相等扩展为「同组等价」，子域匹配
-/// 扩展为「条目 host 所在等价组的任一成员，页面为其子域也命中」
-/// （条目 `example.com`、组含 `example.org` → 页面 `sub.example.org` 命中）。
+/// `BaseDomain` 语义下的等价域名命中：保留 scheme（http/https 等价）与端口
+/// 校验，host 相等扩展为同组等价，且两侧提取 eTLD+1 后同组等价同样命中
+///（条目 `passport.example.com`、组含 `example.org` → 页面 `mail.example.org`）。
 fn base_domain_equivalent(
     item_url: &str,
     page_url: &str,
     equivalent_domains: &[Vec<String>],
 ) -> bool {
-    let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
+    let (Some(item), Some(page)) = (parse_url_lenient(item_url), parse_url_lenient(page_url))
+    else {
         return false;
     };
-    // scheme：与 base_domain_match 同规则（http/https 等价，其余须相等）。
     let both_web =
         matches!(item.scheme(), "http" | "https") && matches!(page.scheme(), "http" | "https");
     if !both_web && item.scheme() != page.scheme() {
         return false;
     }
-    // 端口：与 base_domain_match 同规则（显式与缺省对齐，不同端口不命中）。
     if !ports_match(&item, &page) {
         return false;
     }
     let (Some(item_host), Some(page_host)) = (item.host_str(), page.host_str()) else {
         return false;
     };
-    // ① host 归一相等或同组等价（等号情形）。
     if equivalent_host_hit(item_host, page_host, equivalent_domains) {
         return true;
     }
-    // ② 子域情形：条目 host 在组内时，组的任一成员（含自身）覆盖其子域。
+    let item_base = registrable_domain(item_host);
+    let page_base = registrable_domain(page_host);
+    if let (Some(ib), Some(pb)) = (item_base.as_deref(), page_base.as_deref())
+        && equivalent_host_hit(ib, pb, equivalent_domains)
+    {
+        return true;
+    }
     let page_canon = canonical_host(page_host);
     equivalent_domains.iter().any(|group| {
-        let item_in_group = group
-            .iter()
-            .any(|m| normalize_host(m) == normalize_host(item_host));
+        let item_in_group = group.iter().any(|m| {
+            let nm = normalize_host(m);
+            registrable_domain(&nm).is_some()
+                && (nm == normalize_host(item_host) || item_base.as_deref() == Some(nm.as_str()))
+        });
         item_in_group
             && group.iter().any(|m| {
                 let member = canonical_host(m);
-                page_canon == member || page_canon.ends_with(&format!(".{member}"))
+                registrable_domain(&member).is_some()
+                    && (page_canon == member || page_canon.ends_with(&format!(".{member}")))
             })
     })
 }
@@ -219,7 +226,8 @@ fn host_pair_equivalent(
     page_url: &str,
     equivalent_domains: &[Vec<String>],
 ) -> bool {
-    let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
+    let (Some(item), Some(page)) = (parse_url_lenient(item_url), parse_url_lenient(page_url))
+    else {
         return false;
     };
     match (item.host_str(), page.host_str()) {
@@ -274,30 +282,33 @@ pub fn matches_with_mode(mode: MatchMode, item_url: &str, page_url: &str) -> boo
     }
 }
 
-/// BaseDomain 语义（与 `browser-bridge::matcher::url_matches` 完全一致）：
-/// scheme http/https 等价（其他须完全相等）、host 小写相等或页面 host 以
-/// `.{条目 host}` 结尾（反向不算）、端口双方未显式视为相等 / 其余按
-/// `port_or_known_default` 对齐、路径查询忽略、任一解析失败 → `false`。
+/// BaseDomain 语义（对齐 Bitwarden eTLD+1 可注册域名）：
+/// 宽松解析裸主机（默认 https）、scheme http/https 等价（其余须相等）、
+/// 端口对齐；host 小写剥尾点相等或可注册域名（eTLD+1）相等即命中；
+/// IP / localhost / `.local` / 公共后缀自身退回精确 host 匹配。
 fn base_domain_match(item_url: &str, page_url: &str) -> bool {
-    let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
+    let (Some(item), Some(page)) = (parse_url_lenient(item_url), parse_url_lenient(page_url))
+    else {
         return false;
     };
-
-    // scheme：http/https 等价；其他须完全相等。
     let both_web =
         matches!(item.scheme(), "http" | "https") && matches!(page.scheme(), "http" | "https");
     if !both_web && item.scheme() != page.scheme() {
         return false;
     }
-
-    // host（小写 + 剥 FQDN 尾点比较；P1-10）。
     let (Some(item_host), Some(page_host)) = (item.host_str(), page.host_str()) else {
         return false;
     };
     let item_host = canonical_host(item_host);
     let page_host = canonical_host(page_host);
-    if page_host != item_host && !page_host.ends_with(&format!(".{item_host}")) {
-        return false;
+    if item_host != page_host {
+        let same_base = matches!(
+            (registrable_domain(&item_host), registrable_domain(&page_host)),
+            (Some(a), Some(b)) if a == b
+        );
+        if !same_base {
+            return false;
+        }
     }
     ports_match(&item, &page)
 }
@@ -314,7 +325,8 @@ fn ports_match(item: &Url, page: &Url) -> bool {
 
 /// Host 语义：仅 host 完全相等（小写 + 剥尾点），scheme / 端口 / 路径全忽略。
 fn host_match(item_url: &str, page_url: &str) -> bool {
-    let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
+    let (Some(item), Some(page)) = (parse_url_lenient(item_url), parse_url_lenient(page_url))
+    else {
         return false;
     };
     match (item.host_str(), page.host_str()) {
@@ -332,19 +344,21 @@ pub fn is_blocked(blocked: &[String], url: &str) -> bool {
     if blocked.is_empty() || url.is_empty() {
         return false;
     }
-    let page_host = Url::parse(url)
-        .ok()
+    let page_host = parse_url_lenient(url)
         .and_then(|u| u.host_str().map(canonical_host));
     blocked.iter().any(|pattern| {
         if pattern == url {
             return true;
         }
-        // pattern 可解析为 URL → 取其 host 比较（页面 host 相等或子域）。
-        // pattern 带 scheme 而 url 解析失败 / 无 host → 不命中该条。
-        let pattern_host = match Url::parse(pattern) {
-            Ok(p) => p.host_str().map(canonical_host),
-            // 裸 host（无 scheme）：整串按 host 语义比较（相等或 ".{pattern}" 后缀）。
-            Err(_) => Some(canonical_host(pattern)),
+        // 与匹配侧同构使用 parse_url_lenient（防止裸主机如 `evil.com` 绕过黑名单）。
+        let pattern_host = match parse_url_lenient(pattern) {
+            Some(p) => p.host_str().map(canonical_host),
+            None if !pattern.contains("://")
+                && !pattern.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+            {
+                Some(canonical_host(pattern))
+            }
+            None => None,
         };
         match (&page_host, &pattern_host) {
             (Some(page), Some(pat)) => page == pat || page.ends_with(&format!(".{pat}")),
@@ -549,9 +563,10 @@ mod tests {
             "https://a.example.com".to_owned(),
             "https://b.example.com".to_owned(),
         ];
-        // 无任何模式 → 默认 BaseDomain。
+        // 无任何模式 → 默认 BaseDomain（eTLD+1 兄弟子域互通）。
         assert!(matches_uri(&it, "https://a.example.com/x", &[]));
-        assert!(!matches_uri(&it, "https://c.example.com", &[]));
+        assert!(matches_uri(&it, "https://c.example.com", &[]));
+        assert!(!matches_uri(&it, "https://other.org", &[]));
         // 逐 URL 模式：b 走 Never、a 走 Host。
         it.uri_match_modes
             .insert("https://b.example.com".to_owned(), 5);
@@ -600,26 +615,30 @@ mod tests {
         );
     }
 
-    /// BaseDomain 与 browser-bridge matcher 语义一致（命中 / 不命中 / 解析失败）。
+    /// BaseDomain 对齐 Bitwarden eTLD+1 语义（兄弟子域 / 裸域 / PSL 隔离 / 端口）。
     #[test]
     fn base_domain_mode_matches_bridge_semantics() {
         let m = |i: &str, p: &str| matches_with_mode(MatchMode::BaseDomain, i, p);
-        // 相等域名 + 路径查询忽略。
         assert!(m("https://example.com/a?x=1", "https://example.com"));
-        // 子域命中（单向）。
+        // 父子域双向 + 兄弟子域互通（passport ↔ mail）。
         assert!(m("https://example.com", "https://sub.example.com"));
-        assert!(!m("https://sub.example.com", "https://example.com"));
-        // 伪后缀不算。
+        assert!(m("https://sub.example.com", "https://example.com"));
+        assert!(m("https://passport.isstech.com/", "https://mail.isstech.com/owa/auth/logon.aspx"));
+        assert!(m("isstech.com", "https://mail.isstech.com/"));
+        // 伪后缀与公共后缀/多租户托管严格隔离。
         assert!(!m("https://example.com", "https://badexample.com"));
-        // http/https 等价。
+        assert!(!m("https://a.com.cn", "https://b.com.cn"));
+        assert!(m("https://login.foo.com.cn", "https://mail.foo.com.cn"));
+        assert!(!m("https://alice.github.io", "https://bob.github.io"));
+        // IP / 内网保留 TLD 仅精确匹配。
+        assert!(!m("http://192.168.1.1", "http://192.168.1.2"));
+        assert!(!m("http://nas.local", "http://router.local"));
+        // scheme / 端口语义保留。
         assert!(m("http://example.com", "https://example.com"));
-        // 端口：显式 443 = 缺省；不同端口不命中。
         assert!(m("https://example.com:443", "https://example.com"));
         assert!(!m("https://example.com:8443", "https://example.com"));
-        // 其他 scheme 须完全相等。
         assert!(m("ftp://example.com/x", "ftp://example.com/y"));
         assert!(!m("ftp://example.com", "https://example.com"));
-        // 解析失败 → false。
         assert!(!m("not a url", "https://example.com"));
         assert!(!m("https://example.com", "not a url"));
     }

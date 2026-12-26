@@ -390,7 +390,12 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
         .iter()
         .filter(|item| {
             !locked_accounts.contains(item.account_id.as_str())
-                && bridge::matcher::item_matches(item, url, submit_url)
+                && bridge::matcher::item_matches_domains(
+                    item,
+                    url,
+                    submit_url,
+                    &vault.sync_state.equivalent_domains,
+                )
         })
         .map(|item| {
             let group = vault
@@ -540,3 +545,36 @@ pub fn resolve_socket_path(configured: &str) -> PathBuf {
 /// `set-login` 合并 / 保留语义（Wave 8 拆出，控本文件行数红线）。
 #[path = "browser_set_login.rs"]
 mod browser_set_login;
+
+#[cfg(test)]
+mod match_tests {
+    use super::*;
+
+    #[test]
+    fn vault_logins_matches_sibling_subdomain_and_equivalent_domains() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let vault = app.vault.as_mut().expect("demo vault");
+        let acc_id = vault.accounts[0].id.clone();
+        vault.sync_state.equivalent_domains = vec![vec![
+            "example.com".to_owned(),
+            "example.org".to_owned(),
+        ]];
+        let mut it = vault.items[0].clone();
+        it.id = "isstech-sso".to_owned();
+        it.account_id = acc_id;
+        it.name = "ISS SSO".to_owned();
+        it.username = "alice@isstech.com".to_owned();
+        it.urls = vec![
+            "https://passport.isstech.com/".to_owned(),
+            "https://login.example.com/".to_owned(),
+        ];
+        it.deleted = false;
+        vault.items.push(it);
+
+        let mail_hits = vault_logins(&app, "https://mail.isstech.com/owa/auth/logon.aspx", None);
+        assert!(mail_hits.iter().any(|e| e.uuid == "isstech-sso"));
+
+        let eq_hits = vault_logins(&app, "https://portal.example.org/signin", None);
+        assert!(eq_hits.iter().any(|e| e.uuid == "isstech-sso"));
+    }
+}
