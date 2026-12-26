@@ -139,7 +139,20 @@ fn poll_file_dialogs(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 节 1 外观：主题模式 / 六套强调色色板 / 紧凑模式。
+/// 缩放百分比下拉选项（标准六档；非标准合法值动态补一条目）。
+fn zoom_pct_options(cur: u16) -> Vec<(String, String)> {
+    let mut opts: Vec<(String, String)> = [85_u16, 90, 100, 110, 125, 140]
+        .iter()
+        .map(|pct| (pct.to_string(), format!("{pct}%")))
+        .collect();
+    let clamped = keyvault_core::config::clamp_zoom_pct(cur);
+    if !matches!(clamped, 85 | 90 | 100 | 110 | 125 | 140) {
+        opts.push((clamped.to_string(), format!("{clamped}%")));
+    }
+    opts
+}
+
+/// 节 1 外观：主题模式 / 六套强调色色板 / 紧凑模式 / AMOLED / 缩放 / 网站图标。
 fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
@@ -212,6 +225,76 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
             ui.switch(&mut app.set_compact, "紧凑模式（更小的间距与行高）").changed();
         });
+
+        // AMOLED 纯黑（立即生效并持久化；仅深色模式生效）。
+        form_row(ui, "AMOLED 纯黑", |ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                if ui
+                    .switch(&mut app.cfg.display.amoled, "启用纯黑背景")
+                    .changed()
+                {
+                    app.save_cfg();
+                }
+                ui.text("仅在深色模式下生效（背景切换为 #000000），浅色模式不受影响")
+                    .text_sm()
+                    .muted();
+            });
+        });
+
+        // 界面缩放（立即生效并持久化）。
+        let cur_zoom = keyvault_core::config::clamp_zoom_pct(app.cfg.display.ui_zoom_pct);
+        let mut zoom_val = cur_zoom.to_string();
+        let zoom_opts = zoom_pct_options(cur_zoom);
+        form_row(ui, "界面缩放", |ui| {
+            if ui.select(&mut zoom_val, &zoom_opts).w(160).changed()
+                && let Ok(pct) = zoom_val.parse::<u16>()
+            {
+                app.cfg.display.ui_zoom_pct = keyvault_core::config::clamp_zoom_pct(pct);
+                app.save_cfg();
+            }
+        });
+
+        // 字号缩放（立即生效并持久化）。
+        let cur_text = keyvault_core::config::clamp_zoom_pct(app.cfg.display.text_scale_pct);
+        let mut text_val = cur_text.to_string();
+        let text_opts = zoom_pct_options(cur_text);
+        form_row(ui, "字号缩放", |ui| {
+            if ui.select(&mut text_val, &text_opts).w(160).changed()
+                && let Ok(pct) = text_val.parse::<u16>()
+            {
+                app.cfg.display.text_scale_pct = keyvault_core::config::clamp_zoom_pct(pct);
+                app.save_cfg();
+            }
+        });
+
+        // 网站图标隐私开关 + 清空缓存按钮（立即生效并持久化）。
+        let mut clear_favicons = false;
+        form_row(ui, "网站图标", |ui| {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    if ui
+                        .switch(
+                            &mut app.cfg.display.favicon_enabled,
+                            "联网拉取网站图标（Favicon）",
+                        )
+                        .changed()
+                    {
+                        crate::favicons::set_enabled(app.cfg.display.favicon_enabled);
+                        app.save_cfg();
+                    }
+                    if ui.button("清空图标缓存").outline().small().clicked() {
+                        clear_favicons = true;
+                    }
+                });
+                ui.text("开启后将向保存的网址域名直连请求图标（仅 HTTPS、拒绝内网/IP），关闭时不产生任何网络或磁盘访问")
+                    .text_sm()
+                    .muted();
+            });
+        });
+        if clear_favicons {
+            crate::favicons::clear_cache();
+            app.toast_ok("已清空图标缓存", "本地 Favicon 缓存已清除");
+        }
     });
 }
 
@@ -585,5 +668,18 @@ mod tests {
             "lock_on_close 时当前值显示为 close，无需动态条目"
         );
         assert!(opts.iter().any(|(v, l)| v == "close" && l == "关闭窗口时"));
+    }
+
+    /// 缩放百分比选项：标准六档齐备；非标准值钳制后动态补条目。
+    #[test]
+    fn zoom_pct_options_table() {
+        let std_opts = zoom_pct_options(100);
+        assert_eq!(std_opts.len(), 6);
+        assert!(std_opts.iter().any(|(v, l)| v == "85" && l == "85%"));
+        assert!(std_opts.iter().any(|(v, l)| v == "140" && l == "140%"));
+        let custom_opts = zoom_pct_options(105);
+        assert!(custom_opts.iter().any(|(v, l)| v == "105" && l == "105%"));
+        let zero_opts = zoom_pct_options(0);
+        assert_eq!(zero_opts.len(), 6);
     }
 }

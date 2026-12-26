@@ -123,8 +123,21 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 app.toast_err("保存失败", e.to_string());
             }
         }
-        // 类型图标 + 关闭按钮。
-        ui.icon(kind_icon(d.tag)).size(16).text_color(muted_fg);
+        // 类型图标 / Favicon + 关闭按钮。
+        let fav = (!d.url.is_empty())
+            .then(|| {
+                crate::favicons::get_or_queue(
+                    app.cfg.display.favicon_enabled,
+                    &d.url,
+                    ui.waker(),
+                )
+            })
+            .flatten();
+        if let Some(bmp) = fav {
+            ui.image(&bmp).size(18, 18);
+        } else {
+            ui.icon(kind_icon(d.tag)).size(16).text_color(muted_fg);
+        }
         if ui
             .button("")
             .ghost()

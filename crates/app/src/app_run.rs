@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cpui::{App, AppControl, Appearance, Ui, Window};
+use cpui::{App, AppControl, Appearance, TextScale, Ui, Window};
 use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
 use keyvault_core::bitwarden::{apply_sync, set_mapping};
@@ -13,7 +13,7 @@ use keyvault_core::config::ThemeMode;
 use crate::app::KeyVaultApp;
 use crate::bus::{AppMsg, CloudSendOutcome, SyncOutcome, UiBus};
 use crate::platform;
-use crate::theme::build_theme;
+use crate::theme::build_theme_ext;
 use crate::toast_state::ToastTone;
 
 /// keyvaultd 心跳间隔：每 30 秒一次 `attach()` + `prompt_list()` 轮询。
@@ -50,32 +50,33 @@ impl App for KeyVaultApp {
         // Wave 10 P1-17：窗口防截图（幂等；allow_screenshots=false 时生效，
         // Windows/macOS 平台 API，Linux 由合成器决定——见 window_privacy.rs）。
         crate::window_privacy::apply(ui, self.cfg.allow_screenshots);
-        // 主题注入：跟随设置草稿，即时生效。Wave 5.6 性能优化：三元组
-        // （`set_theme` / `set_accent` / `set_compact`）不变时跳过重建——
-        // local 缓存初值 `None` 与任何真实三元组不等 → 首帧必设一次；
-        // 纯重绘帧（指针移动 / TOTP 倒计时）不再重复 build_theme×2。
-        // 设置页改动主题 / 强调色 / 紧凑模式 → 下帧比较不等 → 重设，体验不变。
+        // 主题 / AMOLED / 缩放缓存：不变时跳过重建。
         let theme_needs_apply = ui.local_mut(
             "theme_settings_cache",
-            || None::<(ThemeMode, u32, bool)>,
-            |cache: &mut Option<(ThemeMode, u32, bool)>| {
-                let current = (self.set_theme, self.set_accent, self.set_compact);
-                let hit = *cache == Some(current);
-                *cache = Some(current);
-                // 命中（三元组与上次一致）→ 无需重设；未命中 → 需要下发主题。
+            || None::<(ThemeMode, u32, bool, bool, u16, u16)>,
+            |c| {
+                let cur = (
+                    self.set_theme, self.set_accent, self.set_compact,
+                    self.cfg.display.amoled, self.cfg.display.ui_zoom_pct,
+                    self.cfg.display.text_scale_pct,
+                );
+                let hit = *c == Some(cur);
+                *c = Some(cur);
                 !hit
             },
         );
         if theme_needs_apply {
-            let light = build_theme(false, self.set_accent, self.set_compact);
-            let dark = build_theme(true, self.set_accent, self.set_compact);
+            let light = build_theme_ext(false, self.set_accent, self.set_compact, false);
+            let dark = build_theme_ext(true, self.set_accent, self.set_compact, self.cfg.display.amoled);
             ui.set_themes(light, dark);
-            let appearance = match self.set_theme {
+            ui.set_appearance(match self.set_theme {
                 ThemeMode::System => Appearance::System,
                 ThemeMode::Light => Appearance::Light,
                 ThemeMode::Dark => Appearance::Dark,
-            };
-            ui.set_appearance(appearance);
+            });
+            ui.set_zoom(self.cfg.display.ui_zoom_factor());
+            let pct = keyvault_core::config::clamp_zoom_pct(self.cfg.display.text_scale_pct);
+            ui.set_text_scale(if pct == 100 { TextScale::System } else { TextScale::Fixed(self.cfg.display.text_scale_factor()) });
         }
         ui.set_toast_position(cpui::ToastPosition::BottomRight);
 
@@ -610,7 +611,7 @@ impl App for KeyVaultApp {
                 AppMsg::BiometricAvailability(avail) => {
                     crate::biometric::set_availability(avail);
                 }
-                AppMsg::BiometricCacheUpdated => {}
+                AppMsg::BiometricCacheUpdated | AppMsg::Redraw => {}
                 AppMsg::BiometricDone {
                     purpose,
                     vault_path,
@@ -744,38 +745,31 @@ impl App for KeyVaultApp {
             }
         }
 
-        // ===== 自动同步调度（Bitwarden 拉推 + WebDAV / 同步文件夹）=====
+        // ===== 自动同步调度 =====
         crate::bw_auto_sync::poll(self);
         crate::remote_sync_ui::poll(self);
-
-        // ===== 剪贴板自动清空 =====
         if let Some(deadline) = self.clipboard_deadline
-            && std::time::Instant::now() >= deadline {
-                self.clear_clipboard_now();
-                self.push_toast(ToastTone::Info, "剪贴板已清空", "敏感内容已按设置自动清除");
-            }
-
-        // ===== 自动锁定 =====
+            && std::time::Instant::now() >= deadline
+        {
+            self.clear_clipboard_now();
+            self.push_toast(ToastTone::Info, "剪贴板已清空", "敏感内容已按设置自动清除");
+        }
         if !self.locked
             && let Some(deadline) = self.auto_lock_deadline
-                && std::time::Instant::now() >= deadline {
-                    self.lock_now();
-                    self.push_toast(ToastTone::Warning, "已自动锁定", "长时间无操作");
-                }
-
-        // ===== 重开主窗（Wayland 下取代 hide_window/show_window 的正确做法） =====
+            && std::time::Instant::now() >= deadline
+        {
+            self.lock_now();
+            self.push_toast(ToastTone::Warning, "已自动锁定", "长时间无操作");
+        }
         if self.reopen_main && !self.should_quit {
             self.reopen_main = false;
             let token = self.reopen_main_token.take();
             app.open_window(Window::MAIN, self.main_window_options());
             app.focus_window_with_token(Window::MAIN, token.as_deref());
         }
-
-        // ===== 常驻判定：主动退出，或无窗口且无法托盘驻留时才退出 =====
         let quit_now = self.should_quit
             || app.windows().is_empty() && (!self.set_close_tray || self.tray.is_none());
         if quit_now {
-            // 退出前停止浏览器桥接监听与 SSH Agent 守护进程（防遗留 socket）。
             crate::browser::stop_bridge(self);
             crate::ssh_agent_ui::stop(self);
             self.save_cfg();
@@ -784,8 +778,6 @@ impl App for KeyVaultApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
-        // close-to-tray：主窗关闭请求只保存配置并返回（不退出不隐藏），
-        // 由 update 的常驻判定决定是否真正退出；启用「关闭即锁」时先清空内存锁定。
         if window == Window::MAIN {
             if self.cfg.lock_on_close && !self.locked && !crate::views::daemon_vault::is_active() {
                 self.lock_now();

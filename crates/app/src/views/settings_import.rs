@@ -138,6 +138,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 文件对话框轮询（每帧、无条件、任何按钮分支之前）=====
     poll_file_dialogs(app, ui);
     poll_restore_dialogs(app, ui);
+    super::settings_pass_import::poll_file_dialog(app, ui);
 
     let t = ui.theme();
     let card = card_style(&t);
@@ -196,6 +197,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // ===== 灾备恢复 + CSV 导出（Wave 10）=====
     render_restore(app, ui);
+    super::settings_pass_import::render(app, ui);
     csv::render(app, ui);
 }
 

@@ -49,6 +49,7 @@ fn demo_cfg() -> AppConfig {
     attachment_max_mb: 16,
     language: "zh-CN".to_owned(),
     auto_type_hotkey: "ctrl-alt-t".to_owned(),
+    display: Default::default(),
     }
 }
 
@@ -344,6 +345,25 @@ fn export_offscreen_screenshots() {
         let _ = ctx.frame(&mut target, &mut view);
         save_png(target.snapshot(), &file);
         crate::pin_unlock::set_test_store_path(None);
+        assert!(file.is_file());
+    }
+
+    // ===== Vault AMOLED 纯黑深色主题（Wave 10.5）=====
+    {
+        let mut app = make_demo_app(Tab::Vault, true);
+        app.cfg.display.amoled = true;
+        let file = out.join("vault_amoled_dark.png");
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0)
+            .expect("离屏目标创建失败：本机需有可用系统字体（含 CJK，如 Noto Sans CJK）");
+        let mut ctx = Context::new(crate::theme::build_theme_ext(
+            true,
+            app.set_accent,
+            app.set_compact,
+            true,
+        ));
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        save_png(target.snapshot(), &file);
         assert!(file.is_file());
     }
 }

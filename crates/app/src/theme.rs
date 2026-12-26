@@ -30,22 +30,49 @@ pub const ACCENT_PRESETS: &[AccentPreset] = &[
 
 /// 构建主题：三层表面梯度 + 种子强调色 + 紧凑密度。
 pub fn build_theme(dark: bool, seed_rgb: u32, compact: bool) -> Theme {
+    build_theme_ext(dark, seed_rgb, compact, false)
+}
+
+/// 构建主题（扩展）：支持在深色模式下启用 AMOLED 纯黑表面。
+pub fn build_theme_ext(dark: bool, seed_rgb: u32, compact: bool, amoled: bool) -> Theme {
     let accent = Color::hex(seed_rgb);
     let mut base = if dark {
+        let (background, surface, muted, border, border_strong, foreground, muted_foreground) =
+            if amoled {
+                (
+                    Color::hex(0x000000),
+                    Color::hex(0x09090C),
+                    Color::hex(0x121218),
+                    Color::hex(0x262632),
+                    Color::hex(0x3D3D4E),
+                    Color::hex(0xF1F5F9),
+                    Color::hex(0x94A3B8),
+                )
+            } else {
+                // 暗色边框（Wave 5.6 对比度修正）：输入框静止边框取 `border`
+                // （field_frame：hover 混向 border_strong、focus 混向 accent），
+                // 旧值 0x283142 / 0x3B475E 相对 surface 0x161B24 每通道仅差
+                // 18~29（发灰、辨识度不足）——加深为 0x364254 / 0x4A5874
+                // （亮度 48→65 / 70→88，与背景差约 38 / 55），肉眼可辨且仍低于
+                // 主流暗色库（zinc-600 ≈ 82）的亮度，低对比美学保持。
+                (
+                    Color::hex(0x0E1117),
+                    Color::hex(0x161B24),
+                    Color::hex(0x1E2532),
+                    Color::hex(0x364254),
+                    Color::hex(0x4A5874),
+                    Color::hex(0xE8ECF4),
+                    Color::hex(0x94A3B8),
+                )
+            };
         Theme {
-            background: Color::hex(0x0E1117),
-            surface: Color::hex(0x161B24),
-            muted: Color::hex(0x1E2532),
-            // 暗色边框（Wave 5.6 对比度修正）：输入框静止边框取 `border`
-            // （field_frame：hover 混向 border_strong、focus 混向 accent），
-            // 旧值 0x283142 / 0x3B475E 相对 surface 0x161B24 每通道仅差
-            // 18~29（发灰、辨识度不足）——加深为 0x364254 / 0x4A5874
-            // （亮度 48→65 / 70→88，与背景差约 38 / 55），肉眼可辨且仍低于
-            // 主流暗色库（zinc-600 ≈ 82）的亮度，低对比美学保持。
-            border: Color::hex(0x364254),
-            border_strong: Color::hex(0x4A5874),
-            foreground: Color::hex(0xE8ECF4),
-            muted_foreground: Color::hex(0x94A3B8),
+            background,
+            surface,
+            muted,
+            border,
+            border_strong,
+            foreground,
+            muted_foreground,
             success: Color::hex(0x22C55E),
             warning: Color::hex(0xF59E0B),
             danger: Color::hex(0xEF4444),
@@ -466,4 +493,31 @@ pub fn fmt_bytes(bytes: u64) -> String {
 pub fn fmt_entropy(bits: f64) -> String {
     let (label, _) = keyvault_core::generator::entropy_label(bits);
     format!("{bits:.1} 位 · {label}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amoled_only_affects_dark_theme() {
+        let dark_amoled = build_theme_ext(true, 0x3B63D6, false, true);
+        let dark_regular = build_theme(true, 0x3B63D6, false);
+        let light_amoled = build_theme_ext(false, 0x3B63D6, false, true);
+        let light_regular = build_theme(false, 0x3B63D6, false);
+
+        assert_eq!(dark_amoled.background, Color::hex(0x000000));
+        assert_eq!(dark_amoled.surface, Color::hex(0x09090C));
+        assert_eq!(dark_amoled.muted, Color::hex(0x121218));
+        assert_eq!(dark_amoled.border, Color::hex(0x262632));
+        assert_eq!(dark_amoled.border_strong, Color::hex(0x3D3D4E));
+        assert_eq!(dark_amoled.foreground, Color::hex(0xF1F5F9));
+        assert_eq!(dark_amoled.muted_foreground, Color::hex(0x94A3B8));
+        assert_ne!(dark_amoled.background, dark_regular.background);
+        assert_eq!(dark_amoled.success, dark_regular.success);
+        assert_eq!(dark_amoled.warning, dark_regular.warning);
+        assert_eq!(dark_amoled.danger, dark_regular.danger);
+        assert_ne!(light_amoled.background, Color::hex(0x000000));
+        assert_eq!(light_amoled.background, light_regular.background);
+    }
 }

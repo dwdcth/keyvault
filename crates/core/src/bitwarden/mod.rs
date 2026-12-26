@@ -27,6 +27,7 @@
 //! 测试纪律：全部端到端测试走本地 `std::net::TcpListener` 假服务器回环
 //! （prelogin → token → sync → 解密 → 创建 / 修改 → 冲突检测），绝不依赖外网。
 
+pub mod auth_requests;
 pub mod client;
 pub mod client_extra;
 pub mod conflict;
@@ -37,6 +38,9 @@ pub mod send_extra;
 pub mod sync;
 pub mod sync_extra;
 
+pub use auth_requests::{
+    AuthRequestDto, auth_request_fingerprint, list_auth_requests, respond_auth_request,
+};
 pub use client::{
     BitwardenClient, LoginSecrets, TwoFactorCallback, TwoFactorPrompt, TwoFactorProvider,
 };

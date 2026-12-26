@@ -135,6 +135,8 @@ pub enum AppMsg {
     /// 更新检查完成（Wave 10 P1-28b；设置页按钮显式触发，默认不联网）。
     /// 消费落点：`app_run.rs` 消息臂 → `crate::update_check::on_result(result)`。
     UpdateCheckDone(Result<crate::update_check::ReleaseInfo, String>),
+    /// 通用纯唤醒重绘消息（后台结果已写入模块级状态，通知主循环消费刷新）。
+    Redraw,
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。

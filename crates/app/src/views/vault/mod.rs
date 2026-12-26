@@ -165,6 +165,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         );
     }
 
+    let (fav_enabled, waker) = (app.cfg.display.favicon_enabled, ui.waker());
     let rows: Vec<RowView> = ids
         .iter()
         .filter_map(|id| {
@@ -175,6 +176,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 name: item.name.clone(),
                 icon: kind_icon(item.kind_tag()),
                 icon_color: if item.deleted { danger } else { muted_fg },
+                favicon: (!item.deleted)
+                    .then(|| item.primary_url())
+                    .flatten()
+                    .and_then(|u| crate::favicons::get_or_queue(fav_enabled, u, waker.clone())),
                 kind_label: item.kind_tag().label(),
                 username: if item.username.is_empty() {
                     "—".to_owned()
@@ -386,7 +391,11 @@ fn item_table(
         // 名称：类型图标 + ghost 按钮（整行可点击）。
         row.cell(|ui| {
             ui.row().gap(7).items_center().children(|ui| {
-                ui.icon(r.icon).size(14).text_color(r.icon_color);
+                if let Some(bmp) = &r.favicon {
+                    ui.image(bmp).size(16, 16);
+                } else {
+                    ui.icon(r.icon).size(14).text_color(r.icon_color);
+                }
                 if ui
                     .button(r.name.as_str())
                     .ghost()
@@ -434,6 +443,8 @@ struct RowView {
     icon: IconName,
     /// 类型图标颜色（回收站条目偏红）。
     icon_color: Color,
+    /// 可选网站图标（启用 Favicon 且命中缓存时渲染）。
+    favicon: Option<cpui::Bitmap>,
     /// 类型中文名。
     kind_label: &'static str,
     /// 用户名（空显示为 —）。

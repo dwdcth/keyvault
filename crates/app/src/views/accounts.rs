@@ -144,6 +144,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut pending_edit: Vec<String> = Vec::new();
     let mut pending_sync: Vec<(String, CardKind)> = Vec::new();
     let mut pending_push: Vec<(String, CardKind)> = Vec::new();
+    let mut pending_auth_req: Vec<String> = Vec::new();
     let mut pending_lock: Vec<String> = Vec::new();
     let mut pending_delete: Vec<String> = Vec::new();
     let mut pending_kdbx_export: Vec<(String, String)> = Vec::new();
@@ -153,6 +154,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut edit = false;
             let mut sync = false;
             let mut push = false;
+            let mut auth_req = false;
             let mut lock = false;
             let mut delete = false;
             let mut export_kdbx = false;
@@ -163,6 +165,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     &mut edit,
                     &mut sync,
                     &mut push,
+                    &mut auth_req,
                     &mut lock,
                     &mut delete,
                     &mut export_kdbx,
@@ -176,6 +179,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             if push {
                 pending_push.push((card.id.clone(), card.kind));
+            }
+            if auth_req {
+                pending_auth_req.push(card.id.clone());
             }
             if lock {
                 pending_lock.push(card.id.clone());
@@ -200,6 +206,20 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 同步 / 推送派发在 `accounts_sync`（行数红线拆分）。
     super::accounts_sync::dispatch_sync(app, pending_sync);
     super::accounts_sync::dispatch_push(app, pending_push);
+    for id in pending_auth_req {
+        if app.bw_session_account.as_deref() == Some(id.as_str())
+            && let (Some(bus), Some(client)) = (app.bus.clone(), app.bw_session.clone())
+        {
+            super::modals_auth_request::open(id, &bus, client, app.lock_epoch);
+        } else {
+            app.push_toast(
+                crate::app::ToastTone::Info,
+                "需要先登录同步",
+                "请先完成 Bitwarden 同步登录再审批登录请求",
+            );
+            app.bw_sync_target = Some(id);
+        }
+    }
     dispatch_lock(app, pending_lock);
     dispatch_delete(app, pending_delete);
     // KeePass 账户「导出 .kdbx4」：转 modals_kdbx 弹窗收集路径与口令。
@@ -279,6 +299,7 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
     if app.bw_session_account.as_deref() == Some(id) {
         app.bw_session = None;
         app.bw_session_account = None;
+        super::modals_auth_request::clear_on_lock();
     }
     // 右侧详情可能正指向被删除的条目 → 清空。
     if let Some(sel) = app.vault_selected.clone() {
@@ -351,6 +372,7 @@ fn render_card(
     edit: &mut bool,
     sync: &mut bool,
     push: &mut bool,
+    auth_req: &mut bool,
     lock: &mut bool,
     delete: &mut bool,
     export_kdbx: &mut bool,
@@ -425,6 +447,18 @@ fn render_card(
                         .clicked()
                 {
                     *push = true;
+                }
+                if card.kind == CardKind::Bitwarden
+                    && ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .icon(IconName::ShieldCheck)
+                        .tooltip("审批无密码登录请求")
+                        .clicked()
+                {
+                    *auth_req = true;
                 }
                 // 导出 .kdbx4 只在 KeePass 卡（Wave 7：弹窗收集路径与口令）。
                 if card.kind == CardKind::Kdbx

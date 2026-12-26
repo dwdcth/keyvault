@@ -69,7 +69,7 @@ pub mod keys;
 pub mod ops;
 
 pub use keys::{fingerprint_of_public, generate, user_id_of_public, PgpKeyPair};
-pub use ops::{decrypt_text, encrypt_text, sign_text, verify_text};
+pub use ops::{decrypt_bytes, decrypt_text, encrypt_bytes, encrypt_text, sign_text, verify_text};
 
 /// 本 crate 错误类型（thiserror；对上层只呈现字符串文案）。
 #[derive(Debug, thiserror::Error)]

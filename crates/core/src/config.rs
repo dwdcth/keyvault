@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+#[path = "config_display.rs"]
+mod config_display;
+pub use config_display::{DisplayConfig, ZOOM_MAX_PCT, ZOOM_MIN_PCT, clamp_zoom_pct};
+
 /// 最近一次 [`load`] 是否遭遇读取错误或 TOML 解析失败（`NotFound` 不置位）。
 static LAST_LOAD_CORRUPT: AtomicBool = AtomicBool::new(false);
 
@@ -271,6 +275,9 @@ pub struct AppConfig {
     /// Auto-Type 全局热键（Wave 10，默认 `ctrl-alt-t`）。
     #[serde(default = "default_auto_type_hotkey")]
     pub auto_type_hotkey: String,
+    /// 显示与图标隐私配置（Wave 10.5：AMOLED / 缩放 / Favicon 开关）。
+    #[serde(default)]
+    pub display: DisplayConfig,
 }
 
 /// 附件上限默认值（16 MiB）。
@@ -574,6 +581,7 @@ impl Default for AppConfig {
             attachment_max_mb: default_attachment_max_mb(),
             language: default_language(),
             auto_type_hotkey: default_auto_type_hotkey(),
+            display: DisplayConfig::default(),
         }
     }
 }

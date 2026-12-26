@@ -8,6 +8,8 @@
 //! - 解密走 [`pgp::composed::Message::decrypt`]（口令错误 / 收件人不符 /
 //!   报文损坏均返回 `Err`，统一映射到 [`GpgError::Decrypt`]）。
 
+use std::io::Read;
+
 use pgp::composed::{
     ArmorOptions, Deserializable, DetachedSignature, Message, MessageBuilder, SignedPublicKey,
     SignedSecretKey,
@@ -16,7 +18,7 @@ use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::Signature;
-use pgp::types::{KeyDetails, Password};
+use pgp::types::{CompressionAlgorithm, KeyDetails, Password};
 
 use crate::GpgError;
 
@@ -61,19 +63,48 @@ pub fn verify_text(
         .map_err(|e| GpgError::Verify(format!("验签失败：{e}")))
 }
 
+enum EncryptedOutput {
+    Armored(String),
+    Binary(Vec<u8>),
+}
+
 /// 文本加密：对全部收件人公钥（至少 1 条）加密 `text`，输出 ASCII Armor
 /// 加密报文（`-----BEGIN PGP MESSAGE-----`，SEIPDv1 + AES256）。
 ///
 /// 每个收件人取其首个「算法可加密且绑定签名声明加密用途」的子键；无合格
 /// 子键时回退到可加密的主键；两者皆无则报错。
 pub fn encrypt_text(recipients: &[&str], text: &str) -> Result<String, GpgError> {
+    match encrypt_inner(recipients, text, None, true)? {
+        EncryptedOutput::Armored(armored) => Ok(armored),
+        EncryptedOutput::Binary(_) => unreachable!("armored mode always returns Armored"),
+    }
+}
+
+/// 二进制 OpenPGP 加密：对全部收件人公钥加密 `text`，输出原始二进制报文
+/// （SEIPDv1 + AES256，匹配 `pass` `.gpg` 文件的常见形态）。
+pub fn encrypt_bytes(recipients: &[&str], text: &str) -> Result<Vec<u8>, GpgError> {
+    match encrypt_inner(recipients, text, None, false)? {
+        EncryptedOutput::Binary(bytes) => Ok(bytes),
+        EncryptedOutput::Armored(_) => unreachable!("binary mode always returns Binary"),
+    }
+}
+
+fn encrypt_inner(
+    recipients: &[&str],
+    text: &str,
+    compression: Option<CompressionAlgorithm>,
+    armored: bool,
+) -> Result<EncryptedOutput, GpgError> {
     if recipients.is_empty() {
         return Err(GpgError::Encrypt("收件人公钥列表为空（至少 1 条）".to_owned()));
     }
     let mut rng = rand::rng();
 
-    let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec())
-        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec());
+    if let Some(alg) = compression {
+        builder.compression(alg);
+    }
+    let mut builder = builder.seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
 
     for armored_recipient in recipients {
         let public = parse_public(armored_recipient)?;
@@ -98,9 +129,17 @@ pub fn encrypt_text(recipients: &[&str], text: &str) -> Result<String, GpgError>
         }
     }
 
-    builder
-        .to_armored_string(&mut rng, ArmorOptions::default())
-        .map_err(|e| GpgError::Encrypt(format!("加密报文 Armor 导出失败：{e}")))
+    if armored {
+        builder
+            .to_armored_string(&mut rng, ArmorOptions::default())
+            .map(EncryptedOutput::Armored)
+            .map_err(|e| GpgError::Encrypt(format!("加密报文 Armor 导出失败：{e}")))
+    } else {
+        builder
+            .to_vec(&mut rng)
+            .map(EncryptedOutput::Binary)
+            .map_err(|e| GpgError::Encrypt(format!("加密报文二进制导出失败：{e}")))
+    }
 }
 
 /// 文本解密：私钥 + 口令解出明文；口令错误 / 收件人不符 / 报文损坏 →
@@ -116,8 +155,48 @@ pub fn decrypt_text(
     let (message, _headers) = Message::from_string(armored_message)
         .map_err(|e| GpgError::Decrypt(format!("加密报文解析失败：{e}")))?;
 
+    decrypt_message(&secret, &pw, message)
+}
+
+/// 解密明文流式读取硬上限（4 MiB，防止恶意压缩 OpenPGP 报文造成解压炸弹 OOM）。
+const MAX_PLAINTEXT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 原始字节解密：优先按二进制 OpenPGP 报文解析（`pass` `.gpg` 文件默认形态），
+/// 解析失败时若为合法 UTF-8 则回退按 ASCII Armor 解析；自动流式解压（上限 4 MiB）并校验 UTF-8。
+pub fn decrypt_bytes(
+    armored_secret: &str,
+    password: Option<&str>,
+    raw_bytes: &[u8],
+) -> Result<String, GpgError> {
+    let secret = parse_secret(armored_secret)?;
+    let pw = password_of(password);
+
+    let bin_err = match Message::from_bytes(raw_bytes) {
+        Ok(message) => return decrypt_message(&secret, &pw, message),
+        Err(e) => e,
+    };
+    if let Ok(armored) = std::str::from_utf8(raw_bytes) {
+        match Message::from_string(armored) {
+            Ok((message, _headers)) => return decrypt_message(&secret, &pw, message),
+            Err(armor_err) => {
+                return Err(GpgError::Decrypt(format!(
+                    "加密报文解析失败（二进制：{bin_err}；Armor：{armor_err}）"
+                )));
+            }
+        }
+    }
+    Err(GpgError::Decrypt(format!(
+        "加密报文解析失败（二进制 OpenPGP：{bin_err}，且非 UTF-8 ASCII Armor）"
+    )))
+}
+
+fn decrypt_message(
+    secret: &SignedSecretKey,
+    pw: &Password,
+    message: Message<'_>,
+) -> Result<String, GpgError> {
     let mut decrypted = message
-        .decrypt(&pw, &secret)
+        .decrypt(pw, secret)
         .map_err(|e| GpgError::Decrypt(format!("解密失败（口令错误或收件人不符）：{e}")))?;
     if decrypted.is_compressed() {
         decrypted = decrypted
@@ -125,9 +204,18 @@ pub fn decrypt_text(
             .map_err(|e| GpgError::Decrypt(format!("解压失败：{e}")))?;
     }
 
-    let plaintext = decrypted
-        .as_data_vec()
+    // 流式限长读取（Read::take(MAX+1)），防止解压炸弹一次性撑爆内存。
+    let mut plaintext = Vec::new();
+    decrypted
+        .take(MAX_PLAINTEXT_BYTES + 1)
+        .read_to_end(&mut plaintext)
         .map_err(|e| GpgError::Decrypt(format!("明文读取失败：{e}")))?;
+    if plaintext.len() as u64 > MAX_PLAINTEXT_BYTES {
+        return Err(GpgError::Decrypt(format!(
+            "明文超过安全上限（{} MiB），已拒绝解压",
+            MAX_PLAINTEXT_BYTES / (1024 * 1024)
+        )));
+    }
     String::from_utf8(plaintext)
         .map_err(|e| GpgError::Decrypt(format!("明文不是合法 UTF-8：{e}")))
 }
@@ -159,4 +247,29 @@ fn usable_for_encryption(algorithm: PublicKeyAlgorithm, signatures: &[Signature]
             let flags = sig.key_flags();
             flags.encrypt_comms() || flags.encrypt_storage()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decrypt_bytes_handles_compressed_binary_message() {
+        let kp = crate::generate("Pass <pass@example.com>", None).expect("generate");
+        let text = "secret-line-1\nusername: alice\nurl: https://example.com\n";
+        let bytes = match encrypt_inner(
+            &[kp.armored_public.as_str()],
+            text,
+            Some(CompressionAlgorithm::ZIP),
+            false,
+        )
+        .expect("encrypt compressed binary")
+        {
+            EncryptedOutput::Binary(b) => b,
+            EncryptedOutput::Armored(_) => unreachable!(),
+        };
+        assert!(!bytes.starts_with(b"-----BEGIN"));
+        let plain = decrypt_bytes(&kp.armored_secret, None, &bytes).expect("decrypt compressed");
+        assert_eq!(plain, text);
+    }
 }

@@ -236,6 +236,14 @@ impl UserKey {
         Ok(Self { enc_key, mac_key })
     }
 
+    /// 导出 64 字节原始材料（enc_key || mac_key；析构擦除，仅供 AuthRequests 包装）。
+    pub(crate) fn to_raw_64(&self) -> zeroize::Zeroizing<[u8; 64]> {
+        let mut out = zeroize::Zeroizing::new([0_u8; 64]);
+        out[..32].copy_from_slice(&self.enc_key);
+        out[32..].copy_from_slice(&self.mac_key);
+        out
+    }
+
     /// 解密协议密文。
     ///
     /// - `2.`：常量时间验 mac_key 对 iv||data 的 HMAC-SHA256 → AES-256-CBC-PKCS7 解密；

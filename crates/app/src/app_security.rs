@@ -110,8 +110,11 @@ impl KeyVaultApp {
         crate::views::vault::clear_preview();
         crate::views::modals_kdbx::clear_on_lock();
         crate::views::settings_gpg::clear_on_lock();
+        crate::views::settings_pass_import::clear_on_lock();
         crate::views::settings_crypto::clear_on_lock();
         crate::views::modals_account_edit::clear_on_lock();
+        crate::views::modals_auth_request::clear_on_lock();
+        crate::favicons::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();
         crate::remote_sync_ui::clear_on_lock();
         // Wave10 审查修复：reprompt 门 / 2FA 待决 / 体检 busy / relay 在途。

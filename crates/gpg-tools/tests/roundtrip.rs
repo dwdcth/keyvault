@@ -5,8 +5,8 @@
 //! 不 spawn 外部 gpg 进程、不读网络、不落盘。
 
 use keyvault_gpg_tools::{
-    decrypt_text, encrypt_text, fingerprint_of_public, generate, sign_text, user_id_of_public,
-    verify_text, GpgError,
+    decrypt_bytes, decrypt_text, encrypt_bytes, encrypt_text, fingerprint_of_public, generate,
+    sign_text, user_id_of_public, verify_text, GpgError,
 };
 use pgp::composed::{Deserializable, SignedPublicKey, SignedSecretKey};
 use pgp::types::KeyDetails;
@@ -172,4 +172,52 @@ fn malformed_armor_inputs_are_rejected() {
 
     let err = generate("   ", None).expect_err("blank user id must fail");
     assert!(matches!(err, GpgError::Key(_)), "got {err:?}");
+}
+
+#[test]
+fn binary_encrypt_decrypt_roundtrip_and_wrong_password() {
+    let alice = generate(ALICE, Some("pass-store-secret")).expect("generate alice");
+    let bob = generate(BOB, None).expect("generate bob");
+
+    let binary = encrypt_bytes(&[&alice.armored_public], SECRET_TEXT).expect("encrypt_bytes");
+    assert!(!binary.starts_with(b"-----BEGIN"), "output must be binary OpenPGP");
+
+    let plain = decrypt_bytes(&alice.armored_secret, Some("pass-store-secret"), &binary)
+        .expect("decrypt_bytes with password");
+    assert_eq!(plain, SECRET_TEXT);
+
+    let err = decrypt_bytes(&alice.armored_secret, Some("wrong-pass"), &binary)
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, GpgError::Decrypt(_)), "got {err:?}");
+
+    let err = decrypt_bytes(&bob.armored_secret, None, &binary)
+        .expect_err("wrong recipient must fail");
+    assert!(matches!(err, GpgError::Decrypt(_)), "got {err:?}");
+}
+
+#[test]
+fn decrypt_bytes_falls_back_to_ascii_armor_and_rejects_garbage() {
+    let alice = generate(ALICE, None).expect("generate alice");
+    let armored = encrypt_text(&[&alice.armored_public], SECRET_TEXT).expect("encrypt_text");
+
+    let plain = decrypt_bytes(&alice.armored_secret, None, armored.as_bytes())
+        .expect("armor fallback must succeed");
+    assert_eq!(plain, SECRET_TEXT);
+
+    for bad in [&b""[..], &b"not openpgp data"[..]] {
+        let err = decrypt_bytes(&alice.armored_secret, None, bad)
+            .expect_err("invalid payload must fail");
+        assert!(matches!(err, GpgError::Decrypt(_)), "got {err:?}");
+    }
+}
+
+#[test]
+fn decrypt_bytes_rejects_oversized_plaintext_decompression_bomb() {
+    let alice = generate(ALICE, None).expect("generate alice");
+    // 4 MiB + 128 B 高重复度明文（压缩后远小于 1 MiB），必须被流式读取上限拒绝。
+    let huge = "A".repeat(4 * 1024 * 1024 + 128);
+    let binary = encrypt_bytes(&[&alice.armored_public], &huge).expect("encrypt huge");
+    let err = decrypt_bytes(&alice.armored_secret, None, &binary)
+        .expect_err("oversized plaintext must be rejected");
+    assert!(matches!(err, GpgError::Decrypt(ref m) if m.contains("上限")), "got {err:?}");
 }

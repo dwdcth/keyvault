@@ -231,6 +231,8 @@ pub struct BitwardenClient {
     /// 密文 DTO 列表；Wave 10.1 P1-7：本地未托管 Passkey 的条目被
     /// `update_cipher` 全量覆盖时透传原密文，防清空远端 Passkeys）。
     pub(crate) synced_fido2: BTreeMap<String, Vec<super::models::Fido2CredentialDto>>,
+    /// 登录使用的设备标识（供 AuthRequests 响应复用）。
+    pub(crate) device_id: Option<String>,
 }
 
 impl std::fmt::Debug for BitwardenClient {
@@ -260,6 +262,7 @@ impl BitwardenClient {
             org_cipher_ids: BTreeMap::new(),
             cipher_collections: BTreeMap::new(),
             synced_fido2: BTreeMap::new(),
+            device_id: None,
         })
     }
 
@@ -318,7 +321,7 @@ impl BitwardenClient {
             ("scope", "api offline_access".to_owned()),
             ("client_id", "cli".to_owned()),
             ("deviceType", device_type_code().to_owned()),
-            ("deviceIdentifier", device_id),
+            ("deviceIdentifier", device_id.clone()),
             ("deviceName", "keyvault".to_owned()),
         ];
         let url = self.transport.login_url();
@@ -388,6 +391,7 @@ impl BitwardenClient {
         self.refresh_token = token.refresh_token.clone().map(SecretString::new);
         self.user_key = Some(user_key);
         self.private_key = private_key;
+        self.device_id = Some(device_id);
         self.org_keys.clear();
         self.org_cipher_ids.clear();
 
@@ -566,6 +570,13 @@ impl BitwardenClient {
         self.user_key
             .as_ref()
             .ok_or_else(|| CoreError::Other("未登录 Bitwarden 账户（缺少用户密钥）".into()))
+    }
+
+    /// AuthRequests 响应携带的设备标识（优先复用登录时的 device_id）。
+    pub(crate) fn auth_device_identifier(&self) -> String {
+        self.device_id
+            .clone()
+            .unwrap_or_else(|| device_identifier(&self.transport.base_url, "keyvault-auth-request"))
     }
 }
 

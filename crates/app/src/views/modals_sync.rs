@@ -148,6 +148,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // Bitwarden 两步验证弹窗（Wave 10 P0-1：worker 回调经全局 WAKER 唤醒，
     // 状态自持，不依赖 app）。
     crate::views::modals_twofa::render(ui);
+    crate::views::modals_auth_request::render(app, ui);
 }
 
 // ===== Bitwarden 同步口令弹窗 =====

@@ -77,6 +77,7 @@ fn example_config() -> AppConfig {
     attachment_max_mb: 16,
     language: "zh-CN".to_owned(),
     auto_type_hotkey: "ctrl-alt-t".to_owned(),
+    display: Default::default(),
     }
 }
 
