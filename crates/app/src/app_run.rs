@@ -47,6 +47,9 @@ fn browser_open_tools() -> &'static [&'static str] {
 
 impl App for KeyVaultApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Wave 10 P1-17：窗口防截图（幂等；allow_screenshots=false 时生效，
+        // Windows/macOS 平台 API，Linux 由合成器决定——见 window_privacy.rs）。
+        crate::window_privacy::apply(ui, self.cfg.allow_screenshots);
         // 主题注入：跟随设置草稿，即时生效。Wave 5.6 性能优化：三元组
         // （`set_theme` / `set_accent` / `set_compact`）不变时跳过重建——
         // local 缓存初值 `None` 与任何真实三元组不等 → 首帧必设一次；
@@ -169,7 +172,9 @@ impl App for KeyVaultApp {
                 && !self.first_run
                 && !crate::views::daemon_vault::is_active()
                 && !self.cfg.biometric_unlock
-                && !crate::pin_unlock::is_enabled(&self.vault_path)
+                && !crate::pin_unlock::is_enabled(&self.vault_path
+                // Wave 10 P2-12：重启后保持锁定——跳过静默密钥环自动解锁。
+                ) && !self.cfg.lock_after_reboot
             {
                 if keyvault_core::config::last_load_corrupt() {
                     self.push_toast(
@@ -299,6 +304,9 @@ impl App for KeyVaultApp {
                     // 面板本体在 `views::quick_search::render` 内打开。
                     self.request_open_main(None);
                     self.quick_search_trigger = true;
+                } else if Some(shortcut) == self.hotkey_autotype {
+                    self.request_open_main(None);
+                    crate::views::quick_search::trigger_auto_type();
                 }
             }
         }
@@ -675,7 +683,7 @@ impl App for KeyVaultApp {
                         continue;
                     }
                     match *result {
-                        Ok((label, mut items)) => {
+                        Ok((label, mut items, folders)) => {
                             let exists = self
                                 .vault
                                 .as_ref()
@@ -693,6 +701,7 @@ impl App for KeyVaultApp {
                             }
                             let count = items.len();
                             if let Some(vault) = self.vault.as_mut() {
+                                vault.merge_folders(folders);
                                 vault.items.extend(items);
                             }
                             if let Err(e) = self.save_vault() {
@@ -730,6 +739,8 @@ impl App for KeyVaultApp {
                     self.wt_report = Some(report);
                 }
                 AppMsg::RemoteSyncReady => crate::remote_sync_ui::drain(self),
+                // Wave 10 Track E：更新检查后台回报（静态槽 → 设置页展示）。
+                AppMsg::UpdateCheckDone(result) => crate::update_check::on_result(result),
             }
         }
 

@@ -100,6 +100,7 @@ mod tests {
                 key_type: "ssh-ed25519".to_owned(),
                 fingerprint: String::new(),
                 comment: String::new(),
+            certificate: String::new(),
             }),
             folder_id: None,
             favorite: false,
@@ -109,6 +110,10 @@ mod tests {
             password_changed_at: None,
             created_at: now,
             updated_at: now,
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 

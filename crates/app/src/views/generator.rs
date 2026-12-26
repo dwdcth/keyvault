@@ -1,23 +1,71 @@
-//! 生成器页：密码 / 助记词 / PIN / SSH 密钥四合一子页签。
+//! 生成器页：密码 / 助记词 / PIN / 用户名 / SSH 密钥 / 邮箱别名子页签。
 //!
 //! 结构：顶部 segmented 子页签（切换即重新生成）→ 结果卡（值 + 熵值 +
 //! 复制 / 重新生成）→ 选项卡（改动当帧立即生效，经 `dirty` 延迟统一
-//! 调 [`regenerate`]）→ 历史卡（倒序 8 条）。
+//! 调 [`regenerate`]）→ 历史卡（倒序 8 条 + 立即清空）。
 //!
-//! SSH 密钥不随页签切换自动重建，由选项卡内「生成密钥对」按钮显式生成；
-//! 私钥显隐状态用 `ui.local_mut("gen_reveal_priv")` 每帧局部状态。
+//! SSH 密钥不随页签切换自动重建，由选项卡内「生成密钥对」按钮显式生成
+//!（算法下拉：Ed25519 / ECDSA-P256 / RSA-4096，见 core `generate_ssh_keypair`
+//! 的 feature 边界注记）；私钥显隐状态用 `ui.local_mut("gen_reveal_priv")`
+//! 每帧局部状态。
+//!
+//! Wave 10（P2-9）：参数持久化到 `cfg.generator_opts`——首帧懒载入
+//! `app.gen_*` 字段（app.rs 构造器不在本 Track 归属），改动时回写 +
+//! `save_cfg`。用户名选项不在冻结的 `GeneratorOpts` 形状内，经会话内存
+//! 静态槽 [`USERNAME_OPTS`] 承载（单窗口应用，无跨进程共享问题）。
 
 use cpui::{IconName, Tone, Ui};
 
 use crate::app::KeyVaultApp;
-use crate::generator_state::{GenHistoryEntry, GenTab};
+use crate::generator_state::{GenHistoryEntry, GenTab, username_opts};
 use crate::theme::{card_style, fmt_entropy, fmt_rel_time};
 
 /// 详情 / 字段行的固定标签列宽。
 const LABEL_W: f32 = 84.0;
 
+/// 把当前 app.gen_* / 静态槽参数回写 `cfg.generator_opts` 并落盘（P2-9）。
+fn persist_generator_opts(app: &mut KeyVaultApp, ssh_algorithm: Option<String>) {
+    let g = &mut app.cfg.generator_opts;
+    g.password_length = app.gen_pw_opts.length;
+    g.password_upper = app.gen_pw_opts.upper;
+    g.password_lower = app.gen_pw_opts.lower;
+    g.password_digits = app.gen_pw_opts.digits;
+    g.password_symbols = app.gen_pw_opts.symbols;
+    g.password_exclude_ambiguous = app.gen_pw_opts.exclude_ambiguous;
+    g.passphrase_words = app.gen_pp_words;
+    g.passphrase_sep = app.gen_pp_sep.clone();
+    g.passphrase_capitalize = app.gen_pp_capitalize;
+    g.pin_length = app.gen_pin_len;
+    g.pin_no_repeat = app.gen_pin_norepeats;
+    if let Some(algorithm) = ssh_algorithm {
+        g.ssh_algorithm = algorithm;
+    }
+    app.save_cfg();
+}
+
 /// 生成器页渲染。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // P2-9 懒载入：首次进入把持久化的 generator_opts 灌入 app.gen_* 字段
+    //（app.rs 构造器不在本 Track 归属，经首帧补载实现跨会话持久）。
+    let loaded: bool = ui.local_mut("gen_opts_loaded", || false, |v| *v);
+    if !loaded {
+        let g = app.cfg.generator_opts.clone();
+        app.gen_pw_opts = keyvault_core::generator::PasswordOptions {
+            length: g.password_length,
+            upper: g.password_upper,
+            lower: g.password_lower,
+            digits: g.password_digits,
+            symbols: g.password_symbols,
+            exclude_ambiguous: g.password_exclude_ambiguous,
+        };
+        app.gen_pp_words = g.passphrase_words;
+        app.gen_pp_sep = g.passphrase_sep;
+        app.gen_pp_capitalize = g.passphrase_capitalize;
+        app.gen_pin_len = g.pin_length;
+        app.gen_pin_norepeats = g.pin_no_repeat;
+        ui.local_mut("gen_opts_loaded", || false, |v| *v = true);
+    }
+
     // 懒初始化：非 SSH / 邮箱别名页签首次进入先补一个结果。
     // 每个页签只自动尝试一次（`ui.local_mut` 局部标志）：若生成 Err（如
     // PIN 12 位且不重复这类不可行组合），结果保持为空，避免逐帧重试
@@ -36,10 +84,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         group.item(GenTab::Password, "密码");
         group.item(GenTab::Passphrase, "助记词");
         group.item(GenTab::Pin, "PIN");
+        group.item(GenTab::Username, "用户名");
         group.item(GenTab::SshKey, "SSH 密钥");
         group.item(GenTab::EmailRelay, "邮箱别名");
     });
-    if changed && app.gen_tab != GenTab::EmailRelay {
+    if changed && app.gen_tab != GenTab::EmailRelay && app.gen_tab != GenTab::SshKey {
         regenerate(app);
     }
 
@@ -52,17 +101,20 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 结果卡 =====
     result_card(app, ui);
 
-    // ===== 选项卡（改动收集到 dirty，退出闭包后统一重新生成） =====
+    // ===== 选项卡（改动收集到 dirty，退出闭包后统一重新生成 + 持久化） =====
     let mut dirty = false;
     match app.gen_tab {
         GenTab::Password => password_options(app, ui, &mut dirty),
         GenTab::Passphrase => passphrase_options(app, ui, &mut dirty),
         GenTab::Pin => pin_options(app, ui, &mut dirty),
+        GenTab::Username => super::generator_username::render_options(ui, &mut dirty),
         GenTab::SshKey => ssh_options(app, ui),
         // 邮箱别名页签在 render 顶部已整体委托并 return，此 arm 仅为穷尽性。
         GenTab::EmailRelay => {}
     }
     if dirty {
+        // P2-9：改动同步持久化（用户名选项在静态槽内，不落盘）。
+        persist_generator_opts(app, None);
         regenerate(app);
     }
 
@@ -100,6 +152,16 @@ pub fn regenerate(app: &mut KeyVaultApp) {
                 Err(e) => app.toast_err("生成失败", e.to_string()),
             }
         }
+        GenTab::Username => {
+            let scheme = username_opts().to_scheme();
+            match keyvault_core::generator::generate_username(&scheme) {
+                Ok(value) => {
+                    app.gen_result = value.clone();
+                    push_history(app, tab, value);
+                }
+                Err(e) => app.toast_err("生成失败", e.to_string()),
+            }
+        }
         // SSH 密钥由选项卡内按钮显式生成；邮箱别名由独立视图生成，切页签不自动重建。
         GenTab::SshKey | GenTab::EmailRelay => {}
     }
@@ -127,7 +189,7 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.heading("生成结果").w_fill();
             match app.gen_tab {
-                GenTab::Password | GenTab::Passphrase | GenTab::Pin => {
+                GenTab::Password | GenTab::Passphrase | GenTab::Pin | GenTab::Username => {
                     // 复制（快照到本地再派发，避免 receiver/参数双重借用）。
                     let value = app.gen_result.clone();
                     if ui
@@ -158,7 +220,7 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         match app.gen_tab {
-            GenTab::Password | GenTab::Passphrase | GenTab::Pin => {
+            GenTab::Password | GenTab::Passphrase | GenTab::Pin | GenTab::Username => {
                 let value = app.gen_result.clone();
                 let entropy_line = fmt_entropy(entropy_bits(app));
                 ui.text(&value).mono().text_size(16).w_fill().line_clamp(3);
@@ -176,6 +238,9 @@ fn entropy_bits(app: &KeyVaultApp) -> f64 {
         GenTab::Password => keyvault_core::generator::password_entropy_bits(&app.gen_pw_opts),
         GenTab::Passphrase => keyvault_core::generator::passphrase_entropy_bits(app.gen_pp_words),
         GenTab::Pin => app.gen_pin_len as f64 * (10.0_f64).log2(),
+        GenTab::Username => {
+            keyvault_core::generator::username_entropy_bits(&username_opts().to_scheme())
+        }
         // SSH 密钥强度由算法保证（Ed25519 约 128 位），不在此展示；
         // 邮箱别名无熵值概念（由转发服务分配）。
         GenTab::SshKey | GenTab::EmailRelay => 0.0,
@@ -188,7 +253,7 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let ssh = app.gen_ssh.as_ref().map(|pair| {
         (
             pair.public_key.clone(),
-            pair.private_key.clone(),
+            pair.private_key.as_str().to_owned(),
             pair.fingerprint.clone(),
         )
     });
@@ -442,12 +507,41 @@ fn pin_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
     });
 }
 
-/// SSH 密钥选项卡：注释输入 + 显式生成按钮（同步 Ed25519）。
+/// SSH 算法下拉选项（value = cfg.generator_opts.ssh_algorithm 持久化名）。
+const SSH_ALGORITHMS: [(&str, &str); 3] = [
+    ("ed25519", "Ed25519（推荐）"),
+    ("ecdsa-p256", "ECDSA P-256"),
+    ("rsa-4096", "RSA 4096"),
+];
+
+/// SSH 密钥选项卡：算法下拉 + 注释输入 + 显式生成按钮（P2-11 多算法；
+/// ECDSA / RSA 在未启用 ssh-key feature 的构建会返回明确错误并 Toast）。
 fn ssh_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
+    // 算法草稿（持久化名；未知历史值回退 ed25519）。
+    let mut algorithm = if SSH_ALGORITHMS
+        .iter()
+        .any(|(value, _)| *value == app.cfg.generator_opts.ssh_algorithm)
+    {
+        app.cfg.generator_opts.ssh_algorithm.clone()
+    } else {
+        "ed25519".to_owned()
+    };
+    let mut want_generate = false;
+
     ui.container(card).children(|ui| {
         ui.heading("SSH 密钥选项");
+
+        // 算法下拉。
+        let algo_opts: Vec<(String, &str)> = SSH_ALGORITHMS
+            .iter()
+            .map(|(value, label)| ((*value).to_owned(), *label))
+            .collect();
+        ui.column().gap(4).children(|ui| {
+            ui.text("算法").text_sm().muted();
+            ui.select(&mut algorithm, &algo_opts).w_fill();
+        });
 
         // 注释（公钥末尾标识）。
         ui.column().gap(4).children(|ui| {
@@ -458,26 +552,40 @@ fn ssh_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // 生成密钥对（同步生成，完成后入历史 + Toast）。
+        let label = match algorithm.as_str() {
+            "ecdsa-p256" => "生成 ECDSA P-256 密钥对",
+            "rsa-4096" => "生成 RSA 4096 密钥对",
+            _ => "生成 Ed25519 密钥对",
+        };
         if ui
-            .button("生成 Ed25519 密钥对")
+            .button(label)
             .primary()
             .w_fill()
             .icon(IconName::Key)
             .clicked()
         {
-            let comment = app.gen_ssh_comment.clone();
-            match keyvault_core::generator::generate_ed25519_keypair(&comment) {
-                Ok(pair) => {
-                    let key_type = pair.key_type;
-                    let fingerprint = pair.fingerprint.clone();
-                    app.gen_ssh = Some(pair);
-                    push_history(app, GenTab::SshKey, format!("{key_type} · {fingerprint}"));
-                    app.toast_ok("密钥已生成", "Ed25519 密钥对已就绪，请妥善保管私钥");
-                }
-                Err(e) => app.toast_err("生成失败", e.to_string()),
-            }
+            want_generate = true;
         }
     });
+
+    // 算法变化 → 持久化（P2-9）。
+    if algorithm != app.cfg.generator_opts.ssh_algorithm {
+        app.cfg.generator_opts.ssh_algorithm = algorithm.clone();
+        app.save_cfg();
+    }
+    if want_generate {
+        let comment = app.gen_ssh_comment.clone();
+        match keyvault_core::generator::generate_ssh_keypair(&algorithm, &comment) {
+            Ok(pair) => {
+                let key_type = pair.key_type;
+                let fingerprint = pair.fingerprint.clone();
+                app.gen_ssh = Some(pair);
+                push_history(app, GenTab::SshKey, format!("{key_type} · {fingerprint}"));
+                app.toast_ok("密钥已生成", format!("{key_type} 密钥对已就绪，请妥善保管私钥"));
+            }
+            Err(e) => app.toast_err("生成失败", e.to_string()),
+        }
+    }
 }
 
 /// 历史卡：倒序最近 8 条（子页签徽章 + 值 + 复制 + 相对时间）。
@@ -501,11 +609,23 @@ fn history_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         })
         .collect();
     let mut pending_copy: Option<(String, String)> = None;
+    let mut want_clear = false;
 
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("最近生成");
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.heading("最近生成").w_fill();
+            if ui
+                .button("清空历史")
+                .danger()
+                .small()
+                .icon(IconName::Trash)
+                .clicked()
+            {
+                want_clear = true;
+            }
+        });
         ui.column().gap(2).children(|ui| {
             for (idx, (value, tab_label, rel, ts)) in history.into_iter().enumerate() {
                 ui.key(("gen_history", idx, ts), |ui| {
@@ -532,6 +652,11 @@ fn history_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
     if let Some((value, label)) = pending_copy {
         app.copy_secret(&value, &label);
+    }
+    // P2-8：立即清空（生成历史含敏感值，清空即从内存移除）。
+    if want_clear {
+        app.gen_history.clear();
+        app.toast_ok("历史已清空", "生成历史已从内存移除");
     }
 }
 
@@ -562,7 +687,12 @@ fn save_ssh_as_item(app: &mut KeyVaultApp, public_key: &str, private_key: &str, 
     {
         *pk = public_key.to_owned();
         *sk = private_key.to_owned();
-        *key_type = "ssh-ed25519".to_owned();
+        // P2-11：算法名跟随实际生成的密钥对（ed25519 / ecdsa / rsa）。
+        *key_type = app
+            .gen_ssh
+            .as_ref()
+            .map(|pair| pair.key_type.to_owned())
+            .unwrap_or_else(|| "ssh-ed25519".to_owned());
         *fp = fingerprint.to_owned();
         *cm = comment;
     }

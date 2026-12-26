@@ -1,10 +1,18 @@
-//! 邮箱别名转发适配器（Wave 4）：SimpleLogin / Addy.io / Firefox Relay /
-//! DuckDuckGo Email Protection 四家 API 的统一 `create_alias`。
+//! 邮箱别名转发适配器：SimpleLogin / Addy.io / Firefox Relay / DuckDuckGo
+//! （Wave 4 四家）+ Fastmail / Forward Email / Cloudflare / ImprovMX /
+//! Mailcow / Migadu（Wave 10 Track C 六家，实现在 [`extra`]；Stalwart 无
+//! 公开简洁别名 REST，见 [`RelayProvider::Stalwart`] 注记）。
 //!
 //! 契约见 `lib.rs`「email_relay」节：`base_url` 为空走 [`default_base_url`]；
 //! HTTP 走 `reqwest::blocking` + `timeout`；非 2xx → `Err(Format)`；网络 /
 //! 解析失败 → `Err(Other)`。单测用本地 `TcpListener` mock HTTP 服务，
 //! 绝不访问真实外网。
+//!
+//! 新六家的请求形状均按各家公开文档 2026-12 实测核验（见 `email_relay_extra.rs`
+//! 头注与测试），**严禁凭印象编造**。
+
+#[path = "email_relay_extra.rs"]
+pub mod extra;
 
 use std::time::Duration;
 
@@ -23,6 +31,23 @@ pub enum RelayProvider {
     FirefoxRelay,
     /// DuckDuckGo Email Protection。
     DuckDuckGo,
+    /// Fastmail（JMAP MaskedEmail 扩展；Wave 10）。
+    Fastmail,
+    /// Forward Email（REST `/v1/domains/{domain}/aliases`；Wave 10）。
+    ForwardEmail,
+    /// Cloudflare Email Routing（zone 路由规则；Wave 10）。
+    Cloudflare,
+    /// ImprovMX（REST v4；Wave 10）。
+    ImprovMx,
+    /// Mailcow（自建 `/api/v1/add/alias`；Wave 10）。
+    Mailcow,
+    /// Migadu（REST v1；Wave 10）。
+    Migadu,
+    /// Stalwart（Wave 10）。**暂不支持创建**：Stalwart 无公开简洁的单目的
+    /// 别名 REST 端点——别名是账户 `aliases` 设置字段，须经管理 API
+    /// 读-改-写（鉴权与合并语义复杂，且无官方别名 CRUD 端点文档），
+    /// 见 Track C 报告注记。
+    Stalwart,
 }
 
 impl RelayProvider {
@@ -33,6 +58,13 @@ impl RelayProvider {
             "addy" | "addyio" | "anonaddy" => Some(Self::AddyIo),
             "firefox" | "firefoxrelay" => Some(Self::FirefoxRelay),
             "duck" | "duckduckgo" => Some(Self::DuckDuckGo),
+            "fastmail" => Some(Self::Fastmail),
+            "forwardemail" | "forward-email" | "forward" => Some(Self::ForwardEmail),
+            "cloudflare" => Some(Self::Cloudflare),
+            "improvmx" => Some(Self::ImprovMx),
+            "mailcow" => Some(Self::Mailcow),
+            "migadu" => Some(Self::Migadu),
+            "stalwart" => Some(Self::Stalwart),
             _ => None,
         }
     }
@@ -44,17 +76,31 @@ impl RelayProvider {
             Self::AddyIo => "Addy.io",
             Self::FirefoxRelay => "Firefox Relay",
             Self::DuckDuckGo => "DuckDuckGo",
+            Self::Fastmail => "Fastmail",
+            Self::ForwardEmail => "Forward Email",
+            Self::Cloudflare => "Cloudflare",
+            Self::ImprovMx => "ImprovMX",
+            Self::Mailcow => "Mailcow",
+            Self::Migadu => "Migadu",
+            Self::Stalwart => "Stalwart",
         }
     }
 }
 
-/// 服务商默认 API 端点。
+/// 服务商默认 API 端点（自建服务返回空串，要求显式填写 `base_url`）。
 pub fn default_base_url(provider: RelayProvider) -> &'static str {
     match provider {
         RelayProvider::SimpleLogin => "https://app.simplelogin.io",
         RelayProvider::AddyIo => "https://app.addy.io",
         RelayProvider::FirefoxRelay => "https://relay.firefox.com",
         RelayProvider::DuckDuckGo => "https://quack.duckduckgo.com",
+        RelayProvider::Migadu => "https://api.migadu.com/v1",
+        RelayProvider::Fastmail => "https://api.fastmail.com",
+        RelayProvider::ForwardEmail => "https://api.forwardemail.net",
+        RelayProvider::Cloudflare => "https://api.cloudflare.com/client/v4",
+        RelayProvider::ImprovMx => "https://api.improvmx.com/v4",
+        // Mailcow / Stalwart 为自建服务：无官方默认端点。
+        RelayProvider::Mailcow | RelayProvider::Stalwart => "",
     }
 }
 
@@ -69,14 +115,41 @@ pub struct RelayConfig {
     pub api_key: SecretString,
     /// HTTP 超时秒数。
     pub timeout_secs: u64,
+    /// Basic 认证用户名（Wave 10）：Migadu 为账户邮箱（密码为 API key）。
+    pub account: String,
+    /// Cloudflare Zone ID（Wave 10，Cloudflare 必填）。
+    pub zone_id: String,
+    /// 自有域名（Wave 10：ForwardEmail / Cloudflare / ImprovMX / Mailcow /
+    /// Migadu 必填）。
+    pub domain: String,
+    /// 期望的别名本地部（空 = 服务端随机 / 我方生成随机词）。
+    pub local_part: String,
+    /// 转发目标邮箱（Wave 10：Cloudflare / ImprovMX / Mailcow / Migadu 必填）。
+    pub destination: String,
 }
 
 /// 在转发服务创建一个新邮箱别名，成功返回别名地址。
 ///
 /// `label` 为可选备注（部分服务作为别名描述 / note 上报）。非 2xx →
 /// `Err(Format)` 含状态码；网络 / JSON 解析失败 → `Err(Other)`；响应缺少
-/// 别名地址字段 → `Err(Format)`。
+/// 别名地址字段 → `Err(Format)`。Wave 10 新六家与 Stalwart 注记见 [`extra`]。
 pub fn create_alias(cfg: &RelayConfig, label: Option<&str>) -> Result<String, CoreError> {
+    if cfg.provider == RelayProvider::Stalwart {
+        return Err(CoreError::Format(
+            "Stalwart 暂不支持：无公开简洁的别名创建 REST API（需经管理 API 读改写账户 aliases 设置）".into(),
+        ));
+    }
+    match cfg.provider {
+        RelayProvider::SimpleLogin
+        | RelayProvider::AddyIo
+        | RelayProvider::FirefoxRelay
+        | RelayProvider::DuckDuckGo => create_alias_classic(cfg, label),
+        other => extra::create_alias(cfg, label, other),
+    }
+}
+
+/// Wave 4 四家的原有实现（路径 / 请求体 / 响应字段不变）。
+fn create_alias_classic(cfg: &RelayConfig, label: Option<&str>) -> Result<String, CoreError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
         .build()
@@ -110,6 +183,8 @@ fn request_url(cfg: &RelayConfig) -> String {
         RelayProvider::AddyIo => "/api/v1/aliases",
         RelayProvider::FirefoxRelay => "/api/v1/relayaddresses",
         RelayProvider::DuckDuckGo => "/email/addresses",
+        // 新六家与 Stalwart 由 `extra::create_alias` 处理，不会走到本函数。
+        _ => "",
     };
     format!("{base}{path}")
 }
@@ -126,6 +201,8 @@ fn request_body(provider: RelayProvider, label: Option<&str>) -> serde_json::Val
         }
         (RelayProvider::FirefoxRelay, None) => serde_json::json!({ "enabled": true }),
         (RelayProvider::DuckDuckGo, _) => serde_json::json!({}),
+        // 新六家与 Stalwart 由 `extra::create_alias` 处理，不会走到本函数。
+        _ => serde_json::json!({}),
     }
 }
 
@@ -136,6 +213,8 @@ fn extract_address(provider: RelayProvider, json: &serde_json::Value) -> Option<
         RelayProvider::AddyIo => json.get("data").and_then(|d| d.get("email")),
         RelayProvider::FirefoxRelay => json.get("full_address").or_else(|| json.get("address")),
         RelayProvider::DuckDuckGo => json.get("address"),
+        // 新六家与 Stalwart 由 `extra::create_alias` 处理，不会走到本函数。
+        _ => None,
     };
     field.and_then(|v| v.as_str()).map(str::to_owned)
 }
@@ -213,6 +292,11 @@ mod tests {
             base_url,
             api_key: SecretString::new("kv-test-key"),
             timeout_secs: 5,
+            account: String::new(),
+            zone_id: String::new(),
+            domain: String::new(),
+            local_part: String::new(),
+            destination: String::new(),
         }
     }
 
@@ -238,8 +322,29 @@ mod tests {
         assert_eq!(RelayProvider::parse("anonaddy"), Some(RelayProvider::AddyIo));
         assert_eq!(RelayProvider::parse("Firefox"), Some(RelayProvider::FirefoxRelay));
         assert_eq!(RelayProvider::parse("duck"), Some(RelayProvider::DuckDuckGo));
+        // Wave 10 六家 + Stalwart 注记项。
+        assert_eq!(RelayProvider::parse("fastmail"), Some(RelayProvider::Fastmail));
+        assert_eq!(RelayProvider::parse("forward-email"), Some(RelayProvider::ForwardEmail));
+        assert_eq!(RelayProvider::parse("cloudflare"), Some(RelayProvider::Cloudflare));
+        assert_eq!(RelayProvider::parse("improvmx"), Some(RelayProvider::ImprovMx));
+        assert_eq!(RelayProvider::parse("mailcow"), Some(RelayProvider::Mailcow));
+        assert_eq!(RelayProvider::parse("migadu"), Some(RelayProvider::Migadu));
+        assert_eq!(RelayProvider::parse("stalwart"), Some(RelayProvider::Stalwart));
         assert_eq!(RelayProvider::parse("unknown"), None);
         assert!(default_base_url(RelayProvider::SimpleLogin).starts_with("https://"));
+        assert!(default_base_url(RelayProvider::Fastmail).starts_with("https://"));
+        assert_eq!(default_base_url(RelayProvider::Mailcow), "");
+    }
+
+    /// Stalwart 无公开简洁别名 REST → 明确报错而非静默失败。
+    #[test]
+    fn stalwart_rejects_with_documented_reason() {
+        let err = create_alias(&cfg(RelayProvider::Stalwart, String::new()), None)
+            .expect_err("Stalwart 应拒绝");
+        assert!(
+            matches!(err, CoreError::Format(ref msg) if msg.contains("Stalwart")),
+            "错误应说明原因: {err}"
+        );
     }
 
     /// base_url 为空走默认端点；自定义 base 去尾部 '/'（纯字符串拼接断言，不发网络请求）。

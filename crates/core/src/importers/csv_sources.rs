@@ -10,7 +10,7 @@ use crate::model::{ItemKind, LoginData, SecretString, VaultItem};
 use super::{base_item, ImportResult};
 
 /// 按 header 名找列索引（大小写不敏感；`trim(All)` 已去首尾空白）。
-fn column(headers: &csv::StringRecord, name: &str) -> Option<usize> {
+pub(crate) fn column(headers: &csv::StringRecord, name: &str) -> Option<usize> {
     headers.iter().position(|h| h.eq_ignore_ascii_case(name))
 }
 
@@ -18,7 +18,11 @@ fn column(headers: &csv::StringRecord, name: &str) -> Option<usize> {
 ///
 /// 整体连 header 都读不出（解析错误或空输入）→ `Err(Format)`；
 /// 行级错误（如无效 UTF-8）与字段数不符的行直接跳过。
-fn read_csv(text: &str) -> Result<(csv::StringRecord, Vec<csv::StringRecord>), CoreError> {
+/// UTF-8 BOM 统一剥离（P1-11，不再只限 Firefox）。
+pub(crate) fn read_csv(
+    text: &str,
+) -> Result<(csv::StringRecord, Vec<csv::StringRecord>), CoreError> {
+    let text = super::strip_bom(text);
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .trim(csv::Trim::All)
@@ -43,7 +47,7 @@ fn read_csv(text: &str) -> Result<(csv::StringRecord, Vec<csv::StringRecord>), C
 }
 
 /// 取记录中指定列的值（列缺失或越界 → 空串）。
-fn cell(record: &csv::StringRecord, index: Option<usize>) -> String {
+pub(crate) fn cell(record: &csv::StringRecord, index: Option<usize>) -> String {
     index
         .and_then(|i| record.get(i))
         .unwrap_or_default()
@@ -51,7 +55,7 @@ fn cell(record: &csv::StringRecord, index: Option<usize>) -> String {
 }
 
 /// 组装一个 Login 条目（url 非空才进 urls）。
-fn login_item(
+pub(crate) fn login_item(
     account_id: &str,
     name: &str,
     username: &str,
@@ -125,10 +129,9 @@ pub fn import_chrome_csv(text: &str, account_id: &str) -> Result<ImportResult, C
     })
 }
 
-/// 导入 Firefox 密码 CSV（UTF-8 BOM 先剥；只取 url/username/password；
-/// url 与 username 皆空的行跳过，密码为空仍导入）。
+/// 导入 Firefox 密码 CSV（BOM 由 [`read_csv`] 统一剥离；只取
+/// url/username/password；url 与 username 皆空的行跳过，密码为空仍导入）。
 pub fn import_firefox_csv(text: &str, account_id: &str) -> Result<ImportResult, CoreError> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (headers, rows) = read_csv(text)?;
     let c_url = column(&headers, "url");
     let c_user = column(&headers, "username");

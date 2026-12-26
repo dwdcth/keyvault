@@ -17,16 +17,25 @@ use crate::theme::{empty_state, fmt_rel_time, stat_card};
 
 mod attachments;
 mod bulk;
-mod detail;
+// Wave 10 Track E：`open_url`（含 scheme/host 安全校验）供 quick_search /
+// settings_desktop 复用（P2-22 / 更新检查下载页）。
+pub(crate) mod detail;
 mod detail_fields;
 mod env_io;
 mod passkeys;
 mod search_ac;
+mod vault_sort;
+mod vault_toolbar;
 
 pub(crate) use attachments::clear_preview;
+// P0-4：reprompt 门控公共辅助与延迟动作出口（模块内部定义，供
+// `modals_reprompt::execute` 与 `quick_search`（Track 3 接线）跨模块复用）。
+pub(crate) use bulk::export_selected_json;
+pub(crate) use detail_fields::copy_expanding;
+pub(crate) use detail_fields::needs_reprompt;
 
-/// 类型过滤候选（含「全部」）。
-const KINDS: [ItemKindTag; 7] = [
+/// 类型过滤候选（含「全部」与 Wave 10 四个新类型）。
+const KINDS: [ItemKindTag; 11] = [
     ItemKindTag::All,
     ItemKindTag::Login,
     ItemKindTag::Card,
@@ -34,6 +43,10 @@ const KINDS: [ItemKindTag; 7] = [
     ItemKindTag::Note,
     ItemKindTag::SshKey,
     ItemKindTag::Env,
+    ItemKindTag::BankAccount,
+    ItemKindTag::DriversLicense,
+    ItemKindTag::Passport,
+    ItemKindTag::GpgKey,
 ];
 
 /// 密码库主页渲染。
@@ -62,6 +75,20 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         return;
     };
 
+    // ===== P1-7：批量选中集合读写统一提升到 render 外层作用域 =====
+    // 此前 `item_table` 内层读写 `vault_bulk_sel`：窄屏时 parent 恰好与
+    // `bulk::action_bar` 一致，但宽屏（≥1100px）分栏的表格渲染嵌在
+    // `ui.row().children` 闭包内——落到**另一个**局部槽，批量勾选与操作
+    // 栏互不相见（勾选失灵）。现读写全部收在 render 体同一层级。
+    let existing: std::collections::HashSet<&str> =
+        vault.items.iter().map(|item| item.id.as_str()).collect();
+    let mut bulk_sel: Vec<String> =
+        ui.local_mut("vault_bulk_sel", Vec::<String>::new, |sel| {
+        // 每帧清理已不存在的条目 ID（条目被删除 / 替换后自动失效）。
+        sel.retain(|id| existing.contains(id.as_str()));
+        sel.clone()
+    });
+
     // ===== 数据快照（所有闭包渲染只用本地数据，交互延迟派发） =====
     let t = ui.theme();
     let row_h = t.row_height;
@@ -81,10 +108,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 排序由 app.rs 缓存承担，重绘帧本模块只付 O(命中数) 的过滤代价。
     let pickers: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
-    let ids = if pickers.tag.is_empty()
+    let mut ids = if pickers.tag.is_empty()
         && pickers.account.is_empty()
         && !pickers.passkey_only
         && !pickers.totp_only
+        && pickers.wt_filter.is_empty()
     {
         app.filtered_item_ids()
     } else if pickers.passkey_only {
@@ -104,6 +132,39 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     } else {
         filtered_with_pickers_cached(app, vault, &pickers, &by_id, None)
     };
+    // ===== 排序（P1-9；默认 Updated 降序 = app.rs 既有行为，纯重排不改缓存）=====
+    {
+        let sort_key = vault_sort::SortKey::parse(&pickers.sort_key);
+        // 密码强度档缓存：保险库签名推进即失效（改密必然推进 updated_at）。
+        let strength_stamp = vault_stamp(vault);
+        let mut strength: std::collections::HashMap<String, u8> = ui.local_mut(
+            "vault_strength_cache",
+            || (VaultStamp::empty(), std::collections::HashMap::<String, u8>::new()),
+            |(cached, m): &mut (VaultStamp, std::collections::HashMap<String, u8>)| {
+                if *cached != strength_stamp {
+                    *cached = strength_stamp;
+                    m.clear();
+                }
+                m.clone()
+            },
+        );
+        vault_sort::sort_ids(
+            vault,
+            &by_id,
+            &mut ids,
+            sort_key,
+            pickers.sort_desc,
+            &mut strength,
+        );
+        ui.local_mut(
+            "vault_strength_cache",
+            || (VaultStamp::empty(), std::collections::HashMap::<String, u8>::new()),
+            |(_, m): &mut (VaultStamp, std::collections::HashMap<String, u8>)| {
+                *m = strength
+            },
+        );
+    }
+
     let rows: Vec<RowView> = ids
         .iter()
         .filter_map(|id| {
@@ -135,7 +196,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         || !pickers.tag.is_empty()
         || !pickers.account.is_empty()
         || pickers.passkey_only
-        || pickers.totp_only;
+        || pickers.totp_only
+        || !pickers.wt_filter.is_empty();
     let show_trash = app.vault_show_trash;
 
     // ===== KPI 指标条 =====
@@ -195,13 +257,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 
     // ===== 过滤胶囊行 =====
-    chips_row(app, ui);
+    vault_toolbar::chips_row(app, ui);
 
-    // ===== 搜索 + 文件夹筛选行 =====
-    search_row(app, ui);
+    // ===== 搜索 + 过滤 / 排序 / 方案工具栏 =====
+    vault_toolbar::search_row(app, ui);
 
     // ===== 批量操作栏（Wave 4：选中为空时整体不渲染） =====
-    bulk::action_bar(app, ui);
+    bulk::action_bar(app, ui, &mut bulk_sel);
 
     // ===== 回收站模式提示 =====
     if show_trash {
@@ -259,24 +321,36 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 宽屏（≥1100px）主从横向分栏：表格在左、详情在右固定栏——详情
         // 不再以追加卡片形式出现在折叠线以下（Wave 8 性能 / UX 优化）。
         ui.row().w_fill().gap(14).children(|ui| {
-            ui.column().w_fill().children(|ui| item_table(app, ui, &rows, row_h));
+            ui.column().w_fill().children(|ui| {
+                item_table(app, ui, &rows, row_h, &mut bulk_sel)
+            });
             ui.column().w(430).children(|ui| detail::render(app, ui));
         });
     } else {
-        item_table(app, ui, &rows, row_h);
+        item_table(app, ui, &rows, row_h, &mut bulk_sel);
         // ===== 详情面板（窄屏：表格下方追加卡片） =====
         if app.vault_selected.is_some() {
             detail::render(app, ui);
         }
     }
+
+    // P1-7：选中集合回写——与上方读取完全同层（宽窄屏一致）。
+    ui.local_mut("vault_bulk_sel", Vec::new, |s| *s = bulk_sel);
 }
 
 /// 条目表格（列：多选 / 名称 / 类型 / 用户名 / URL / 收藏 / 更新）。
 ///
 /// 行点击 → `pending_select` → 退出 `.show()` 后统一写回
 /// `app.vault_selected` / `app.vault_reveal_pw`；复选框 → `pending_toggle`
-/// → 退出闭包后统一写回 `ui.local_mut` 选中集合（由 `bulk` 模块管理）。
-fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f32) {
+/// → 退出闭包后统一写回选中集合（P1-7：`bulk_sel` 经参数传入，读写都
+/// 发生在 `vault::render` 外层作用域）。
+fn item_table(
+    app: &mut KeyVaultApp,
+    ui: &mut Ui<'_>,
+    rows: &[RowView],
+    row_h: f32,
+    bulk_sel: &mut Vec<String>,
+) {
     // 对齐约定：首列（多选框）与「收藏」列同为窄图标列，均 Center 居中
     // （cell 容器 justify_center），星标图标与「收藏」表头同中线、无偏移。
     let cols = [
@@ -294,10 +368,7 @@ fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f
     // 延迟收集铁律：`.show()` 闭包内不触碰 `app`。
     // 复选框状态快照（Wave 8：单次快照进 HashSet，替代逐行 contains 的
     // O(N²) 线性查找）。
-    let selected_set: std::collections::HashSet<String> =
-        ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
-            sel.iter().cloned().collect()
-        });
+    let selected_set: std::collections::HashSet<String> = bulk_sel.iter().cloned().collect();
     let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(&r.id)).collect();
     let mut pending_select: Option<usize> = None;
     let mut pending_toggle: Option<usize> = None;
@@ -339,13 +410,12 @@ fn item_table(app: &mut KeyVaultApp, ui: &mut Ui<'_>, rows: &[RowView], row_h: f
     if let Some(i) = pending_toggle
         && let Some(r) = rows.get(i) {
             let id = r.id.clone();
-            ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
-                if let Some(pos) = sel.iter().position(|x| *x == id) {
-                    sel.remove(pos);
-                } else {
-                    sel.push(id);
+            match bulk_sel.iter().position(|x| *x == id) {
+                Some(pos) => {
+                    bulk_sel.remove(pos);
                 }
-            });
+                None => bulk_sel.push(id),
+            }
         }
     if let Some(i) = pending_select
         && let Some(r) = rows.get(i) {
@@ -424,110 +494,17 @@ fn kind_icon(tag: ItemKindTag) -> IconName {
         ItemKindTag::Note => IconName::FileText,
         ItemKindTag::SshKey => IconName::Terminal,
         ItemKindTag::Env => IconName::Braces,
-    }
-}
-
-/// 过滤胶囊行：类型 chips + 「★ 收藏」+ 「回收站」。
-fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let mut pending_kind: Option<ItemKindTag> = None;
-    let mut pending_fav = false;
-    let mut pending_passkey = false;
-    let mut pending_totp = false;
-    let mut pending_trash = false;
-    let mut local: VaultFilters =
-        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
-    let passkey_on = local.passkey_only;
-    let totp_on = local.totp_only;
-    ui.flow().gap(6).children(|ui| {
-        // 类型 chips：选中 primary、未选中 outline。
-        for kind in KINDS {
-            let label = kind.label();
-            let selected = app.vault_filter_kind == kind;
-            ui.key(label, |ui| {
-                let chip = if selected {
-                    ui.button(label).small().primary()
-                } else {
-                    ui.button(label).small().outline()
-                };
-                if chip.clicked() {
-                    pending_kind = Some(kind);
-                }
-            });
-        }
-        // 「★ 收藏」chip。
-        let fav_on = app.vault_favorites_only;
-        ui.key("chip_favorites", |ui| {
-            let chip = if fav_on {
-                ui.button("★ 收藏").small().primary()
-            } else {
-                ui.button("★ 收藏").small().outline()
-            };
-            if chip.clicked() {
-                pending_fav = true;
-            }
-        });
-        // 「Passkey」chip。
-        ui.key("chip_passkey", |ui| {
-            let chip = if passkey_on {
-                ui.button("Passkey").small().primary()
-            } else {
-                ui.button("Passkey").small().outline()
-            };
-            if chip.clicked() {
-                pending_passkey = true;
-            }
-        });
-        // 「TOTP」chip。
-        ui.key("chip_totp", |ui| {
-            let chip = if totp_on {
-                ui.button("TOTP").small().primary()
-            } else {
-                ui.button("TOTP").small().outline()
-            };
-            if chip.clicked() {
-                pending_totp = true;
-            }
-        });
-        // 「回收站」chip：选中 danger、未选中 ghost。
-        let trash_on = app.vault_show_trash;
-        ui.key("chip_trash", |ui| {
-            let chip = if trash_on {
-                ui.button("回收站").small().danger()
-            } else {
-                ui.button("回收站").small().ghost()
-            };
-            if chip.clicked() {
-                pending_trash = true;
-            }
-        });
-    });
-    // 退出闭包后统一派发到 app。
-    if let Some(kind) = pending_kind {
-        app.vault_filter_kind = kind;
-    }
-    if pending_fav {
-        app.vault_favorites_only = !app.vault_favorites_only;
-    }
-    if pending_passkey {
-        local.passkey_only = !local.passkey_only;
-        ui.local_mut("vault_filter_local", VaultFilters::default, |s| {
-            s.passkey_only = local.passkey_only;
-        });
-    }
-    if pending_totp {
-        local.totp_only = !local.totp_only;
-        ui.local_mut("vault_filter_local", VaultFilters::default, |s| {
-            s.totp_only = local.totp_only;
-        });
-    }
-    if pending_trash {
-        app.vault_show_trash = !app.vault_show_trash;
+        // Wave 10 新类型图标（Track C 视觉打磨可再调）。
+        ItemKindTag::BankAccount => IconName::Card,
+        ItemKindTag::DriversLicense => IconName::User,
+        ItemKindTag::Passport => IconName::User,
+        ItemKindTag::GpgKey => IconName::Key,
     }
 }
 
 /// 搜索行筛选下拉的跨帧局部状态（`ui.local_mut("vault_filter_local")`；
 /// 不进 app.rs——过滤接线见 [`filtered_with_pickers`]）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VaultFilters {
     /// 标签筛选（`""` = 全部；值 = 完整标签名，`SearchFilter.tag` 精确包含语义）。
     tag: String,
@@ -539,8 +516,30 @@ struct VaultFilters {
     totp_only: bool,
     /// 高级语法帮助面板是否展开。
     help_open: bool,
+    /// Watchtower 体检维度 key（`""` = 不限；见 `vault_toolbar::WT_FILTERS`）。
+    wt_filter: String,
+    /// 排序键（`vault_sort::SortKey` 持久化名；空 = 默认 updated）。
+    sort_key: String,
+    /// 降序（默认 `true`，与 `app.rs::filtered_item_ids` 既有排序一致）。
+    sort_desc: bool,
     /// 下拉选项聚合缓存（签名一致时复用，见 [`vault_stamp`]）。
     opts_cache: Option<OptsCache>,
+}
+
+impl Default for VaultFilters {
+    fn default() -> Self {
+        Self {
+            tag: String::new(),
+            account: String::new(),
+            passkey_only: false,
+            totp_only: false,
+            help_open: false,
+            wt_filter: String::new(),
+            sort_key: "updated".to_owned(),
+            sort_desc: true,
+            opts_cache: None,
+        }
+    }
 }
 
 /// 保险库内容签名（含文件夹名、账户标签/更新时间与 Passkey 摘要）。
@@ -593,140 +592,6 @@ struct OptsCache {
     accounts: Vec<(String, String)>,
 }
 
-/// 搜索行：搜索框 + 文件夹（ID）/ 标签 / 账户筛选下拉 + 高级语法帮助。
-fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let mut local: VaultFilters =
-        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
-
-    // ===== 下拉选项聚合（签名一致时直接复用缓存，免每帧全量字符串聚合）=====
-    // 文件夹：值 = 文件夹 ID（`search_filter` 的 folder 维度按 ID 匹配）。
-    let stamp = app
-        .vault
-        .as_ref()
-        .map(vault_stamp)
-        .unwrap_or_else(VaultStamp::empty);
-    let (folder_opts, tag_opts, account_opts) =
-        if let Some(cache) = local.opts_cache.as_ref().filter(|c| c.stamp == stamp) {
-            (cache.folders.clone(), cache.tags.clone(), cache.accounts.clone())
-        } else {
-            let mut folders = vec![("".to_owned(), "全部文件夹".to_owned())];
-            let mut tags = vec![("".to_owned(), "全部标签".to_owned())];
-            let mut accounts = vec![("".to_owned(), "全部账户".to_owned())];
-            if let Some(vault) = app.vault.as_ref() {
-                for f in &vault.folders {
-                    folders.push((f.id.clone(), f.name.clone()));
-                }
-                // 标签：全部条目 tags 去重排序（BTreeSet 稳定序；值即完整标签名）。
-                let mut set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-                for item in &vault.items {
-                    for t in &item.tags {
-                        set.insert(t.as_str());
-                    }
-                }
-                for t in set {
-                    tags.push((t.to_owned(), t.to_owned()));
-                }
-                // 账户：值 = 账户 ID（`search_filter` 的 account 维度按 ID 匹配）。
-                for a in &vault.accounts {
-                    accounts.push((a.id.clone(), a.label.clone()));
-                }
-            }
-            (folders, tags, accounts)
-        };
-    local.opts_cache = Some(OptsCache {
-        stamp,
-        folders: folder_opts.clone(),
-        tags: tag_opts.clone(),
-        accounts: account_opts.clone(),
-    });
-    // 当前值已不在选项中（标签被改 / 账户被删）→ 静默重置为「全部」。
-    if !local.tag.is_empty() && !tag_opts.iter().any(|(v, _)| v == &local.tag) {
-        local.tag.clear();
-    }
-    if !local.account.is_empty() && !account_opts.iter().any(|(v, _)| v == &local.account) {
-        local.account.clear();
-    }
-
-    let mut folder_sel = app.vault_folder.clone().unwrap_or_default();
-
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        let t = ui.theme();
-        let muted = t.muted_foreground;
-        ui.icon(IconName::Search).size(16).text_color(muted);
-        ui.text_input(&mut app.vault_search)
-            .placeholder("搜索或 user: / site: / tag: / type: / has:totp …")
-            .tooltip("高级语法（AND 组合）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、has:totp / has:attachment / has:passkey、is:fav / is:trash；未知前缀按普通关键词处理")
-            .w_fill();
-        // 标签 / 账户下拉：状态在 local（不进 app.rs；changed 即生效，
-        // 过滤由 render 顶部的 `filtered_with_pickers` 接线）。
-        ui.select(&mut local.tag, &tag_opts).w(130).changed();
-        ui.select(&mut local.account, &account_opts).w(150).changed();
-        // 高级语法帮助：点击展开 / 收起（与过滤胶囊同款选中态样式）。
-        let help_on = local.help_open;
-        let help_button = if help_on {
-            ui.button("收起语法").small().primary()
-        } else {
-            ui.button("语法帮助").small().outline()
-        };
-        if help_button.icon(IconName::Help).clicked() {
-            local.help_open = !local.help_open;
-        }
-        // 容器闭包（非表格闭包）内可直接 `&mut app`：变化后回写文件夹筛选。
-        if ui.select(&mut folder_sel, &folder_opts).w(150).changed() {
-            app.vault_folder = if folder_sel.is_empty() {
-                None
-            } else {
-                Some(folder_sel.clone())
-            };
-        }
-    });
-
-    // ===== 实时过滤自动补全条（末尾正在输入词时显示）=====
-    search_ac::render_bar(app, ui);
-
-    // ===== 高级语法帮助面板（列全 `core::search_query` 支持的限定词） =====
-    if local.help_open {
-        let t = ui.theme();
-        let muted_bg = t.muted;
-        let muted_border = t.border;
-        let radius = t.radius;
-        ui.container(
-            Style::column()
-                .w_fill()
-                .p(12)
-                .gap(4)
-                .bg(muted_bg)
-                .border(1, muted_border)
-                .rounded(radius),
-        )
-        .children(|ui| {
-            ui.text("高级搜索语法（多条件 AND 组合；双引号可含空格值）")
-                .text_sm()
-                .font_semibold();
-            for line in [
-                "user:alice          用户名子串（同 username:）",
-                "url:example.com      任一 URL 子串（同 site: / domain:）",
-                "name:\"My Bank\"      名称子串（同 title:；引号含空格）",
-                "note:备忘            备注子串",
-                "tag:dev              标签子串（可多值 AND）",
-                "folder:工作          文件夹名或 ID 子串",
-                "account:公司         账户名或 ID 子串",
-                "type:login           login/card/identity/note/ssh/env/all（或中文）",
-                "has:totp has:attachment has:passkey   布尔限定",
-                "is:fav is:trash      只看收藏 / 回收站",
-            ] {
-                ui.text(line).text_sm().mono().muted();
-            }
-            ui.text("普通关键词按空白拆分（每词都要命中）、大小写不敏感；未知前缀按普通关键词处理。")
-                .text_sm()
-                .muted();
-        });
-    }
-
-    // 写回局部状态。
-    ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = local);
-}
-
 /// 判定条目是否关联 Passkey（`passkey://` URL、匹配 RP ID 或 `"passkey"` 字段）。
 fn item_has_passkey(vault: &Vault, item: &VaultItem) -> bool {
     item.urls.iter().any(|url| {
@@ -756,6 +621,14 @@ fn filtered_with_pickers_cached(
     by_id: &std::collections::HashMap<&str, &VaultItem>,
     passkey_ids: Option<&std::collections::HashSet<String>>,
 ) -> Vec<String> {
+    // 体检维度命中集（P1-10：Watchtower 报告映射为过滤维度；单次预计算）。
+    let wt_ids: Option<std::collections::HashSet<String>> =
+        vault_toolbar::wt_check(&pickers.wt_filter).map(|check| {
+            app.wt_report
+                .as_ref()
+                .map(|r| r.affected_ids(check).into_iter().collect())
+                .unwrap_or_default()
+        });
     app.filtered_item_ids()
         .into_iter()
         .filter(|id| {
@@ -768,6 +641,9 @@ fn filtered_with_pickers_cached(
                     && (pickers.account.is_empty() || item.account_id == pickers.account)
                     && has_pk
                     && (!pickers.totp_only || item.has_totp())
+                    && wt_ids
+                        .as_ref()
+                        .is_none_or(|set| set.contains(id.as_str()))
             })
         })
         .collect()

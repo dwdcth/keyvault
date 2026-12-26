@@ -232,8 +232,10 @@ fn extract_host_lower(raw: &str) -> Option<String> {
     parsed.host_str().filter(|h| !h.is_empty()).map(|h| h.to_ascii_lowercase())
 }
 
-fn sequence_for_item(item: &VaultItem) -> &'static str {
-    if matches!(item.kind, ItemKind::Login(_)) { default_sequence() } else { "{PASSWORD}" }
+/// 条目生效序列：自定义字段 `auto-type-sequence` 优先，否则内置默认
+/// （逻辑见 `autotype_ui::effective_sequence`）。
+fn sequence_for_item(item: &VaultItem) -> String {
+    crate::autotype_ui::effective_sequence(item)
 }
 
 /// 探测当前平台的自动输入后端名称。
@@ -282,7 +284,7 @@ pub fn trigger(app: &mut KeyVaultApp, item_id: &str) {
         app.toast_err("自动输入不可用", msg);
         return;
     }
-    let tokens = match parse_sequence(sequence_for_item(item)) {
+    let tokens = match parse_sequence(&sequence_for_item(item)) {
         Ok(tokens) => tokens,
         Err(err) => {
             app.toast_err("自动输入序列错误", err);
@@ -693,6 +695,10 @@ mod tests {
             attachments: Vec::new(), kind: ItemKind::Login(LoginData::default()),
             folder_id: None, favorite: false, deleted: false, deleted_at: None,
             expires_at: None, password_changed_at: None, created_at: at, updated_at: at,
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 

@@ -33,6 +33,10 @@ fn make_item(id: &str, name: &str, password: &str) -> VaultItem {
         kind: ItemKind::Login(LoginData::default()), folder_id: Some("f-1".to_owned()),
         favorite: false, deleted: false, deleted_at: None, expires_at: None,
         password_changed_at: None, created_at: ts(1_700_000_000), updated_at: ts(1_700_000_000),
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 
@@ -82,7 +86,7 @@ fn item_content_hash_sensitive_to_all_fields() {
         })),
         ("notes", Box::new(|i| i.notes = "changed".into())),
         ("tags", Box::new(|i| i.tags.push("personal".into()))),
-        ("fields", Box::new(|i| i.fields.push(CustomField { label: "pin".into(), value: SecretString::new("1234"), hidden: true }))),
+        ("fields", Box::new(|i| i.fields.push(CustomField { label: "pin".into(), value: SecretString::new("1234"), hidden: true, kind: Default::default() }))),
         ("kind", Box::new(|i| i.kind = ItemKind::Note)),
         ("folder_id", Box::new(|i| i.folder_id = None)),
         ("favorite", Box::new(|i| i.favorite = true)),

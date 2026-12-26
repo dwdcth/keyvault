@@ -9,23 +9,31 @@
 //! - 借用冲突规避：先 `let t = ui.theme();` 提取颜色值再调 `ui.text(...)`。
 
 pub mod accounts;
+pub mod accounts_sync;
 pub mod daemon_vault;
 pub mod generator;
 pub mod generator_relay;
+pub mod generator_username;
 pub mod lock;
 pub mod modals;
 pub mod modals_account_edit;
 pub mod modals_browser;
 pub mod modals_conflict;
+pub mod modals_fields;
+pub mod modals_folders;
 pub mod modals_kdbx;
+pub mod modals_presets;
+pub mod modals_reprompt;
 pub mod modals_ssh;
 pub mod modals_sync;
+pub mod modals_twofa;
 pub mod quick_search;
 pub mod sends;
 pub mod sends_cloud;
 pub mod settings;
 pub mod settings_browser;
 pub mod settings_crypto;
+pub mod settings_desktop;
 pub mod settings_dev;
 pub mod settings_gpg;
 pub mod settings_import;

@@ -103,6 +103,124 @@ pub fn create_with_options(
     })
 }
 
+/// 修改主密码（Wave 10 冻结契约，P1-18；Wave 10.1 P0-6 修复附件变砖）：
+/// 验旧口令 → 新盐新钥 → **保持当前 cipher 与 KDF 档位**重封 →
+/// 附件全量重封 → 原子落盘。
+///
+/// - 旧口令错误 → [`CoreError::BadPassword`]，原文件与附件分毫未动；
+/// - 新旧密钥均以 [`crypto::MasterKey::derive`] 派生（`ZeroizeOnDrop`
+///   自动擦除，不驻留裸数组）；
+/// - **附件重封（P0-6）**：`<vault>.kvlt.attachments/` 内全部被引用附件
+///   blob 用旧钥解密 → 新钥重封 → 写 `<id>.tmp`（不动原件）；全部成功、
+///   新 `.kvlt` 提交后才逐个原子 `rename` 替换附件。重封阶段任一失败 →
+///   清理全部 `.tmp` 后原样返回（库与附件均为旧口令态，无变砖窗口）；
+/// - `rotate_backups` 以**复制**方式降级备份（主文件原地保留），最后
+///   `rename(tmp, path)` 原子覆盖——任一步失败磁盘上主文件恒存在。
+pub fn change_password(path: &Path, old_password: &str, new_password: &str) -> Result<(), CoreError> {
+    if new_password.is_empty() {
+        return Err(CoreError::other("新主密码不能为空"));
+    }
+    let file = open(path)?;
+    // P0-6：旧钥 MasterKey 派生（自动擦除），一次派生同时供解锁与附件解密。
+    let old_key = crypto::MasterKey::derive(old_password, &file.salt, &file.kdf)?;
+    let vault = file.unlock_with_key(&old_key)?;
+    // 新盐 + 新钥（同 KDF 档位、同 cipher；MasterKey 自动擦除）；
+    // v1 文件顺带升级为 v2 头形态。
+    let cipher = file.cipher;
+    let kdf = file.kdf;
+    let salt = crypto::random_salt();
+    let new_key = crypto::MasterKey::derive(new_password, &salt, &kdf)?;
+    let nonce = crypto::random_nonce_for(cipher);
+    let plaintext = Zeroizing::new(to_vec(&vault)?);
+    let ciphertext = crypto::ciphertext_with_cipher(cipher, new_key.as_array(), &nonce, &plaintext)?;
+    let bytes = file_bytes_v2(cipher, &kdf, &salt, &nonce, &ciphertext);
+    write_tmp_synced(path, &bytes)?;
+    // P0-6：附件重封（全部写 <id>.tmp，不动原件）；失败 → 清理残留
+    // .kvlt.tmp 与附件 .tmp 后传播（磁盘仍为完整旧口令态）。
+    let pending = rekey_attachments(path, &vault, old_key.as_array(), new_key.as_array());
+    let sealed = pending
+        .and_then(|tmps| file.rotate_backups().map(|_| tmps))
+        .and_then(|tmps| fs::rename(tmp_path(path), path).map_err(CoreError::from).map(|_| tmps));
+    match sealed {
+        Ok(tmps) => {
+            // 新库已提交；逐个原子替换附件密文（同目录 rename）。
+            // 极端 IO 故障下尽力替换其余并汇总报错（此时库为新口令态，
+            // 未及替换的附件仍保留旧密文与 .tmp，供人工恢复）。
+            let mut failures = Vec::new();
+            for (tmp, target) in &tmps {
+                if let Err(e) = fs::rename(tmp, target) {
+                    failures.push(format!("{}: {e}", target.display()));
+                }
+            }
+            if !failures.is_empty() {
+                return Err(CoreError::Other(format!(
+                    "主密码已变更，但部分附件重封失败（建议重试或重新上传）：{}",
+                    failures.join("; ")
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path(path));
+            Err(e)
+        }
+    }
+}
+
+/// 附件全量重封（P0-6）：旧钥解密（AEAD 校验 + 元数据长度核对）→ 新钥
+/// 重封 → 写 `<id>.tmp`（0600 + sync；**不动原件**）。返回待提交的
+/// `(tmp, target)` 列表，由调用方在新库提交后统一 `rename`。
+///
+/// 任一附件处理失败 → 清理本函数已写的全部 `.tmp` 后传播（磁盘附件与
+/// 主库均为旧口令态，无变砖窗口）。
+fn rekey_attachments(
+    path: &Path,
+    vault: &Vault,
+    old_key: &[u8; crypto::KEY_LEN],
+    new_key: &[u8; crypto::KEY_LEN],
+) -> Result<Vec<(PathBuf, PathBuf)>, CoreError> {
+    let dir = crate::attachments::attachments_dir(path);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let outcome = (|| -> Result<(), CoreError> {
+        for item in &vault.items {
+            for meta in &item.attachments {
+                if !seen.insert(meta.id.clone()) {
+                    continue;
+                }
+                // 与 attachments::read 同语义：密文读取 + AEAD 校验 + 长度核对。
+                let sealed = fs::read(dir.join(&meta.id))?;
+                let plain = Zeroizing::new(crypto::open(old_key, &sealed)?);
+                if plain.len() as u64 != meta.size_bytes {
+                    return Err(CoreError::Format(format!(
+                        "附件 {} 大小不一致：元数据 {} 字节，实际 {} 字节（已中止改密，附件未动）",
+                        meta.id,
+                        meta.size_bytes,
+                        plain.len()
+                    )));
+                }
+                let resealed = crypto::seal(new_key, &plain)?;
+                let tmp = dir.join(format!("{}.tmp", meta.id));
+                crate::attachments::write_sealed(&tmp, &resealed)?;
+                pending.push((tmp, dir.join(&meta.id)));
+            }
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok(pending),
+        Err(e) => {
+            for (tmp, _) in &pending {
+                let _ = fs::remove_file(tmp);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// 解析 `path` 的保险库文件头（不解密；同时支持 KVLT v1 与 v2）。
 ///
 /// 魔数 / 版本 / 算法编号 / 长度不合法 → [`CoreError::Format`]。
@@ -316,11 +434,15 @@ impl VaultFile {
     }
 
     /// 备份轮换：`.2.bak`→`.3.bak`、`.1.bak`→`.2.bak`（`<=3` 份），
-    /// 随后把当前主文件更名为 `.1.bak`。
+    /// 随后把当前主文件**复制**一份为 `.1.bak`。
     ///
     /// 返回轮换后磁盘上的备份总数（0..=3）。写新主文件前调用。
-    pub fn rotate_backups(&self) -> Result<usize, CoreError> {
-        // 从高到低顺移（先删最旧备份腾出 .3 位，再 .2→.3、.1→.2），
+    ///
+    /// Wave 10.1 P0-6：主文件降级改为 `fs::copy`（此前 `rename` 会把唯一
+    /// 在线主文件移走——后续 `rename(tmp, path)` 失败时主文件路径缺位、
+    /// 失败清理还会把 `.tmp` 删掉，等于自毁）。复制保留主文件原样，
+    /// `rename` 原子覆盖后旧内容仍在 `.1.bak`。
+    pub fn rotate_backups(&self) -> Result<usize, CoreError> {        // 从高到低顺移（先删最旧备份腾出 .3 位，再 .2→.3、.1→.2），
         // 降序保证移入的槽位已被腾空，不会覆盖仍有价值的备份。
         for slot in (1..MAX_BACKUPS).rev() {
             let from = backup_path(&self.path, slot);
@@ -332,9 +454,9 @@ impl VaultFile {
                 fs::rename(&from, &to)?;
             }
         }
-        // 主文件降级为最新备份。
+        // 主文件降级为最新备份（P0-6：复制而非移动，主文件原地保留）。
         if self.path.exists() {
-            fs::rename(&self.path, backup_path(&self.path, 1))?;
+            fs::copy(&self.path, backup_path(&self.path, 1))?;
         }
         let mut count = 0;
         for slot in 1..=MAX_BACKUPS {

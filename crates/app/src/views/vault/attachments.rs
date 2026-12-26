@@ -366,8 +366,13 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "附件".to_owned());
     let mime = guess_mime(&name);
-    let meta = match keyvault_core::attachments::upload(
-        &vault_path, &key, &item_id, &name, mime, &data,
+    // P1-14：走用户配置的附件上限（设置页「附件上传上限」），不再固定
+    // core 默认 16 MiB——`attachment_max_mb` 配置此前不生效。
+    let max_bytes = keyvault_core::attachments::max_attachment_bytes(
+        u64::from(app.cfg.attachment_max_mb.max(1)),
+    );
+    let meta = match keyvault_core::attachments::upload_with_limit(
+        &vault_path, &key, &item_id, &name, mime, &data, max_bytes,
     ) {
         Ok(m) => m,
         Err(e) => {

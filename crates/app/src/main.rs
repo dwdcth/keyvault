@@ -5,6 +5,10 @@
 
 mod app;
 mod app_run;
+mod autostart;
+mod autotype_ui;
+mod i18n;
+mod update_check;
 mod app_security;
 mod autotype;
 mod biometric;
@@ -25,6 +29,7 @@ mod ssh_agent_ui;
 mod theme;
 mod toast_state;
 mod views;
+mod window_privacy;
 #[cfg(test)]
 mod visual_tests;
 #[cfg(test)]
@@ -63,6 +68,8 @@ fn main() -> Result<(), cpui::Error> {
         let _ = std::fs::create_dir_all(dir);
     }
     let cfg = config::load(&cfg_path);
+    // Wave 10 i18n：按配置语言初始化词条（未命中回退中文原文）。
+    i18n::set_lang(&cfg.language);
     // Wave 7：路径解析统一走 core；若配置记录了上次打开且仍存在的库则优先恢复。
     let default_vault = keyvault_core::store::vault_default_path();
     let vault_path = cfg.startup_vault_path(default_vault);

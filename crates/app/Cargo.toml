@@ -34,6 +34,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Wave 8：UI 侧驻留明文（biometric 口令拷贝 / generator_relay api_key）Zeroizing 擦除。
 zeroize = { workspace = true }
+# Wave 10 Track E：更新检查（GitHub Releases，显式触发；workspace 已锁 rustls 变体）。
+reqwest = { workspace = true }
 
 # 系统生物识别解锁（复用 Cargo.lock 已有版本，零新增外部 crate 下载）。
 [target.'cfg(target_os = "macos")'.dependencies]

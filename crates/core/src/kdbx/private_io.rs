@@ -34,6 +34,34 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), CoreError> 
     Ok(())
 }
 
+/// 私有原子写（Wave 10.1 P1-10）：写同目录 `<file>.tmp`（`0o600` +
+/// `sync_all`，复用 [`write_private`] 纪律）→ `rename` 原子替换主文件。
+///
+/// 同目录保证 `rename` 的原子性（不跨文件系统）；失败时清理残留 `.tmp`，
+/// 主文件保持完整旧内容。
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let tmp = sibling_tmp_path(path);
+    if let Err(e) = write_private(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::Io(e));
+    }
+    Ok(())
+}
+
+/// 同目录临时路径：`/x/vault.kdbx` → `/x/vault.kdbx.tmp`。
+fn sibling_tmp_path(path: &Path) -> std::path::PathBuf {
+    let mut name = match path.file_name() {
+        Some(name) => name.to_os_string(),
+        None => return path.with_extension("tmp"),
+    };
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

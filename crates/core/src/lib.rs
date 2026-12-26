@@ -241,7 +241,7 @@
 //!     pub fn update_cipher(&self, cipher_id: &str, item: &VaultItem) -> Result<(), CoreError>;
 //!     // PUT /api/ciphers/{id}（同一载荷结构 + revisionDate 回读）
 //!     pub fn trash_cipher(&self, cipher_id: &str) -> Result<(), CoreError>;
-//!     // DELETE /api/ciphers/{id}（规格语义：软删除到回收站）
+//!     // PUT /api/ciphers/{id}/delete（Wave10 审查修复 P0-4：官方软删除端点）
 //! }
 //! ```
 //!

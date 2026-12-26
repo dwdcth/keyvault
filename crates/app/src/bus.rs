@@ -17,6 +17,14 @@ pub struct UiBus {
     waker: cpui::Waker,
 }
 
+/// KDBX 导入完成载荷：（源库名, 条目列表, 文件夹列表——kdbx::sync 拉取的
+/// 组→文件夹按 id/(名,父) 去重合并）。
+pub type KdbxImportPayload = (
+    String,
+    Vec<keyvault_core::model::VaultItem>,
+    Vec<keyvault_core::model::Folder>,
+);
+
 /// 后台消息（UI 线程在 `App::update` 中消费）。
 ///
 /// 推送确认对类型别名（条目 ID ↔ cipher UUID；`Ok` 全量 / `Err` 携带部分）。
@@ -105,8 +113,8 @@ pub enum AppMsg {
         epoch: u64,
         /// 导入目标账户 ID（条目 `account_id` 已在后台改挂完毕）。
         account_id: String,
-        /// 源库名与条目列表（或错误文本；装箱控制 `AppMsg` 栈尺寸）。
-        result: Box<Result<(String, Vec<keyvault_core::model::VaultItem>), String>>,
+        /// 源库名、条目列表与文件夹列表（或错误文本；装箱控制 `AppMsg` 栈尺寸）。
+        result: Box<Result<KdbxImportPayload, String>>,
     },
     /// 加密备份后台导出完成（`export_encrypted_backup` 卸载）：
     /// `Ok` 为落盘路径展示文本。
@@ -124,6 +132,9 @@ pub enum AppMsg {
     },
     /// 远端 `.kvlt` 同步（WebDAV / 同步文件夹）结果已就绪（唤醒 UI 线程 drain）。
     RemoteSyncReady,
+    /// 更新检查完成（Wave 10 P1-28b；设置页按钮显式触发，默认不联网）。
+    /// 消费落点：`app_run.rs` 消息臂 → `crate::update_check::on_result(result)`。
+    UpdateCheckDone(Result<crate::update_check::ReleaseInfo, String>),
 }
 
 /// SSH Agent 服务事件（`UiBus::SshAgent` 载荷）。

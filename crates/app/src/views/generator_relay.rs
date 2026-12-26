@@ -24,14 +24,32 @@ use crate::generator_state::{GenHistoryEntry, GenTab};
 use crate::theme::card_style;
 
 /// 后台创建回报槽（worker → UI 线程下一帧取用；drain 即清）。
-static RELAY_RESULT: Mutex<Option<String>> = Mutex::new(None);
+///
+/// P1-5：携带 `(发起时的 lock_epoch, Result)`——视图采纳前核对纪元，
+/// 锁定后（含锁定期间完成、解锁后回来才渲染的）陈旧结果一律丢弃，
+/// 绝不把别名写进新会话的历史 / 剪贴板；`Err` 也走本槽（视图据此解除
+/// busy，失败不再卡死生成按钮）。
+static RELAY_RESULT: Mutex<Option<(u64, Result<String, String>)>> = Mutex::new(None);
+
+/// 锁定清理（`app_security::lock_now` 接线调用）：丢弃在途结果，防止
+/// 锁定期间完成的请求在解锁后被误采纳。
+pub fn clear_pending() {
+    *RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// 服务商下拉选项（value = 持久化名，标签 = 官方显示名）。
-const PROVIDERS: [(&str, &str); 4] = [
+const PROVIDERS: [(&str, &str); 11] = [
     ("simplelogin", "SimpleLogin"),
     ("addy", "Addy.io"),
     ("firefox", "Firefox Relay"),
     ("duck", "DuckDuckGo"),
+    ("fastmail", "Fastmail"),
+    ("forwardemail", "Forward Email"),
+    ("cloudflare", "Cloudflare"),
+    ("improvmx", "ImprovMX"),
+    ("mailcow", "Mailcow（自建）"),
+    ("migadu", "Migadu"),
+    ("stalwart", "Stalwart（暂不支持）"),
 ];
 
 /// 邮箱别名视图的跨帧局部状态（`ui.local_mut("gen_relay_local")` 承载）。
@@ -49,6 +67,16 @@ struct RelayLocal {
     api_key: Zeroizing<String>,
     /// 别名备注（可选，上报给服务商作为描述）。
     label: String,
+    /// 自有域名（P1-16 按服务商必填 / 可选）。
+    domain: String,
+    /// 期望别名本地部（空 = 随机）。
+    local_part: String,
+    /// 转发目标邮箱。
+    destination: String,
+    /// Cloudflare Zone ID。
+    zone_id: String,
+    /// Migadu 账户邮箱（Basic 用户名）。
+    account: String,
     /// 最近一次成功生成的别名。
     result: String,
     /// 本状态最近对齐的锁定纪元（`app.lock_epoch` 变化即清空密钥与结果）。
@@ -64,6 +92,85 @@ fn provider_key(provider: RelayProvider) -> &'static str {
         RelayProvider::AddyIo => "addy",
         RelayProvider::FirefoxRelay => "firefox",
         RelayProvider::DuckDuckGo => "duck",
+        RelayProvider::Fastmail => "fastmail",
+        RelayProvider::ForwardEmail => "forwardemail",
+        RelayProvider::Cloudflare => "cloudflare",
+        RelayProvider::ImprovMx => "improvmx",
+        RelayProvider::Mailcow => "mailcow",
+        RelayProvider::Migadu => "migadu",
+        RelayProvider::Stalwart => "stalwart",
+    }
+}
+
+/// 该服务商需要的附加配置（控制条件字段渲染）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProviderNeeds {
+    /// 自有域名（Forward Email / Cloudflare / ImprovMX / Mailcow / Migadu；
+    /// Fastmail 可选作 forDomain）。
+    domain: bool,
+    /// 转发目标邮箱（Cloudflare / ImprovMX / Mailcow / Migadu）。
+    destination: bool,
+    /// Cloudflare Zone ID。
+    zone_id: bool,
+    /// Migadu 账户邮箱（Basic 认证用户名）。
+    account: bool,
+    /// 自建服务（必须显式填写 API 端点）。
+    self_hosted: bool,
+}
+
+/// 按服务商返回附加字段需求。
+fn provider_needs(provider: RelayProvider) -> ProviderNeeds {
+    match provider {
+        RelayProvider::ForwardEmail => ProviderNeeds {
+            domain: true,
+            destination: false,
+            zone_id: false,
+            account: false,
+            self_hosted: false,
+        },
+        RelayProvider::Cloudflare => ProviderNeeds {
+            domain: true,
+            destination: true,
+            zone_id: true,
+            account: false,
+            self_hosted: false,
+        },
+        RelayProvider::ImprovMx => ProviderNeeds {
+            domain: true,
+            destination: true,
+            zone_id: false,
+            account: false,
+            self_hosted: false,
+        },
+        RelayProvider::Mailcow => ProviderNeeds {
+            domain: true,
+            destination: true,
+            zone_id: false,
+            account: false,
+            self_hosted: true,
+        },
+        RelayProvider::Migadu => ProviderNeeds {
+            domain: true,
+            destination: true,
+            zone_id: false,
+            account: true,
+            self_hosted: false,
+        },
+        // Fastmail：domain 可选（作为 forDomain 上报）；其余四家无附加字段。
+        RelayProvider::Fastmail => ProviderNeeds {
+            domain: true,
+            destination: false,
+            zone_id: false,
+            account: false,
+            self_hosted: false,
+        },
+        _ => ProviderNeeds {
+            domain: false,
+            destination: false,
+            zone_id: false,
+            account: false,
+            self_hosted: false,
+        },
     }
 }
 
@@ -73,34 +180,42 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut state: RelayLocal =
         ui.local_mut("gen_relay_local", RelayLocal::default, |s| s.clone());
 
-    // ===== 后台创建回报采纳（Wake 已触发重绘）=====
-    let done = {
-        let mut slot = RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner());
-        slot.take()
-    };
-    if let Some(alias) = done {
-        state.busy = false;
-        state.result = alias.clone();
-        app.gen_history.push(GenHistoryEntry {
-            tab: GenTab::EmailRelay,
-            value: alias.clone(),
-            at: chrono::Utc::now(),
-        });
-        if app.gen_history.len() > 32 {
-            let overflow = app.gen_history.len() - 32;
-            app.gen_history.drain(..overflow);
-        }
-        // 复制即一条 Toast（成功提示由 RelayCreated 臂出，去掉重复的复制 toast）。
-        app.copy_secret(&alias, "邮箱别名");
-    }
-
     // ===== 锁定纪元失效：密钥与生成结果自清空（Wave 8）=====
+    // P1-5：必须先于结果槽采纳执行——锁定后到达的陈旧结果不得进历史 /
+    // 剪贴板（spawn 纪元 ≠ 当前纪元同样丢弃，见下方采纳分支）。
     if state.epoch != app.lock_epoch {
         state.epoch = app.lock_epoch;
         // 换新即擦除：旧 `Zeroizing` 值在 Drop 时原位覆写。
         state.api_key = Zeroizing::default();
         state.result.clear();
         state.busy = false;
+    }
+
+    // ===== 后台创建回报采纳（Wake 已触发重绘）=====
+    let done = {
+        let mut slot = RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some((spawn_epoch, outcome)) = done {
+        // 无论成败先解除 busy（P1-5：失败路径不得卡死按钮）。
+        state.busy = false;
+        if spawn_epoch != app.lock_epoch {
+            // 陈旧结果（锁定后完成 / 解锁后新会话）：丢弃，不入历史不出剪贴板。
+        } else if let Ok(alias) = outcome {
+            state.result = alias.clone();
+            app.gen_history.push(GenHistoryEntry {
+                tab: GenTab::EmailRelay,
+                value: alias.clone(),
+                at: chrono::Utc::now(),
+            });
+            if app.gen_history.len() > 32 {
+                let overflow = app.gen_history.len() - 32;
+                app.gen_history.drain(..overflow);
+            }
+            // 复制即一条 Toast（成功 / 失败提示均由 app_run 的 RelayCreated 臂出，
+            // 视图不重复 Toast——失败也无需停留本页即可看到提示）。
+            app.copy_secret(&alias, "邮箱别名");
+        }
     }
 
     // 首帧初始化：provider / base_url 从持久化配置载入（local provider 为空时）。
@@ -158,6 +273,56 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .text_sm()
                 .muted();
         });
+
+        // ===== P1-16：按服务商的附加字段 =====
+        let needs = provider_needs(provider);
+        if needs.zone_id {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text("Zone ID（必填）").text_sm().muted();
+                ui.text_input(&mut state.zone_id)
+                    .placeholder("Cloudflare Zone 标识（仪表盘域名概览页）")
+                    .mono()
+                    .w_fill();
+            });
+        }
+        if needs.account {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text("Migadu 账户邮箱（必填）").text_sm().muted();
+                ui.text_input(&mut state.account)
+                    .placeholder("admin@example.com（Basic 认证用户名）")
+                    .w_fill();
+            });
+        }
+        if needs.domain {
+            ui.column().w_fill().gap(4).children(|ui| {
+                let title = if provider == RelayProvider::Fastmail {
+                    "站点域名（可选，作为 forDomain 上报）"
+                } else {
+                    "自有域名（必填）"
+                };
+                ui.text(title).text_sm().muted();
+                ui.text_input(&mut state.domain)
+                    .placeholder("example.com")
+                    .w_fill();
+            });
+        }
+        if needs.destination {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text("转发目标邮箱（必填）").text_sm().muted();
+                ui.text_input(&mut state.destination)
+                    .placeholder("your-name@gmail.com")
+                    .w_fill();
+            });
+        }
+        // 期望本地部（除 Fastmail / Stalwart 外统一可选提供）。
+        if provider != RelayProvider::Fastmail && provider != RelayProvider::Stalwart {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text("别名本地部（可选，留空随机）").text_sm().muted();
+                ui.text_input(&mut state.local_part)
+                    .placeholder("shop")
+                    .w_fill();
+            });
+        }
 
         // 备注（可选）。
         ui.column().w_fill().gap(4).children(|ui| {
@@ -255,29 +420,68 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 生成（Wave 8：经 UiBus 后台执行，HTTP 超时 15 秒不卡 UI 线程；
     // 成功经 RELAY_RESULT 槽回填 + RelayCreated Toast，失败仅 Toast）。
     if want_generate {
-        let api_key = state.api_key.trim().to_owned();
-        if api_key.is_empty() {
-            app.toast_err("请先填写 API Key", "API Key 仅本会话内存驻留，不写入磁盘");
-        } else if let Some(bus) = app.bus.clone() {
-            state.busy = true;
-            let config = RelayConfig {
-                provider: RelayProvider::parse(&state.provider).unwrap_or_default(),
-                base_url: state.base_url.trim().to_owned(),
-                api_key: SecretString::new(api_key),
-                timeout_secs: 15,
+        let provider = RelayProvider::parse(&state.provider).unwrap_or_default();
+        if provider == RelayProvider::Stalwart {
+            app.toast_err(
+                "Stalwart 暂不支持",
+                "Stalwart 无公开简洁的别名创建 REST API（需经管理 API 读改写账户设置），详见设置说明",
+            );
+        } else {
+            let api_key = state.api_key.trim().to_owned();
+            let needs = provider_needs(provider);
+            let missing = match provider {
+                _ if api_key.is_empty() => Some("请先填写 API Key（仅会话内存驻留，不写盘）"),
+                _ if needs.self_hosted && state.base_url.trim().is_empty() => {
+                    Some("自建服务必须填写 API 端点（如 https://mail.example.com）")
+                }
+                _ if needs.zone_id && state.zone_id.trim().is_empty() => Some("请填写 Cloudflare Zone ID"),
+                _ if needs.account && state.account.trim().is_empty() => {
+                    Some("请填写 Migadu 账户邮箱")
+                }
+                _ if needs.domain && provider != RelayProvider::Fastmail && state.domain.trim().is_empty() => {
+                    Some("请填写自有域名")
+                }
+                _ if needs.destination && state.destination.trim().is_empty() => {
+                    Some("请填写转发目标邮箱")
+                }
+                _ => None,
             };
+            if let Some(message) = missing {
+                app.toast_err("配置不完整", message);
+            } else if let Some(bus) = app.bus.clone() {
+                state.busy = true;
+                let config = RelayConfig {
+                    provider,
+                    base_url: state.base_url.trim().to_owned(),
+                    api_key: SecretString::new(api_key),
+                    timeout_secs: 15,
+                    account: state.account.trim().to_owned(),
+                    zone_id: state.zone_id.trim().to_owned(),
+                    domain: state.domain.trim().to_owned(),
+                    local_part: state.local_part.trim().to_owned(),
+                    destination: state.destination.trim().to_owned(),
+                };
             let label_text = state.label.trim().to_owned();
             let label = (!label_text.is_empty()).then_some(label_text);
+            // P1-5：记录发起纪元——结果回来时若已锁定（纪元推进）则整体丢弃。
+            let spawn_epoch = app.lock_epoch;
             bus.spawn(move |bus| {
-                match create_alias(&config, label.as_deref()) {
+                let outcome = create_alias(&config, label.as_deref()).map_err(|e| e.to_string());
+                RELAY_RESULT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace((spawn_epoch, outcome.clone()));
+                match outcome {
                     Ok(alias) => {
-                        RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner())
-                            .replace(alias.clone());
                         bus.send(AppMsg::RelayCreated(Ok(format!("别名已生成：{alias}"))));
                     }
-                    Err(e) => bus.send(AppMsg::RelayCreated(Err(format!("别名生成失败：{e}")))),
+                    Err(message) => {
+                        // busy 由视图消费结果槽时解除；此处 Toast 即时反馈。
+                        bus.send(AppMsg::RelayCreated(Err(format!("别名生成失败：{message}"))));
+                    }
                 }
             });
+            }
         }
     }
 
@@ -302,5 +506,28 @@ mod tests {
         assert_eq!(wrapped.as_str(), "sk-another");
         wrapped = Zeroizing::default();
         assert!(wrapped.is_empty());
+    }
+
+    /// P1-5 回归：结果槽语义——Err 入槽（供视图解 busy）、clear_pending
+    /// 丢弃在途结果、take 一次性消费。
+    #[test]
+    fn relay_result_slot_semantics() {
+        clear_pending();
+        // Err 也入槽（视图消费时解除 busy 并 Toast）。
+        RELAY_RESULT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((7, Err("HTTP 500".to_owned())));
+        let taken = RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        assert_eq!(taken, Some((7, Err("HTTP 500".to_owned()))));
+        // drain 即清：二次 take 为空。
+        assert!(RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take().is_none());
+        // 再次入槽 → clear_pending 清掉（lock_now 接线路径）。
+        RELAY_RESULT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((7, Ok("a@b.test".to_owned())));
+        clear_pending();
+        assert!(RELAY_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take().is_none());
     }
 }

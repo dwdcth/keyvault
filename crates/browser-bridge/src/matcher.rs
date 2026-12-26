@@ -13,7 +13,7 @@
 //! 子域才命中）；路径 / 查询忽略；任一 URL 解析失败 → 不命中。
 
 use keyvault_core::model::VaultItem;
-use keyvault_core::url_match::{item_match_mode, matches_with_mode, MatchMode};
+use keyvault_core::url_match::{effective_mode, matches_with_mode, matches_with_mode_domains, MatchMode};
 
 /// 条目 URL 与页面 URL 是否域名匹配（`BaseDomain` 模式）。
 ///
@@ -26,13 +26,34 @@ pub fn url_matches(item_url: &str, page_url: &str) -> bool {
 /// `BaseDomain`）判定任一条目 URL 命中页面 URL **或** 表单提交 URL，
 /// 且非回收站（`deleted` → 恒 `false`）。
 pub fn item_matches(item: &VaultItem, page_url: &str, submit_url: Option<&str>) -> bool {
+    item_matches_domains(item, page_url, submit_url, &[])
+}
+
+/// [`item_matches`] 的等价域名版本（Wave 10 Track 3 P1-9）：
+///
+/// - **逐 URL 模式**：`item.uri_match_modes`（BW 数码，`url_match::effective_mode`
+///   优先于条目级遗留 `url-match-mode` 字段）——同一条件目各 URL 可有各自
+///   匹配模式；
+/// - **等价域名**：经 `url_match::matches_with_mode_domains` 按 `BaseDomain` /
+///   `Host` 语义生效（调用方从保险库配置注入等价组；桥接侧暂传空表，
+///   接线由主控 / Track 1 后续打通）。
+pub fn item_matches_domains(
+    item: &VaultItem,
+    page_url: &str,
+    submit_url: Option<&str>,
+    equivalent_domains: &[Vec<String>],
+) -> bool {
     if item.deleted {
         return false;
     }
-    let mode = item_match_mode(item);
-    item.urls.iter().any(|u| {
-        matches_with_mode(mode, u, page_url)
-            || submit_url.is_some_and(|s| matches_with_mode(mode, u, s))
+    item.urls.iter().any(|url| {
+        // 逐 URL 生效模式：`uri_match_modes`（BW 数码）优先，回退条目级
+        // 遗留 `url-match-mode` 字段（`url_match::effective_mode`）。
+        let mode = effective_mode(item, url);
+        matches_with_mode_domains(mode, url, page_url, equivalent_domains)
+            || submit_url.is_some_and(|s| {
+                matches_with_mode_domains(mode, url, s, equivalent_domains)
+            })
     })
 }
 
@@ -65,6 +86,10 @@ mod tests {
             password_changed_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 
@@ -75,6 +100,7 @@ mod tests {
             label: keyvault_core::url_match::MODE_FIELD.to_owned(),
             value: SecretString::new(mode),
             hidden: false,
+        kind: Default::default(),
         }];
         base
     }
@@ -190,5 +216,40 @@ mod tests {
         // 未知模式值 → 回退 BaseDomain（子域命中照常）。
         let fallback = item_with_mode(&["https://example.com"], "nonsense");
         assert!(item_matches(&fallback, "https://sub.example.com", None));
+    }
+
+    /// P1-9：逐 URL `uri_match_modes`（BW 数码）优先于条目级遗留字段，
+    /// 且逐 URL 生效（同一条件目两个 URL 各自模式独立）。
+    #[test]
+    fn per_url_match_modes_take_priority() {
+        let mut mixed = item(&["https://a.example.com", "https://b.example.com"], false);
+        // 条目级遗留字段 = Never，但 a URL 单独声明 Host（数码 1）。
+        mixed.fields = vec![CustomField {
+            label: keyvault_core::url_match::MODE_FIELD.to_owned(),
+            value: SecretString::new("never"),
+            hidden: false,
+            kind: Default::default(),
+        }];
+        mixed.uri_match_modes.insert("https://a.example.com".to_owned(), 1);
+        assert!(
+            item_matches(&mixed, "https://a.example.com", None),
+            "逐 URL Host 模式必须覆盖条目级 Never"
+        );
+        assert!(
+            !item_matches(&mixed, "https://b.example.com", None),
+            "无逐 URL 模式的 URL 仍走条目级 Never"
+        );
+    }
+
+    /// P1-9：等价域名经 `item_matches_domains` 生效（BaseDomain 语义下
+    /// 等价组命中；空组 = 原语义）。
+    #[test]
+    fn item_matches_domains_applies_equivalences() {
+        let base = item(&["https://example.com"], false);
+        let groups = vec![vec!["example.com".to_owned(), "example.org".to_owned()]];
+        assert!(item_matches_domains(&base, "https://example.org/login", None, &groups));
+        assert!(!item_matches_domains(&base, "https://example.org/login", None, &[]));
+        // 端口差异不被等价域名放宽。
+        assert!(!item_matches_domains(&base, "https://example.org:8443", None, &groups));
     }
 }

@@ -247,6 +247,207 @@ pub struct AppConfig {
     /// 局域网共享（`[lan]` 段，Wave 5）。
     #[serde(default)]
     pub lan: LanSettings,
+    /// 安全体检设置（Wave 10：逐项开关 / 忽略名单 / PIN 豁免 / HIBP key）。
+    #[serde(default)]
+    pub watchtower_opts: WatchtowerOpts,
+    /// 生成器参数持久化（Wave 10：上次生成配置）。
+    #[serde(default)]
+    pub generator_opts: GeneratorOpts,
+    /// 是否允许窗口被截图 / 录屏（默认 `false` 禁止；macOS/Windows 生效）。
+    #[serde(default)]
+    pub allow_screenshots: bool,
+    /// 重启后保持锁定（开启时启动跳过静默密钥环自动解锁）。
+    #[serde(default)]
+    pub lock_after_reboot: bool,
+    /// 开机自启（Wave 10）。
+    #[serde(default)]
+    pub launch_at_login: bool,
+    /// 附件上传大小上限（MiB；Wave 10 防 OOM）。
+    #[serde(default = "default_attachment_max_mb")]
+    pub attachment_max_mb: u32,
+    /// UI 语言（Wave 10 i18n 底座；`"zh-CN"` / `"en-US"`）。
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// Auto-Type 全局热键（Wave 10，默认 `ctrl-alt-t`）。
+    #[serde(default = "default_auto_type_hotkey")]
+    pub auto_type_hotkey: String,
+}
+
+/// 附件上限默认值（16 MiB）。
+const fn default_attachment_max_mb() -> u32 {
+    16
+}
+
+/// 默认语言。
+fn default_language() -> String {
+    "zh-CN".to_owned()
+}
+
+/// Auto-Type 默认热键。
+fn default_auto_type_hotkey() -> String {
+    "ctrl-alt-t".to_owned()
+}
+
+/// 安全体检设置（`[watchtower_opts]` 段，Wave 10；全部缺省开启检查、
+/// 无忽略名单——旧配置零迁移成本）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchtowerOpts {
+    /// 弱密码检查。
+    #[serde(default = "default_true")]
+    pub check_weak_password: bool,
+    /// 重复密码检查。
+    #[serde(default = "default_true")]
+    pub check_duplicate_password: bool,
+    /// 未开 2FA 检查（需 2fa.directory 目录数据，无数据自动跳过）。
+    #[serde(default = "default_true")]
+    pub check_missing_tfa: bool,
+    /// 不安全 URL 检查。
+    #[serde(default = "default_true")]
+    pub check_insecure_url: bool,
+    /// 即将过期检查（条目 expires_at + 支付卡有效期）。
+    #[serde(default = "default_true")]
+    pub check_expiring: bool,
+    /// 重复条目检查。
+    #[serde(default = "default_true")]
+    pub check_duplicate_item: bool,
+    /// 信息不全检查。
+    #[serde(default = "default_true")]
+    pub check_incomplete: bool,
+    /// HIBP 已泄露密码检查。
+    #[serde(default = "default_true")]
+    pub check_compromised: bool,
+    /// 网站级泄露（HIBP Breaches，需 API Key）。
+    #[serde(default = "default_true")]
+    pub check_website_pwned: bool,
+    /// 同条目重复 URI 检查。
+    #[serde(default = "default_true")]
+    pub check_duplicate_uris: bool,
+    /// 过宽 URI 检查（裸域名影响自动填充精度）。
+    #[serde(default = "default_true")]
+    pub check_broad_uris: bool,
+    /// TOTP 密钥不可用检查。
+    #[serde(default = "default_true")]
+    pub check_totp_unusable: bool,
+    /// 弱 SSH 密钥检查。
+    #[serde(default = "default_true")]
+    pub check_weak_ssh_key: bool,
+    /// 弱密码豁免：纯数字短码（PIN 型）不计弱。
+    #[serde(default)]
+    pub skip_pin_passwords: bool,
+    /// 忽略名单（条目 ID 集合：命中即跳过全部检查与提醒）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub ignored_item_ids: std::collections::BTreeSet<String>,
+    /// HIBP API Key（可选，空串 = 用免 Key 的密码 range API 路径）。
+    #[serde(default)]
+    pub hibp_api_key: String,
+}
+
+impl Default for WatchtowerOpts {
+    fn default() -> Self {
+        Self {
+            check_weak_password: true,
+            check_duplicate_password: true,
+            check_missing_tfa: true,
+            check_insecure_url: true,
+            check_expiring: true,
+            check_duplicate_item: true,
+            check_incomplete: true,
+            check_compromised: true,
+            check_website_pwned: true,
+            check_duplicate_uris: true,
+            check_broad_uris: true,
+            check_totp_unusable: true,
+            check_weak_ssh_key: true,
+            skip_pin_passwords: false,
+            ignored_item_ids: std::collections::BTreeSet::new(),
+            hibp_api_key: String::new(),
+        }
+    }
+}
+
+/// `#[serde(default)]` 用的 `true` 构造。
+const fn default_true() -> bool {
+    true
+}
+
+/// 生成器参数持久化（`[generator_opts]` 段，Wave 10；记录上次生成配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratorOpts {
+    /// 密码长度。
+    #[serde(default = "default_password_length")]
+    pub password_length: usize,
+    /// 密码含大写。
+    #[serde(default = "default_true")]
+    pub password_upper: bool,
+    /// 密码含小写。
+    #[serde(default = "default_true")]
+    pub password_lower: bool,
+    /// 密码含数字。
+    #[serde(default = "default_true")]
+    pub password_digits: bool,
+    /// 密码含符号。
+    #[serde(default = "default_true")]
+    pub password_symbols: bool,
+    /// 排除易混字符。
+    #[serde(default = "default_true")]
+    pub password_exclude_ambiguous: bool,
+    /// 助记词条数。
+    #[serde(default = "default_passphrase_words")]
+    pub passphrase_words: usize,
+    /// 助记词分隔符。
+    #[serde(default = "default_passphrase_sep")]
+    pub passphrase_sep: String,
+    /// 助记词首字母大写。
+    #[serde(default = "default_true")]
+    pub passphrase_capitalize: bool,
+    /// PIN 长度。
+    #[serde(default = "default_pin_length")]
+    pub pin_length: usize,
+    /// PIN 无重复数字。
+    #[serde(default)]
+    pub pin_no_repeat: bool,
+    /// SSH 密钥算法（`ed25519` / `ecdsa-p256` / `rsa-4096`…）。
+    #[serde(default = "default_ssh_algorithm")]
+    pub ssh_algorithm: String,
+}
+
+impl Default for GeneratorOpts {
+    fn default() -> Self {
+        Self {
+            password_length: default_password_length(),
+            password_upper: true,
+            password_lower: true,
+            password_digits: true,
+            password_symbols: true,
+            password_exclude_ambiguous: true,
+            passphrase_words: default_passphrase_words(),
+            passphrase_sep: default_passphrase_sep(),
+            passphrase_capitalize: true,
+            pin_length: default_pin_length(),
+            pin_no_repeat: false,
+            ssh_algorithm: default_ssh_algorithm(),
+        }
+    }
+}
+
+const fn default_password_length() -> usize {
+    20
+}
+
+const fn default_passphrase_words() -> usize {
+    6
+}
+
+fn default_passphrase_sep() -> String {
+    "-".to_owned()
+}
+
+const fn default_pin_length() -> usize {
+    6
+}
+
+fn default_ssh_algorithm() -> String {
+    "ed25519".to_owned()
 }
 
 /// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
@@ -365,6 +566,14 @@ impl Default for AppConfig {
             email_relay: EmailRelayConfig::default(),
             daemon: DaemonSettings::default(),
             lan: LanSettings::default(),
+            watchtower_opts: WatchtowerOpts::default(),
+            generator_opts: GeneratorOpts::default(),
+            allow_screenshots: false,
+            lock_after_reboot: false,
+            launch_at_login: false,
+            attachment_max_mb: default_attachment_max_mb(),
+            language: default_language(),
+            auto_type_hotkey: default_auto_type_hotkey(),
         }
     }
 }

@@ -113,6 +113,7 @@ fn map_item(
                 label: soft_str(map, "name"),
                 value: SecretString::new(soft_str(map, "value")),
                 hidden: map.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                kind: Default::default(),
             });
         }
     }
@@ -143,6 +144,8 @@ fn map_card(card: Option<&Value>) -> CardData {
         expiry_month: soft_str(obj, "expMonth"),
         expiry_year: soft_str(obj, "expYear"),
         cvv: SecretString::new(soft_str(obj, "code")),
+        from_month: String::new(),
+        from_year: String::new(),
     }
 }
 
@@ -172,6 +175,21 @@ fn map_identity(identity: Option<&Value>) -> IdentityData {
         phone: soft_str(obj, "phone"),
         address,
         document: String::new(),
+    title: String::new(),
+    middle_name: String::new(),
+    last_name: String::new(),
+    company: String::new(),
+    ssn: Default::default(),
+    username: String::new(),
+    passport_number: Default::default(),
+    license_number: Default::default(),
+    address1: String::new(),
+    address2: String::new(),
+    address3: String::new(),
+    city: String::new(),
+    state: String::new(),
+    postal_code: String::new(),
+    country: String::new(),
     }
 }
 

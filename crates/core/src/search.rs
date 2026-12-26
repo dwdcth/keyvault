@@ -117,6 +117,14 @@ fn filter_items_ctx<'a>(
         .iter()
         .filter(|item| matches(item, &effective_filter))
         .collect();
+    // 归档策略（Wave 10 Track B P1-4；空查询同样生效）：默认视图排除归档
+    // 条目；`is:archived` 显式只看归档（归档视图）。回收站可见性不受影响。
+    let archived_only = parsed.as_ref().is_some_and(|q| q.is_archived == Some(true));
+    let matched: Vec<&VaultItem> = if archived_only {
+        matched.into_iter().filter(|i| i.is_archived()).collect()
+    } else {
+        matched.into_iter().filter(|i| !i.is_archived()).collect()
+    };
 
     let Some(parsed) = parsed else {
         return matched;
@@ -149,7 +157,8 @@ fn filter_items_ctx<'a>(
 }
 
 /// 单个关键词在条目各字段的命中档位（0 最相关；`None` = 未命中）：
-/// name 前缀(0) > name 包含(1) > username 前缀/包含(2/3) > URL/标签/备注(4)。
+/// name 前缀(0) > name 包含(1) > username 前缀/包含(2/3) >
+/// URL/标签/备注/自定义字段/附件名/Identity 邮箱(4)。
 fn word_rank(item: &VaultItem, word: &str) -> Option<u8> {
     let name = item.name.to_lowercase();
     if name.starts_with(word) {
@@ -168,6 +177,22 @@ fn word_rank(item: &VaultItem, word: &str) -> Option<u8> {
     if item.urls.iter().any(|u| u.to_lowercase().contains(word))
         || item.tags.iter().any(|t| t.to_lowercase().contains(word))
         || item.notes.to_lowercase().contains(word)
+        // Wave 10 Track B：关键词覆盖自定义字段名 / 值与附件名。
+        || item.fields.iter().any(|f| {
+            f.label.to_lowercase().contains(word)
+                || f.value.as_str().to_lowercase().contains(word)
+        })
+        || item
+            .attachments
+            .iter()
+            .any(|a| a.name.to_lowercase().contains(word))
+        // Wave 10 Track 3 P1-11：补 Identity 邮箱（文档早已声明档位 4 覆盖
+        // 「Identity 邮箱」，实现此前遗漏——`email:` 限定能搜到、普通关键词
+        // 却搜不到的割裂即源于此）。
+        || matches!(
+            &item.kind,
+            crate::model::ItemKind::Identity(data) if data.email.to_lowercase().contains(word)
+        )
     {
         Some(4)
     } else {
@@ -214,6 +239,10 @@ mod tests {
             password_changed_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 
@@ -496,5 +525,89 @@ mod tests {
 
         let none = entry("w-4", "Zoo");
         assert_eq!(word_rank(&none, "git"), None);
+    }
+
+    /// Wave 10：关键词命中自定义字段名 / 值与附件名（档位 4）。
+    #[test]
+    fn word_rank_covers_fields_and_attachments() {
+        let mut item = entry("wf-1", "Zoo");
+        item.username = "nothing".into();
+        item.fields = vec![crate::model::CustomField {
+            label: "工号".into(),
+            value: crate::model::SecretString::new("E-1001"),
+            hidden: false,
+            kind: Default::default(),
+        }];
+        item.attachments = vec![crate::model::AttachmentMeta {
+            id: "a1".into(),
+            name: "体检报告.pdf".into(),
+            mime: "application/pdf".into(),
+            size_bytes: 1,
+        }];
+        assert_eq!(word_rank(&item, "工号"), Some(4));
+        assert_eq!(word_rank(&item, "e-1001"), Some(4));
+        assert_eq!(word_rank(&item, "体检报告"), Some(4));
+        assert_eq!(word_rank(&item, "不存在"), None);
+        // filter_items 端到端：字段值命中参与结果。
+        let filter = SearchFilter {
+            query: "E-1001".into(),
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&[item], &filter)), ["wf-1"]);
+    }
+
+    /// P1-11：普通关键词命中 Identity 邮箱（档位 4），与 `email:` 限定一致。
+    #[test]
+    fn word_rank_covers_identity_email() {
+        let mut item = entry("wi-1", "Zoo");
+        item.username = "nothing".into();
+        item.kind = ItemKind::Identity(crate::model::IdentityData {
+            email: "zhang.san@example.com".into(),
+            ..Default::default()
+        });
+        assert_eq!(word_rank(&item, "zhang.san@example.com"), Some(4));
+        assert_eq!(word_rank(&item, "example.com"), Some(4));
+        assert_eq!(word_rank(&item, "miss"), None);
+        // 端到端：关键词搜索命中 Identity 条目。
+        let filter = SearchFilter {
+            query: "zhang.san".into(),
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&[item], &filter)), ["wi-1"]);
+        // 非 Identity 条目不受影响（无邮箱可命中）。
+        let plain = entry("wi-2", "Zoo");
+        assert_eq!(word_rank(&plain, "example.com"), None);
+    }
+
+    /// Wave 10 P1-4：归档条目默认排除；`is:archived` 只看归档。
+    #[test]
+    fn archived_items_excluded_by_default() {
+        let mut alive = entry("ar-1", "存活条目");
+        alive.updated_at = chrono::DateTime::from_timestamp(1_000, 0).unwrap();
+        let mut archived = entry("ar-2", "归档条目");
+        archived.archived_at = Some(chrono::Utc::now());
+        archived.updated_at = chrono::DateTime::from_timestamp(2_000, 0).unwrap();
+        let items = vec![alive.clone(), archived.clone()];
+
+        // 空查询：默认排除归档。
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter::default())), ["ar-1"]);
+        // 关键词查询：同样排除。
+        let q = SearchFilter {
+            query: "条目".into(),
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&items, &q)), ["ar-1"]);
+        // is:archived：只看归档（含关键词排序路径）。
+        let qa = SearchFilter {
+            query: "is:archived".into(),
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&items, &qa)), ["ar-2"]);
+        // -is:archived：显式排除（与缺省一致）。
+        let qn = SearchFilter {
+            query: "-is:archived 条目".into(),
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&filter_items(&items, &qn)), ["ar-1"]);
     }
 }

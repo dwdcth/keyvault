@@ -306,9 +306,22 @@ fn route(
         }
         ("GET", "/api/sync") if ok_auth() => ("200 OK", build_sync_json(&st).to_string()),
         ("POST", "/api/ciphers") if ok_auth() => handle_write(&mut st, None, body),
+        // Wave 10.1 P0-4：软删除走 PUT /api/ciphers/{id}/delete；普通 PUT 为写回。
         ("PUT", p) if ok_auth() && p.starts_with("/api/ciphers/") => {
             let id = p.strip_prefix("/api/ciphers/").unwrap_or_default();
-            handle_write(&mut st, Some(id), body)
+            if let Some(trashed_id) = id.strip_suffix("/delete") {
+                st.clock += 60;
+                let now = st.clock;
+                if let Some(c) = st.ciphers.iter_mut().find(|c| c.id == trashed_id) {
+                    c.deleted = true;
+                    c.revision_secs = now;
+                    ("200 OK", "{}".to_owned())
+                } else {
+                    ("404 Not Found", json!({ "error": "not found" }).to_string())
+                }
+            } else {
+                handle_write(&mut st, Some(id), body)
+            }
         }
         ("DELETE", p) if ok_auth() && p.starts_with("/api/ciphers/") => {
             let id = p.strip_prefix("/api/ciphers/").unwrap_or_default();
@@ -547,6 +560,10 @@ fn e2e_pbkdf2_sync_decrypt_org_and_writeback() {
         expires_at: None,
         deleted: false,
         deleted_at: None,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     };
     let created_id = client.create_cipher(&new_item).expect("create");
     {

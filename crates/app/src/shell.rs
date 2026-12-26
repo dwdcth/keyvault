@@ -95,6 +95,9 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 Tab::Sends => {
                     // Wave 8：修复失效按钮——置一次性聚焦标志，sends 页的
                     // 「名称」输入框据此 autofocus（滚动定位到新建表单）。
+                    // P1-6：改经 thread_local 桥——shell 头部与 sends 表单卡
+                    // 不在同一 `ui.local` parent 层级，原 `ui.local_mut` 写入
+                    // 的槽 sends 侧永远读不到（聚焦从未生效）。
                     if ui
                         .button("新建发送")
                         .primary()
@@ -102,7 +105,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .icon(IconName::Plus)
                         .clicked()
                     {
-                        ui.local_mut("sends_focus_new", || false, |v| *v = true);
+                        views::sends::queue_focus_new();
                     }
                 }
                 Tab::Accounts => {

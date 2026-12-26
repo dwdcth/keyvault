@@ -1,6 +1,7 @@
 //! `kdbx::export` 内联测试（Wave 8 起拆分为独立文件，行数红线；
 //! `#[path]` 挂载为 `export::tests`，`use super::*` 语义不变）。
 use super::*;
+use keepass::DatabaseKey;
 use crate::kdbx::import_kdbx;
 use crate::model::{CustomField, ItemKind, LoginData, SecretString, TotpAlgorithm, TotpConfig};
 use chrono::{DateTime, Utc};
@@ -29,6 +30,7 @@ fn custom(label: &str, value: &str, hidden: bool) -> CustomField {
         label: label.into(),
         value: SecretString::new(value),
         hidden,
+    kind: Default::default(),
     }
 }
 
@@ -55,6 +57,10 @@ fn item(id: &str, name: &str) -> VaultItem {
         password_changed_at: None,
         created_at: ts("2026-01-02T03:04:05Z"),
         updated_at: ts("2026-01-02T03:04:05Z"),
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 
@@ -424,7 +430,7 @@ fn write_back_leaves_unrelated_entries_untouched() {
             entry.tags.push("幽灵标签".into());
         });
     }
-    save_database(&database, &path, MASTER_PW).expect("写盘失败");
+    save_database(&database, &path, MASTER_PW, None).expect("写盘失败");
 
     // 本账户零条目：回写不应动任何现有条目。
     let vault = Vault::default();

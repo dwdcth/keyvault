@@ -76,6 +76,10 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
                 password_changed_at: Some(now),
                 created_at: now,
                 updated_at: now,
+            reprompt: false,
+            archived_at: None,
+            password_history: Vec::new(),
+            uri_match_modes: Default::default(),
             };
             upsert_url(&mut item, &req.url);
             keyvault_core::bitwarden::sync::mark_dirty(vault, &item.id.clone());
@@ -328,6 +332,10 @@ mod tests {
             password_changed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 }

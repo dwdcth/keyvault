@@ -114,6 +114,11 @@ impl KeyVaultApp {
         crate::views::modals_account_edit::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();
         crate::remote_sync_ui::clear_on_lock();
+        // Wave10 审查修复：reprompt 门 / 2FA 待决 / 体检 busy / relay 在途。
+        crate::views::modals_reprompt::clear_on_lock();
+        crate::views::modals_twofa::clear_on_lock();
+        crate::views::watchtower::clear_on_lock();
+        crate::views::generator_relay::clear_pending();
         // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。
         self.lock_epoch += 1;
         self.clear_clipboard_now();
@@ -159,7 +164,7 @@ mod tests {
         app.gen_result = "生成密码明文".to_owned();
         app.gen_ssh = Some(keyvault_core::generator::SshKeyPair {
             public_key: "ssh-ed25519 AAA".to_owned(),
-            private_key: "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
+            private_key: SecretString::new("-----BEGIN OPENSSH PRIVATE KEY-----"),
             fingerprint: "SHA256:abc".to_owned(),
             key_type: "ssh-ed25519",
         });

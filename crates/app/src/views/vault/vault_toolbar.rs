@@ -1,0 +1,404 @@
+//! 密码库工具栏（Wave 10 Track B 自 `vault/mod.rs` 拆出，控行数红线）：
+//! 过滤胶囊行（类型 / 收藏 / Passkey / TOTP / 归档 / 回收站）与搜索行
+//! （搜索框 + 文件夹 / 标签 / 账户 / 体检维度 / 排序 / 方案下拉 + 语法帮助）。
+//!
+//! `ui.local` 作用域：本文件函数由 `vault::render` 在同一层级调用，key
+//! `vault_filter_local` 的读写层级与拆分前完全一致。
+
+use cpui::{IconName, Style, Ui};
+use keyvault_core::model::ItemKindTag;
+use keyvault_core::watchtower::Check;
+
+use crate::app::KeyVaultApp;
+use crate::views::modals_folders;
+use crate::views::modals_presets;
+
+use super::{VaultFilters, VaultStamp, KINDS};
+
+/// 体检维度下拉（key ↔ `Check`）。
+const WT_FILTERS: [(&str, Check, &str); 8] = [
+    ("", Check::WeakPassword, "体检：全部"),
+    ("weak", Check::WeakPassword, "弱密码"),
+    ("dup", Check::DuplicatePassword, "重复密码"),
+    ("tfa", Check::MissingTfa, "未开 2FA"),
+    ("insecure", Check::InsecureUrl, "不安全链接"),
+    ("expiring", Check::ExpiringSoon, "即将过期"),
+    ("dupitem", Check::DuplicateItem, "重复条目"),
+    ("incomplete", Check::Incomplete, "信息不全"),
+];
+
+/// 体检 key → `Check`（空 / 未知 → `None` = 不限）。
+pub(super) fn wt_check(key: &str) -> Option<Check> {
+    WT_FILTERS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .filter(|(k, _, _)| !k.is_empty())
+        .map(|(_, c, _)| *c)
+}
+
+/// 查询串是否带 `is:archived` 归档视图限定。
+fn query_has_archived(query: &str) -> bool {
+    keyvault_core::search_query::parse(query).is_archived == Some(true)
+}
+
+/// 切换查询串中的 `is:archived` token（加 / 去引号安全、保序）。
+fn toggle_archived_token(query: &str) -> String {
+    if !query_has_archived(query) {
+        let mut out = query.trim_end().to_owned();
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("is:archived");
+        return out;
+    }
+    query
+        .split_whitespace()
+        .filter(|t| !t.eq_ignore_ascii_case("is:archived") && !t.eq_ignore_ascii_case("is:archive"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 过滤胶囊行：类型 chips + 「★ 收藏」+ 「Passkey」+ 「TOTP」+ 「归档」+「回收站」。
+pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let mut pending_kind: Option<ItemKindTag> = None;
+    let mut pending_fav = false;
+    let mut pending_passkey = false;
+    let mut pending_totp = false;
+    let mut pending_trash = false;
+    let mut pending_archived = false;
+    let mut local: VaultFilters =
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    let passkey_on = local.passkey_only;
+    let totp_on = local.totp_only;
+    ui.flow().gap(6).children(|ui| {
+        // 类型 chips：选中 primary、未选中 outline。
+        for kind in KINDS {
+            let label = kind.label();
+            let selected = app.vault_filter_kind == kind;
+            ui.key(label, |ui| {
+                let chip = if selected {
+                    ui.button(label).small().primary()
+                } else {
+                    ui.button(label).small().outline()
+                };
+                if chip.clicked() {
+                    pending_kind = Some(kind);
+                }
+            });
+        }
+        // 「★ 收藏」chip。
+        let fav_on = app.vault_favorites_only;
+        ui.key("chip_favorites", |ui| {
+            let chip = if fav_on {
+                ui.button("★ 收藏").small().primary()
+            } else {
+                ui.button("★ 收藏").small().outline()
+            };
+            if chip.clicked() {
+                pending_fav = true;
+            }
+        });
+        // 「Passkey」chip。
+        ui.key("chip_passkey", |ui| {
+            let chip = if passkey_on {
+                ui.button("Passkey").small().primary()
+            } else {
+                ui.button("Passkey").small().outline()
+            };
+            if chip.clicked() {
+                pending_passkey = true;
+            }
+        });
+        // 「TOTP」chip。
+        ui.key("chip_totp", |ui| {
+            let chip = if totp_on {
+                ui.button("TOTP").small().primary()
+            } else {
+                ui.button("TOTP").small().outline()
+            };
+            if chip.clicked() {
+                pending_totp = true;
+            }
+        });
+        // 「归档」chip（P1-4：切换查询串 is:archived token）。
+        let archived_on = query_has_archived(&app.vault_search);
+        ui.key("chip_archived", |ui| {
+            let chip = if archived_on {
+                ui.button("归档").small().primary()
+            } else {
+                ui.button("归档").small().outline()
+            };
+            if chip.clicked() {
+                pending_archived = true;
+            }
+        });
+        // 「回收站」chip：选中 danger、未选中 ghost。
+        let trash_on = app.vault_show_trash;
+        ui.key("chip_trash", |ui| {
+            let chip = if trash_on {
+                ui.button("回收站").small().danger()
+            } else {
+                ui.button("回收站").small().ghost()
+            };
+            if chip.clicked() {
+                pending_trash = true;
+            }
+        });
+    });
+    // 退出闭包后统一派发到 app。
+    if let Some(kind) = pending_kind {
+        app.vault_filter_kind = kind;
+    }
+    if pending_fav {
+        app.vault_favorites_only = !app.vault_favorites_only;
+    }
+    if pending_passkey {
+        local.passkey_only = !local.passkey_only;
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| {
+            s.passkey_only = local.passkey_only;
+        });
+    }
+    if pending_totp {
+        local.totp_only = !local.totp_only;
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| {
+            s.totp_only = local.totp_only;
+        });
+    }
+    if pending_archived {
+        app.vault_search = toggle_archived_token(&app.vault_search);
+    }
+    if pending_trash {
+        app.vault_show_trash = !app.vault_show_trash;
+    }
+}
+
+/// 搜索行：搜索框 + 文件夹 / 标签 / 账户 / 体检 / 排序下拉 + 方案 + 帮助。
+pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let mut local: VaultFilters =
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+
+    // ===== 下拉选项聚合（签名一致时直接复用缓存，免每帧全量字符串聚合）=====
+    let stamp = app
+        .vault
+        .as_ref()
+        .map(super::vault_stamp)
+        .unwrap_or_else(VaultStamp::empty);
+    let (folder_opts, tag_opts, account_opts) = local
+        .opts_cache
+        .as_ref()
+        .filter(|c| c.stamp == stamp)
+        .map(|c| (c.folders.clone(), c.tags.clone(), c.accounts.clone()))
+        .unwrap_or_else(|| {
+            let mut folders = vec![("".to_owned(), "全部文件夹".to_owned())];
+            let mut tags = vec![("".to_owned(), "全部标签".to_owned())];
+            let mut accounts = vec![("".to_owned(), "全部账户".to_owned())];
+            if let Some(vault) = app.vault.as_ref() {
+                for f in &vault.folders {
+                    folders.push((f.id.clone(), f.name.clone()));
+                }
+                let mut set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+                for item in &vault.items {
+                    for t in &item.tags {
+                        set.insert(t.as_str());
+                    }
+                }
+                for t in set {
+                    tags.push((t.to_owned(), t.to_owned()));
+                }
+                for a in &vault.accounts {
+                    accounts.push((a.id.clone(), a.label.clone()));
+                }
+            }
+            (folders, tags, accounts)
+        });
+    local.opts_cache = Some(super::OptsCache {
+        stamp,
+        folders: folder_opts.clone(),
+        tags: tag_opts.clone(),
+        accounts: account_opts.clone(),
+    });
+    // 当前值已不在选项中（标签被改 / 账户被删）→ 静默重置为「全部」。
+    if !local.tag.is_empty() && !tag_opts.iter().any(|(v, _)| v == &local.tag) {
+        local.tag.clear();
+    }
+    if !local.account.is_empty() && !account_opts.iter().any(|(v, _)| v == &local.account) {
+        local.account.clear();
+    }
+
+    let mut folder_sel = app.vault_folder.clone().unwrap_or_default();
+    let mut open_folder_mgr = false;
+    let mut open_presets = false;
+
+    // ===== P1-12：工具栏拆两行——单行 11 个控件在 1000px 窗宽下溢出 =====
+    // 第 1 行：充分拉伸的搜索框 + 排序 + 升降序 + 语法帮助。
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        let muted = ui.theme().muted_foreground;
+        ui.icon(IconName::Search).size(16).text_color(muted);
+        ui.text_input(&mut app.vault_search)
+            .placeholder("搜索或 user: / site: / field: / -排除词 / is:archived …")
+            .tooltip("高级语法（AND 组合）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、email:、field:、attachment:、has:totp / has:attachment / has:passkey、is:fav / is:trash / is:archived / is:reprompt、-前缀取反；未知前缀按普通关键词处理")
+            .w_fill();
+        // 排序：键下拉 + 升降序切换（P1-9）。
+        ui.key("sort_key", |ui| {
+            let mut key = super::vault_sort::SortKey::parse(&local.sort_key);
+            if ui.select(&mut key, &super::vault_sort::SortKey::OPTS).w(104).changed() {
+                local.sort_key = key.key().to_owned();
+            }
+        });
+        ui.key("sort_dir", |ui| {
+            let label = if local.sort_desc { "降序" } else { "升序" };
+            let icon = if local.sort_desc { IconName::ArrowDown } else { IconName::ArrowUp };
+            if ui.button(label).small().outline().icon(icon).clicked() {
+                local.sort_desc = !local.sort_desc;
+            }
+        });
+        // 高级语法帮助。
+        let help_on = local.help_open;
+        let help_button = if help_on {
+            ui.button("收起语法").small().primary()
+        } else {
+            ui.button("语法帮助").small().outline()
+        };
+        if help_button.icon(IconName::Help).clicked() {
+            local.help_open = !local.help_open;
+        }
+    });
+
+    // 第 2 行：体检 / 方案 / 文件夹管理 / 标签 / 账户 / 文件夹筛选——
+    // `ui.flow` 可换行芯片条（窄窗自动折行，不再截断）。
+    ui.flow().gap(8).children(|ui| {
+        // 体检维度（P1-10：Watchtower 报告作为过滤维度）。
+        let wt_opts: Vec<(String, String)> = WT_FILTERS
+            .iter()
+            .map(|(k, _, label)| (k.to_string(), label.to_string()))
+            .collect();
+        ui.key("wt_filter", |ui| {
+            ui.select(&mut local.wt_filter, &wt_opts).w(110).changed();
+        });
+        // 过滤方案（P1-10）：一键应用已保存组合；「…」打开管理弹窗。
+        let presets = modals_presets::list(app);
+        let mut preset_opts: Vec<(String, String)> =
+            vec![(String::new(), "方案：无".to_owned())];
+        preset_opts.extend(
+            presets
+                .iter()
+                .map(|p| (p.name.clone(), format!("方案：{}", p.name))),
+        );
+        let mut preset_sel = String::new();
+        ui.key("preset_sel", |ui| {
+            if ui.select(&mut preset_sel, &preset_opts).w(130).changed()
+                && !preset_sel.is_empty()
+                && let Some(p) = presets.iter().find(|p| p.name == preset_sel)
+            {
+                let back = modals_presets::apply(app, p);
+                local.tag = back.tag;
+                local.account = back.account;
+                local.passkey_only = back.passkey_only;
+                local.totp_only = back.totp_only;
+                local.wt_filter = back.wt_filter;
+                local.sort_key = back.sort_key;
+                local.sort_desc = back.sort_desc;
+            }
+        });
+        if ui
+            .button("")
+            .ghost()
+            .small()
+            .icon_only()
+            .icon(IconName::Layers)
+            .tooltip("管理过滤方案（保存 / 应用 / 删除）")
+            .clicked()
+        {
+            open_presets = true;
+        }
+        // 文件夹管理入口（P1-7）。
+        if ui
+            .button("文件夹")
+            .outline()
+            .small()
+            .icon(IconName::FolderOpen)
+            .tooltip("管理文件夹（新建 / 重命名 / 合并 / 删除）")
+            .clicked()
+        {
+            open_folder_mgr = true;
+        }
+        // 标签 / 账户下拉。
+        ui.select(&mut local.tag, &tag_opts).w(110).changed();
+        ui.select(&mut local.account, &account_opts).w(130).changed();
+        // 文件夹筛选（容器闭包（非表格闭包）内可直接 `&mut app`）。
+        if ui.select(&mut folder_sel, &folder_opts).w(130).changed() {
+            app.vault_folder = if folder_sel.is_empty() {
+                None
+            } else {
+                Some(folder_sel.clone())
+            };
+        }
+    });
+
+    if open_folder_mgr {
+        ui.open_dialog(modals_folders::SHEET_ID);
+    }
+    if open_presets && !ui.is_dialog_open(modals_presets::DIALOG_ID) {
+        ui.open_dialog(modals_presets::DIALOG_ID);
+    }
+
+    // ===== 寄存当前过滤（过滤方案保存时快照用；每帧刷新）=====
+    modals_presets::CURRENT.with(|c| {
+        let mut reg = c.borrow_mut();
+        reg.query = app.vault_search.clone();
+        reg.tag = local.tag.clone();
+        reg.account = local.account.clone();
+        reg.passkey_only = local.passkey_only;
+        reg.totp_only = local.totp_only;
+        reg.wt_filter = local.wt_filter.clone();
+        reg.sort_key = local.sort_key.clone();
+        reg.sort_desc = local.sort_desc;
+    });
+
+    // ===== 实时过滤自动补全条 =====
+    super::search_ac::render_bar(app, ui);
+
+    // ===== 高级语法帮助面板 =====
+    if local.help_open {
+        let t = ui.theme();
+        let (muted_bg, muted_border, radius) = (t.muted, t.border, t.radius);
+        ui.container(
+            Style::column()
+                .w_fill()
+                .p(12)
+                .gap(4)
+                .bg(muted_bg)
+                .border(1, muted_border)
+                .rounded(radius),
+        )
+        .children(|ui| {
+            ui.text("高级搜索语法（多条件 AND 组合；双引号可含空格值；- 前缀取反）")
+                .text_sm()
+                .font_semibold();
+            for line in [
+                "user:alice          用户名子串（同 username:）",
+                "url:example.com      任一 URL 子串（同 site: / domain:）",
+                "name:\"My Bank\"      名称子串（同 title:；引号含空格）",
+                "note:备忘            备注子串",
+                "tag:dev              标签子串（可多值 AND）",
+                "folder:工作          文件夹名或 ID 子串",
+                "account:公司         账户名或 ID 子串",
+                "email:alice          用户名或身份邮箱子串",
+                "field:工号           自定义字段名或值子串",
+                "attachment:合同      附件名子串",
+                "type:login           login/card/…/bank/license/passport/gpg（或中文）",
+                "has:totp has:attachment has:passkey   布尔限定",
+                "is:fav is:trash is:archived is:reprompt   状态限定",
+                "-关键词 -user:x -has:totp   否定前缀（取反）",
+            ] {
+                ui.text(line).text_sm().mono().muted();
+            }
+            ui.text("普通关键词按空白拆分（每词都要命中）、大小写不敏感；未知前缀按普通关键词处理。")
+                .text_sm()
+                .muted();
+        });
+    }
+
+    // 写回局部状态。
+    ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = local);
+}

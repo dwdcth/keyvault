@@ -45,12 +45,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut section: Section =
         ui.local_mut("settings_section", Section::default, |s| *s);
     ui.segmented(&mut section).children(|group| {
-        group.item(Section::General, "常规");
-        group.item(Section::Security, "安全与解锁");
-        group.item(Section::Services, "集成与服务");
-        group.item(Section::Rules, "规则与备份");
-        group.item(Section::Dev, "开发者");
-        group.item(Section::Import, "导入");
+        group.item(Section::General, crate::i18n::tr("常规"));
+        group.item(Section::Security, crate::i18n::tr("安全与解锁"));
+        group.item(Section::Services, crate::i18n::tr("集成与服务"));
+        group.item(Section::Rules, crate::i18n::tr("规则与备份"));
+        group.item(Section::Dev, crate::i18n::tr("开发者"));
+        group.item(Section::Import, crate::i18n::tr("导入"));
     });
     ui.local_mut("settings_section", Section::default, |s| *s = section);
 
@@ -59,6 +59,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             render_appearance(app, ui);
             render_hotkeys(app, ui);
             render_tools(app, ui);
+            // 桌面集成（Wave 10 Track E：语言 / 自启 / 更新检查 / Auto-Type 热键）。
+            super::settings_desktop::render(app, ui);
         }
         Section::Security => {
             render_security(app, ui);
@@ -142,7 +144,7 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("外观");
+        ui.heading(crate::i18n::tr("外观"));
 
         // 主题模式（字符串值桥接 `ThemeMode`）。
         let mut theme_val = match app.set_theme {
@@ -265,7 +267,7 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("安全");
+        ui.heading(crate::i18n::tr("安全"));
 
         // 自动锁定（Wave 8：「关闭窗口时」并入本下拉，删除独立开关行）。
         // 初始化回显：cfg.lock_on_close == true 时显示「关闭窗口时」。
@@ -329,7 +331,7 @@ fn render_hotkeys(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("全局热键");
+        ui.heading(crate::i18n::tr("全局热键"));
 
         form_row(ui, "唤出主窗", |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -372,7 +374,7 @@ fn render_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut open_git_picker = false;
     let mut open_browser_picker = false;
     ui.container(card).children(|ui| {
-        ui.heading("外部工具");
+        ui.heading(crate::i18n::tr("外部工具"));
 
         // git-ssh 路径行。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -444,7 +446,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut export_json_clicked = false;
     let mut open_vault_dir = false;
     ui.container(card).children(|ui| {
-        ui.heading("备份与导出");
+        ui.heading(crate::i18n::tr("备份与导出"));
 
         // 明文 JSON 导出（选择保存路径）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {

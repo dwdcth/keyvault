@@ -108,6 +108,10 @@ fn vault_item(
         password_changed_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 

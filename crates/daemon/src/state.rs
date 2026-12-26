@@ -306,6 +306,10 @@ impl DaemonState {
                         password_changed_at: Some(now),
                         created_at: now,
                         updated_at: now,
+                    reprompt: false,
+                    archived_at: None,
+                    password_history: Vec::new(),
+                    uri_match_modes: Default::default(),
                     });
                     None
                 }

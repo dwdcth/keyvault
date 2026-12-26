@@ -127,6 +127,10 @@ fn conflict_item(id: &str, name: &str) -> VaultItem {
         password_changed_at: None,
         created_at: at,
         updated_at: at,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 

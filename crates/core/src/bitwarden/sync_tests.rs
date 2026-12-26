@@ -47,7 +47,9 @@ fn fixture_sync_response() -> SyncResponse {
             },
             { "id": "c-2", "type": 2, "name": enc(&key, "服务器备忘"),
               "notes": enc(&key, "root 只允许密钥登录") },
-            { "id": "c-3", "type": 5, "name": enc(&key, "未知类型条目") },
+            // Wave 10：type 5 已建模 SSH 密钥（专项测试见 sync_extra_tests）；
+            // 此处用真正未知的服务器实验类型（99）覆盖「未知类型跳过」分支。
+            { "id": "c-3", "type": 99, "name": enc(&key, "未知类型条目") },
             { "id": "c-4", "type": 1, "name": "损坏的密文@@@",
               "login": { "username": enc(&key, "x"), "password": enc(&key, "y") } },
             { "id": "c-5", "type": 1, "name": enc(&key, "已删条目"),
@@ -207,6 +209,8 @@ fn remote_of(item: &VaultItem, cipher_id: &str, revision: DateTime<Utc>) -> Decr
             dirty: false,
         }],
         passkeys: Vec::new(),
+        equivalent_domains: Vec::new(),
+        domains_from_remote: false,
     }
 }
 
@@ -233,6 +237,10 @@ fn plain_item(name: &str) -> VaultItem {
         password_changed_at: None,
         created_at: now,
         updated_at: now,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 
@@ -295,8 +303,10 @@ fn apply_sync_updates_when_local_not_dirty() {
     assert_eq!(report.updated, 0);
 }
 
-/// P0-11：远端缺省（空集合 / None）时保留本地 `attachments` / `tags` /
-/// `fields` / `expires_at` / `password_changed_at`。
+/// P0-11（Wave 10 修订）：远端缺省（空集合 / None）时保留本地 `attachments` /
+/// `tags` / `expires_at` / `password_changed_at` 四项本地专属元数据；
+/// `fields` 自 Wave 10 起由 Bitwarden 载荷全量承载 → 无条件覆盖
+/// （远端清空即本地清空）。
 #[test]
 fn apply_sync_preserves_local_only_metadata_on_update() {
     let mut vault = vault_with_account();
@@ -312,6 +322,7 @@ fn apply_sync_preserves_local_only_metadata_on_update() {
         label: "PIN".to_owned(),
         value: SecretString::new("123456"),
         hidden: true,
+    kind: Default::default(),
     }];
     vault.items[0].attachments = vec![crate::model::AttachmentMeta {
         id: "att-1".to_owned(),
@@ -327,7 +338,7 @@ fn apply_sync_preserves_local_only_metadata_on_update() {
     vault.items[0].urls.push("https://mirror.example.net".to_owned());
     let _ = local_item;
 
-    // 远端更新（解密层从不携带这五项 + 只有首个 URI）。
+    // 远端更新（解密层从不携带这四项 + 只有首个 URI；fields 为空 = 远端已清空）。
     let mut updated = plain_item("远端新名字");
     updated.urls = vec!["https://example.com".to_owned()];
     let remote_v2 = remote_of(&updated, "cipher-1", ts(1_800_000_500));
@@ -339,14 +350,28 @@ fn apply_sync_preserves_local_only_metadata_on_update() {
     assert_eq!(item.name, "远端新名字");
     // 本地专属元数据全部保留。
     assert_eq!(item.tags, ["工作".to_owned()]);
-    assert_eq!(item.fields[0].label, "PIN");
-    assert_eq!(item.fields[0].value.as_str(), "123456");
     assert_eq!(item.attachments.len(), 1);
     assert_eq!(item.attachments[0].id, "att-1");
     assert_eq!(item.expires_at, Some(expires));
     assert_eq!(item.password_changed_at, Some(changed));
-    // URL 覆盖为远端值（URL 是远端承载字段，与五项保留字段不同）。
+    // fields 已由远端全量承载：远端空 → 本地清空（不再保留本地值）。
+    assert!(item.fields.is_empty(), "远端 fields 应覆盖本地：{item:?}");
+    // URL 覆盖为远端值（URL 是远端承载字段）。
     assert_eq!(item.urls, ["https://example.com".to_owned()]);
+
+    // 反向：远端带 fields（含 Hidden 类型）→ 覆盖本地。
+    let mut with_fields = plain_item("远端带字段");
+    with_fields.fields = vec![crate::model::CustomField {
+        label: "OTP 备用".to_owned(),
+        value: SecretString::new("998877"),
+        hidden: true,
+    kind: Default::default(),
+    }];
+    let remote_v3 = remote_of(&with_fields, "cipher-1", ts(1_800_000_900));
+    let report = apply_sync(&mut vault, "local-acc", &remote_v3);
+    assert_eq!(report.updated, 1);
+    assert_eq!(vault.items[0].fields[0].label, "OTP 备用");
+    assert_eq!(vault.items[0].fields[0].value.as_str(), "998877");
 }
 
 #[test]
@@ -475,6 +500,8 @@ fn apply_sync_mixed_batch_with_indexed_lookup() {
         items: remote_items,
         mappings: remote_mappings,
         passkeys: Vec::new(),
+        equivalent_domains: Vec::new(),
+        domains_from_remote: false,
     };
     let report = apply_sync(&mut vault, "local-acc", &remote);
     assert_eq!((report.added, report.updated, report.trashed, report.unchanged), (1, 1, 1, 1));
@@ -689,3 +716,9 @@ fn mark_dirty_dirty_items_and_set_mapping() {
     set_mapping(&mut vault, &item_a.id, "cipher-a", ts(1_800_000_000));
     assert!(!vault.sync_state.mappings.get(&item_a.id).unwrap().dirty);
 }
+
+
+// Wave 10.1 追加测试整体拆分至子模块文件（行数红线；`use super::*`
+// 经父 tests 模块可达全部 helper——子模块可见祖先私有项）。
+#[path = "sync_wave10_tests.rs"]
+mod wave10;

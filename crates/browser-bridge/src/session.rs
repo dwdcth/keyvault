@@ -103,8 +103,11 @@ impl BrowserSession {
             Ok(i) => i,
             Err(_) => return error_frame(&envelope.action, "invalid inner JSON", ERR_INVALID_ACTION),
         };
-        // 内层 nonce 必须等于外层 nonce（防重放/错帧）。
-        if inner.nonce != envelope.nonce {
+        // 内层 nonce 校验（Wave 10.1 P0-1）：内层省略 `nonce` 时放行——部分
+        // 官方插件版本加密内层 JSON 不回填 nonce，此时外层 nonce 已由
+        // `SalsaBox` AEAD 完整性校验兜底；内层携带 nonce 且与外层不一致才拒收
+        // （防重放 / 错帧）。
+        if !inner.nonce.is_empty() && inner.nonce != envelope.nonce {
             return error_frame(&envelope.action, "nonce mismatch", ERR_INVALID_ACTION);
         }
 

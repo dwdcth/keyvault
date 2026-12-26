@@ -2,12 +2,17 @@
 //!
 //! 触发：全局热键（`ctrl-alt-f`）→ `app.quick_search_trigger` 置位 →
 //! 本模块首行消费并 `ui.open_dialog("quick_search")`。
+//! Wave 10 P1-26：Auto-Type 直达热键（默认 `ctrl-alt-t`）→
+//! [`trigger_auto_type`]（模块静态槽）→ 同一弹窗的 **Auto-Type 模式**
+//! （仅显示可输入条目，Enter 直接自动输入）。
 //!
 //! 键盘（cpui 0.4.3 API 事实）：↑/↓ / Enter / Esc 用
 //! `ui.key_pressed(cpui::Key::Up / Key::Down / Key::Enter / Key::Escape)`；
 //! Shift+Enter 用 `ui.key_pressed(Key::Enter) && ui.input().shift`；
 //! Ctrl/Cmd+Enter 用 `ui.input().command`（触发自动输入）；
-//! Ctrl+T 用 `ui.shortcut_pressed(cpui::Shortcut::command('t'))`。
+//! Ctrl+T 用 `ui.shortcut_pressed(cpui::Shortcut::command('t'))`；
+//! Ctrl/Cmd+O 用 `ui.shortcut_pressed(cpui::Shortcut::command('o'))`
+//! （Wave 10 P2-22：打开条目网址）。
 //!
 //! 搜索复用 `search::filter_items_named`（高级限定语法自动生效）。
 //! 面板状态（query / cursor / 结果快照）全部 `ui.local_mut` 局部承载。
@@ -17,11 +22,37 @@
 //! `ui.take_key(..)` 优先消费，输入框本身不再看到它们（也不影响
 //! 普通字符输入）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use cpui::{IconName, Shortcut, Style, Tone, Ui};
+use keyvault_core::model::{ItemKind, VaultItem};
 use keyvault_core::search::SearchFilter;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::tr;
 use crate::theme::empty_state;
+use crate::views::modals_reprompt::{self, PendingSecret};
+// Track 2 公共判定（vault/mod.rs re-export）：条目开启 reprompt 且不在
+// 验证宽限期内 → 敏感出口须先过 `modals_reprompt::guard`。
+use crate::views::vault::needs_reprompt;
+
+// P0-4（Track 2 补派）：reprompt 门控部件（行数红线拆分挂载；主字段 /
+// TOTP / Auto-Type 三动作先过主密码重验门）。
+#[path = "quick_search_reprompt.rs"]
+mod reprompt_gate;
+
+use self::reprompt_gate::{
+    MainFieldGate, defer_main_field, main_field_gate, take_deferred_if_verified,
+};
+
+/// Auto-Type 直达热键的一次性触发槽（`app_run.rs` 热键事件臂调用
+/// [`trigger_auto_type`]；`render` 首行消费并重置）。
+static AUTO_TYPE_TRIGGER: AtomicBool = AtomicBool::new(false);
+
+/// 置位 Auto-Type 模式触发器（全局热键 `ctrl-alt-t` 按下时调用）。
+pub fn trigger_auto_type() {
+    AUTO_TYPE_TRIGGER.store(true, Ordering::Relaxed);
+}
 
 /// 面板跨帧局部状态（`ui.local_mut("quick_search_state")` 承载；触发时重置）。
 #[derive(Debug, Clone, Default)]
@@ -32,6 +63,8 @@ struct QuickSearchLocal {
     cursor: usize,
     /// 上一帧搜索词（词变则光标归零，避免指向旧结果）。
     prev_query: String,
+    /// Auto-Type 模式（直达热键触发；仅显示可输入条目，Enter 直接自动输入）。
+    autotype_mode: bool,
     /// 命中缓存（Wave 8：`(保险库签名, 锁定纪元, query)` 一致时复用，
     /// 指针移动 / TOTP 倒计时重绘帧不再全量字符串匹配）。
     cache: Option<HitsCache>,
@@ -46,6 +79,9 @@ struct HitsCache {
     epoch: u64,
     /// 搜索词。
     query: String,
+    /// 计算时的模式（P1-11：Auto-Type 模式在 take(8) **前**过滤，两模式
+    /// 命中快照不同，缓存按模式区分）。
+    autotype: bool,
     /// 命中快照（前 8 条）。
     hits: Vec<Hit>,
 }
@@ -65,19 +101,55 @@ struct Hit {
     has_totp: bool,
 }
 
-/// 键盘 / 鼠标派发的复制 / 关闭动作。
+/// 键盘 / 鼠标派发的动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickAction {
-    /// Enter / 行点击：复制密码。
-    CopyPassword,
+    /// Enter / 行点击：复制主字段（按条目类型选择，Wave 10 P2-22）。
+    CopyMainField,
     /// Shift+Enter：复制用户名。
     CopyUsername,
     /// Ctrl+T：复制 TOTP 验证码。
     CopyTotp,
     /// Ctrl/Cmd+Enter 或行内按钮：自动输入（Auto-Type）。
     AutoType,
+    /// Ctrl/Cmd+O 或行内按钮：打开条目网址（P2-22，复用 detail 安全校验）。
+    OpenUrl,
     /// Esc：关闭面板。
     Close,
+}
+
+/// 按条目类型选择主字段（Wave 10 P2-22；登录→密码、卡→卡号、笔记→
+/// 备注、银行账户→账号等；空值在调用侧过滤并提示）。
+fn main_field(item: &VaultItem) -> Option<(String, &'static str)> {
+    match &item.kind {
+        ItemKind::Login(_) => Some((item.password.as_str().to_owned(), "密码")),
+        ItemKind::Card(card) => Some((card.number.as_str().to_owned(), "卡号")),
+        ItemKind::Note => Some((item.notes.clone(), "备注")),
+        ItemKind::BankAccount(bank) => Some((bank.account_number.as_str().to_owned(), "账号")),
+        ItemKind::Identity(identity) => {
+            if !identity.full_name.is_empty() {
+                Some((identity.full_name.clone(), "姓名"))
+            } else if !identity.email.is_empty() {
+                Some((identity.email.clone(), "邮箱"))
+            } else {
+                None
+            }
+        }
+        ItemKind::SshKey(key) => Some((key.public_key.clone(), "公钥")),
+        ItemKind::Env(env) => env
+            .variables
+            .first()
+            .map(|v| (v.value.as_str().to_owned(), "变量值")),
+        ItemKind::DriversLicense(license) => Some((license.number.as_str().to_owned(), "驾照号")),
+        ItemKind::Passport(passport) => Some((passport.number.as_str().to_owned(), "护照号")),
+        ItemKind::GpgKey(gpg) => Some((gpg.fingerprint.clone(), "指纹")),
+    }
+}
+
+/// 条目是否可自动输入（引擎对非登录条目默认序列 `{PASSWORD}`——
+/// 有密码即有可输入内容）。
+fn can_autotype(item: &VaultItem) -> bool {
+    matches!(item.kind, ItemKind::Login(_)) || !item.password.is_empty()
 }
 
 /// 保险库廉价签名（条目数 / 回收站数 / 最新更新时间；所有条目变更路径
@@ -103,6 +175,8 @@ fn vault_stamp(app: &KeyVaultApp) -> (usize, usize, i64) {
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 一次性触发器：消费并重置局部分状态，再打开弹窗。
     let trigger = std::mem::take(&mut app.quick_search_trigger);
+    // Auto-Type 直达热键触发（P1-26）：与普通触发同弹窗，进 Auto-Type 模式。
+    let auto_type_trigger = AUTO_TYPE_TRIGGER.swap(false, Ordering::Relaxed);
     // 防御：锁定 / 无保险库时不渲染（触发器已消费；若弹窗残留则关闭）。
     if app.vault.is_none() {
         if ui.is_dialog_open("quick_search") {
@@ -111,17 +185,28 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         return;
     }
 
+    // ===== P0-4（Track 2 补派）：reprompt 延迟主字段的完成轮询 =====
+    // 验证通过（弹窗宽限生效）后本地逐字复制挂起值并收起面板；跨锁定
+    // 纪元 / 条目消失时槽位在 helper 内丢弃。
+    if let Some((value, label)) = take_deferred_if_verified(app) {
+        app.copy_secret(&value, &label);
+        if ui.is_dialog_open("quick_search") {
+            ui.close_dialog("quick_search");
+        }
+    }
+
     let mut state: QuickSearchLocal =
         ui.local_mut("quick_search_state", QuickSearchLocal::default, |s| {
             s.clone()
         });
-    if trigger {
+    if trigger || auto_type_trigger {
         state = QuickSearchLocal::default();
+        state.autotype_mode = auto_type_trigger;
         ui.open_dialog("quick_search");
     }
 
     ui.dialog("quick_search")
-        .title("快速搜索")
+        .title(if state.autotype_mode { "Auto-Type" } else { tr("快速搜索") })
         .children(|ui| {
             // ===== 键盘优先消费（输入框聚焦前；否则被文本编辑键集吃掉） =====
             let pressed_up = ui.take_key(cpui::Key::Up);
@@ -133,7 +218,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
             // ===== 搜索输入框（自动聚焦；高级限定语法自动生效） =====
             ui.text_input(&mut state.query)
-                .placeholder("搜索或 user: / site: / tag: / has:totp …")
+                .placeholder(if state.autotype_mode {
+                    "Auto-Type 模式 · 搜索后 Enter 直接自动输入"
+                } else {
+                    "搜索或 user: / site: / tag: / has:totp …"
+                })
                 .icon(IconName::Search)
                 .autofocus()
                 .w_fill();
@@ -146,11 +235,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let query_active = !state.query.trim().is_empty();
 
             // ===== 结果快照（前 8 条；非回收站视图；Wave 8 缓存复用）=====
-            // `(保险库签名, 锁定纪元, query)` 一致时直接复用上次命中——
+            // `(保险库签名, 锁定纪元, query, 模式)` 一致时直接复用上次命中——
             // 指针移动 / TOTP 倒计时等重绘帧不再全量字符串匹配。
             let stamp = vault_stamp(app);
             let hits: Vec<Hit> = if let Some(cache) = state.cache.take().filter(|c| {
-                c.stamp == stamp && c.epoch == app.lock_epoch && c.query == state.query
+                c.stamp == stamp
+                    && c.epoch == app.lock_epoch
+                    && c.query == state.query
+                    && c.autotype == state.autotype_mode
             }) {
                 cache.hits
             } else {
@@ -161,8 +253,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 app.vault
                     .as_ref()
                     .map(|vault| {
+                        // P1-11：Auto-Type 模式先过滤 can_autotype **再** take(8)
+                        //（此前先截断再过滤，可输入条目排在第 8 位之后时
+                        // 面板被无谓清空）。
                         keyvault_core::search::filter_items_named(vault, &filter)
                             .into_iter()
+                            .filter(|item| !state.autotype_mode || can_autotype(item))
                             .take(8)
                             .map(|item| Hit {
                                 id: item.id.clone(),
@@ -179,11 +275,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     })
                     .unwrap_or_default()
             };
-            // 写回缓存（供下一重绘帧复用）。
+            // 写回缓存（供下一重绘帧复用；模式已参与键，两模式各持快照）。
             state.cache = Some(HitsCache {
                 stamp,
                 epoch: app.lock_epoch,
                 query: state.query.clone(),
+                autotype: state.autotype_mode,
                 hits: hits.clone(),
             });
             let has_results = query_active && !hits.is_empty();
@@ -218,11 +315,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 )
                 .children(|ui| {
                     ui.icon(IconName::Search).size(22).text_color(muted);
-                    ui.text("输入关键词开始快速搜索").text_sm().muted();
+                    ui.text(tr("输入关键词开始快速搜索")).text_sm().muted();
                     ui.text("支持 user: / site: / tag: / folder: / type: / has:totp 等限定语法")
                         .text_sm()
                         .muted();
-                    ui.text("Enter 复制密码 · Shift+Enter 复制用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T 复制 TOTP · Esc 关闭")
+                    ui.text("Enter 复制主字段 · Shift+Enter 复制用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T 复制 TOTP · Ctrl/Cmd+O 打开网址 · Esc 关闭")
                         .text_sm()
                         .muted();
                 });
@@ -230,13 +327,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 empty_state(
                     ui,
                     IconName::Search,
-                    "无匹配条目",
+                    tr("无匹配条目"),
                     "调整关键词，或试试 user: / site: / tag: / has:totp 等限定语法",
                 );
             } else {
                 ui.column().gap(2).children(|ui| {
                     let mut row_clicked: Option<usize> = None;
                     let mut autotype_clicked: Option<usize> = None;
+                    let mut open_url_clicked: Option<usize> = None;
                     for (idx, hit) in hits.iter().enumerate() {
                         let selected = idx == state.cursor;
                         let row_style = if selected {
@@ -258,9 +356,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 .rounded(radius_sm)
                         };
                         ui.key(hit.id.as_str(), |ui| {
-                            // Wave 8：整行可点击（children_with_response），
-                            // 点击等价于 Enter（光标移至该行并复制密码）；
-                            // Wave 9：行尾提供「自动输入」按钮，优先于整行点击。
+                            // Wave 8：整行可点击（children_with_response）；
+                            // Wave 9：行尾「自动输入」按钮优先于整行点击；
+                            // Wave 10 P2-22：追加「打开」网址按钮。
                             let (_, resp) = ui.container(row_style).children_with_response(|ui| {
                                 ui.text(if selected { "▶" } else { " " })
                                     .text_sm()
@@ -279,7 +377,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                     ui.badge("TOTP").tone(Tone::Accent);
                                 }
                                 if ui
-                                    .button("自动输入")
+                                    .button(tr("自动输入"))
                                     .ghost()
                                     .small()
                                     .tooltip("自动输入（Ctrl/Cmd+Enter）")
@@ -287,24 +385,46 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 {
                                     autotype_clicked = Some(idx);
                                 }
+                                if ui
+                                    .button("")
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .icon(IconName::Globe)
+                                    .tooltip("打开网址（Ctrl/Cmd+O）")
+                                    .clicked()
+                                {
+                                    open_url_clicked = Some(idx);
+                                }
                             });
                             if resp.clicked() {
                                 row_clicked = Some(idx);
                             }
                         });
                     }
-                    // 行内自动输入按钮优先于整行点击；否则光标移至该行 + 复制密码。
+                    // 行内按钮优先于整行点击；整行点击 = Enter 同款主字段复制
+                    //（Auto-Type 模式下直接自动输入）。
                     if let Some(idx) = autotype_clicked {
                         state.cursor = idx;
                         action = Some(QuickAction::AutoType);
+                    } else if let Some(idx) = open_url_clicked {
+                        state.cursor = idx;
+                        action = Some(QuickAction::OpenUrl);
                     } else if let Some(idx) = row_clicked {
                         state.cursor = idx;
-                        action = Some(QuickAction::CopyPassword);
+                        action = Some(if state.autotype_mode {
+                            QuickAction::AutoType
+                        } else {
+                            QuickAction::CopyMainField
+                        });
                     }
                 });
-                ui.text("↑/↓ 选择 · Enter/点击复制密码 · Shift+Enter 用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T TOTP · Esc 关闭")
-                    .text_sm()
-                    .muted();
+                let hint = if state.autotype_mode {
+                    "↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭"
+                } else {
+                    "↑/↓ 选择 · Enter/点击复制主字段 · Shift+Enter 用户名 · Ctrl/Cmd+Enter 自动输入 · Ctrl+T TOTP · Ctrl/Cmd+O 打开网址 · Esc 关闭"
+                };
+                ui.text(hint).text_sm().muted();
             }
 
             // ===== 键盘 / 行点击动作（声明于列表渲染前，结果渲染完成后派发） =====
@@ -317,16 +437,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     state.cursor = (state.cursor + 1) % len;
                 }
                 if pressed_enter {
-                    action = Some(if command {
+                    action = Some(if command || state.autotype_mode {
                         QuickAction::AutoType
                     } else if shift {
                         QuickAction::CopyUsername
                     } else {
-                        QuickAction::CopyPassword
+                        QuickAction::CopyMainField
                     });
                 }
                 if ui.shortcut_pressed(Shortcut::command('t')) {
                     action = Some(QuickAction::CopyTotp);
+                }
+                if ui.shortcut_pressed(Shortcut::command('o')) {
+                    action = Some(QuickAction::OpenUrl);
                 }
             }
             if pressed_esc {
@@ -346,49 +469,107 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         && let Some(username) = app.item(Some(&id)).map(|item| item.username.clone())
                     {
                         if username.is_empty() {
-                            app.toast_err("无用户名", "该条目未填写用户名");
+                            app.toast_err(tr("无用户名"), "该条目未填写用户名");
                         } else {
-                            copy_expanding(app, &id, &username, "用户名");
+                            // 用户名保持模板展开语义（Wave 8 行为）。
+                            copy_expanding(app, &id, &username, "用户名", true);
                             ui.close_dialog("quick_search");
                         }
                     }
                 }
-                Some(QuickAction::CopyPassword) => {
-                    if let Some(id) = target
-                        && let Some(password) = app
-                            .item(Some(&id))
-                            .map(|item| item.password.as_str().to_owned())
-                    {
-                        if password.is_empty() {
-                            app.toast_err("无密码", "该条目未保存密码");
-                        } else {
-                            copy_expanding(app, &id, &password, "密码");
-                            ui.close_dialog("quick_search");
+                Some(QuickAction::CopyMainField) => {
+                    if let Some(id) = target {
+                        // P0-4（Track 2 补派）：reprompt 条目先过主密码重验门。
+                        let needs = needs_reprompt(app, &id);
+                        match app.item(Some(&id)).map(|item| main_field_gate(needs, item)) {
+                            Some(MainFieldGate::DelegateCopyPassword) => {
+                                // 登录主字段 = 密码：验证通过后由弹窗执行侧
+                                // 逐字复制（面板本次不执行）。
+                                modals_reprompt::guard(
+                                    ui,
+                                    app,
+                                    &id,
+                                    needs,
+                                    PendingSecret::CopyPassword,
+                                );
+                            }
+                            Some(MainFieldGate::DeferLocally { label, value }) => {
+                                // 非登录主字段：入本地延迟槽 + 哨兵触发弹窗，
+                                // 验证通过后由本模块逐字复制（保 P1-11 语义）。
+                                defer_main_field(ui, app, &id, needs, value, label);
+                            }
+                            _ => match app.item(Some(&id)).and_then(main_field) {
+                                Some((value, label)) if !value.trim().is_empty() => {
+                                    // P1-11：主字段（密码 / 卡号 / 备注…）是原始
+                                    // 秘密值——逐字复制，不做 `{...}` 二次展开。
+                                    copy_expanding(app, &id, &value, label, false);
+                                    ui.close_dialog("quick_search");
+                                }
+                                _ => app.toast_err(
+                                    tr("该条目没有可复制的主字段"),
+                                    "试试 Shift+Enter 复制用户名，或选择其他条目",
+                                ),
+                            },
                         }
                     }
                 }
                 Some(QuickAction::CopyTotp) => {
-                    if let Some(id) = target {
+                    if let Some(id) = target
+                        // P0-4：reprompt 条目先过重验门（公共判定 + guard；
+                        // 验证通过后由弹窗执行侧复制 TOTP，本次不执行）。
+                        && modals_reprompt::guard(
+                            ui,
+                            app,
+                            &id,
+                            needs_reprompt(app, &id),
+                            PendingSecret::CopyTotp,
+                        )
+                    {
                         let code = app
                             .item(Some(&id))
                             .and_then(|item| item.totp.as_ref())
                             .map(|config| {
-                                keyvault_core::totp::code(
-                                    config,
-                                    chrono::Utc::now().timestamp() as u64,
-                                )
+                                // P1-11：时钟回拨（负 Unix 秒）钳为 0，
+                                // 防止 as u64 回绕成巨数算错验证码。
+                                keyvault_core::totp::code(config, unix_now())
                             });
                         match code {
                             Some(code) => {
                                 app.copy_secret(&code, "TOTP 验证码");
                                 ui.close_dialog("quick_search");
                             }
-                            None => app.toast_err("无 TOTP", "该条目未配置动态验证码"),
+                            None => app.toast_err(tr("无 TOTP"), "该条目未配置动态验证码"),
+                        }
+                    }
+                }
+                Some(QuickAction::OpenUrl) => {
+                    if let Some(id) = target {
+                        match app
+                            .item(Some(&id))
+                            .and_then(|item| item.primary_url().map(str::to_owned))
+                        {
+                            Some(url) => {
+                                // 复用 detail.rs 的 URL Overrides 改写 +
+                                // scheme/host 安全校验 + 浏览器拉起。
+                                crate::views::vault::detail::open_url(app, &url);
+                                ui.close_dialog("quick_search");
+                            }
+                            None => app.toast_err(tr("无网址"), "该条目未配置网址"),
                         }
                     }
                 }
                 Some(QuickAction::AutoType) => {
-                    if let Some(id) = target {
+                    if let Some(id) = target
+                        // P0-4：reprompt 条目先过重验门（公共判定 + guard；
+                        // 验证通过后由弹窗执行侧触发 Auto-Type，本次不执行）。
+                        && modals_reprompt::guard(
+                            ui,
+                            app,
+                            &id,
+                            needs_reprompt(app, &id),
+                            PendingSecret::AutoType,
+                        )
+                    {
                         crate::autotype::trigger(app, &id);
                         ui.close_dialog("quick_search");
                     }
@@ -403,10 +584,15 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
 }
 
-/// 复制条目字段值（Wave 8：值含 `{` 时先展开安全占位符——如用户名存了
-/// `{username}` 模板或备注式复合字段；展开失败回退复制原值，绝不崩溃）。
-fn copy_expanding(app: &mut KeyVaultApp, item_id: &str, value: &str, label: &str) {
-    let expanded: Option<Result<String, ()>> = if value.contains('{') {
+/// 复制条目字段值。
+///
+/// - `expand = true`（用户名等**模板语义**字段）：值含 `{` 时先展开安全
+///   占位符（如用户名存了 `{username}` 模板），展开失败回退复制原值；
+/// - `expand = false`（P1-11：密码 / 卡号等**原始秘密**）：逐字复制，绝不
+///   做占位符二次展开——秘密值本身含 `{username}` 字样时展开会把它替换
+///   成别的字段值，复制到的就不是用户的真实秘密。
+fn copy_expanding(app: &mut KeyVaultApp, item_id: &str, value: &str, label: &str, expand: bool) {
+    let expanded: Option<Result<String, ()>> = if expand && value.contains('{') {
         match (app.item(Some(item_id)), app.vault.as_ref()) {
             (Some(item), Some(vault)) => Some(
                 keyvault_core::placeholders::expand(value, item, vault, unix_now()).map_err(|_| ()),
@@ -434,19 +620,148 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
+    use keyvault_core::model::{
+        BankAccountData, CardData, EnvData, EnvVar, IdentityData, LoginData, SecretString,
+    };
 
-    /// 占位符展开：`{username}` 在复制时替换为条目实际用户名。
+    fn base_item(kind: ItemKind) -> VaultItem {
+        let at = Utc::now();
+        VaultItem {
+            id: "i1".to_owned(),
+            account_id: "a1".to_owned(),
+            name: "条目".to_owned(),
+            username: "alice".to_owned(),
+            password: SecretString::new("s3cr3t"),
+            urls: vec![],
+            totp: None,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: Vec::new(),
+            attachments: Vec::new(),
+            kind,
+            folder_id: None,
+            favorite: false,
+            deleted: false,
+            deleted_at: None,
+            expires_at: None,
+            password_changed_at: None,
+            created_at: at,
+            updated_at: at,
+            reprompt: false,
+            archived_at: None,
+            password_history: Vec::new(),
+            uri_match_modes: Default::default(),
+        }
+    }
+
+    /// 主字段按条目类型选择（P2-22 核心映射表）。
     #[test]
-    fn copy_expands_placeholders() {
+    fn main_field_selection_by_kind() {
+        let (value, label) = main_field(&base_item(ItemKind::Login(LoginData::default()))).expect("登录");
+        assert_eq!((value.as_str(), label), ("s3cr3t", "密码"));
+
+        let mut card = base_item(ItemKind::Card(CardData {
+            number: SecretString::new("4111111111111111"),
+            ..CardData::default()
+        }));
+        let (value, label) = main_field(&card).expect("卡");
+        assert_eq!((value.as_str(), label), ("4111111111111111", "卡号"));
+
+        card.kind = ItemKind::Note;
+        card.notes = "机密笔记内容".to_owned();
+        assert_eq!(
+            main_field(&card),
+            Some(("机密笔记内容".to_owned(), "备注"))
+        );
+
+        card.kind = ItemKind::BankAccount(BankAccountData {
+            account_number: SecretString::new("6222020200112233445"),
+            ..BankAccountData::default()
+        });
+        assert_eq!(
+            main_field(&card),
+            Some(("6222020200112233445".to_owned(), "账号"))
+        );
+
+        card.kind = ItemKind::Identity(IdentityData {
+            full_name: "张三".to_owned(),
+            ..IdentityData::default()
+        });
+        assert_eq!(
+            main_field(&card),
+            Some(("张三".to_owned(), "姓名"))
+        );
+
+        // 姓名空 → 邮箱回退。
+        card.kind = ItemKind::Identity(IdentityData {
+            email: "z@example.com".to_owned(),
+            ..IdentityData::default()
+        });
+        assert_eq!(
+            main_field(&card),
+            Some(("z@example.com".to_owned(), "邮箱"))
+        );
+
+        card.kind = ItemKind::Env(EnvData {
+            variables: vec![EnvVar {
+                key: "API_KEY".to_owned(),
+                value: SecretString::new("sk-123"),
+            }],
+        });
+        assert_eq!(
+            main_field(&card),
+            Some(("sk-123".to_owned(), "变量值"))
+        );
+    }
+
+    /// 空主字段：笔记无内容 / Env 无变量 / Identity 双空 → `None` 或空值
+    /// （调用侧据此提示「无可复制主字段」）。
+    #[test]
+    fn main_field_empty_cases() {
+        let note = base_item(ItemKind::Note);
+        assert_eq!(main_field(&note).map(|(v, _)| v), Some(String::new()));
+        let env = base_item(ItemKind::Env(EnvData::default()));
+        assert_eq!(main_field(&env), None);
+        let identity = base_item(ItemKind::Identity(IdentityData::default()));
+        assert_eq!(main_field(&identity), None);
+    }
+
+    /// 可自动输入判定：登录条目恒可；非登录看密码；无密码笔记不可。
+    #[test]
+    fn can_autotype_rules() {
+        assert!(can_autotype(&base_item(ItemKind::Login(LoginData::default()))));
+        let mut note = base_item(ItemKind::Note);
+        note.password = SecretString::new("");
+        assert!(!can_autotype(&note), "无密码笔记不可自动输入");
+        note.password = SecretString::new("pw");
+        assert!(can_autotype(&note), "有密码的非登录条目走默认密码序列");
+    }
+
+    /// Auto-Type 触发槽：置位 / 消费（swap 语义一次性）。
+    #[test]
+    fn auto_type_trigger_slot_roundtrip() {
+        assert!(!AUTO_TYPE_TRIGGER.load(Ordering::Relaxed), "测试前置：槽为空");
+        trigger_auto_type();
+        assert!(AUTO_TYPE_TRIGGER.swap(false, Ordering::Relaxed), "消费必须读到 true");
+        assert!(!AUTO_TYPE_TRIGGER.swap(false, Ordering::Relaxed), "二次消费必须为 false");
+    }
+
+    /// 占位符展开：`{username}` 在复制时替换为条目实际用户名（expand=true）；
+    /// 原始秘密（expand=false）不再二次展开。
+    #[test]
+    fn copy_expands_placeholders_only_for_template_fields() {
         let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
         let id = app.vault.as_ref().unwrap().items[0].id.clone();
         // copy_expanding 无返回值且剪贴板在测试环境可能不可用——这里只验证
         // 展开路径不 panic 且占位符确实可解析（失败会退回原值复制）。
-        copy_expanding(&mut app, &id, "user:{username}", "用户名");
+        copy_expanding(&mut app, &id, "user:{username}", "用户名", true);
         // 无占位符路径。
-        copy_expanding(&mut app, &id, "plain", "用户名");
+        copy_expanding(&mut app, &id, "plain", "用户名", true);
         // 未知占位符 → 展开失败 → 回退原值（不 panic）。
-        copy_expanding(&mut app, &id, "{no_such_placeholder}", "用户名");
+        copy_expanding(&mut app, &id, "{no_such_placeholder}", "用户名", true);
+        // P1-11：秘密值含 `{...}` 字样 → 逐字复制路径（不展开、不 panic）。
+        copy_expanding(&mut app, &id, "p@ss{username}w0rd", "密码", false);
     }
 
     /// 缓存签名：条目更新推进签名（缓存失效依据）。

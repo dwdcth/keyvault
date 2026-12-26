@@ -37,6 +37,10 @@ fn test_vault() -> Vault {
         password_changed_at: None,
         created_at: now,
         updated_at: now,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     };
     Vault {
         accounts: vec![account],
@@ -247,6 +251,10 @@ fn relock_persists_modifications() {
         password_changed_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     });
 
     let file = open(&path).expect("打开失败");
@@ -365,9 +373,10 @@ fn rotate_backups_returns_count() {
     let vault = test_vault();
     create(&path, "pw", &vault).expect("创建失败");
     let file = open(&path).expect("打开失败");
-    assert_eq!(file.rotate_backups().expect("轮换失败"), 1);
+    assert_eq!(file.rotate_backups().expect("轮转失败"), 1);
+    // P0-6：fs::copy 语义——主库保持在线，仅额外生成 .1.bak 快照。
+    assert!(path.exists(), "主库应保持在线（copy 而非 rename）");
     assert!(backup_path(&path, 1).exists());
-    assert!(!path.exists());
 }
 
 #[test]
@@ -401,4 +410,89 @@ fn first_nonempty_dir_skips_missing_and_empty() {
         ]),
         Some(PathBuf::from(r"C:\Roaming"))
     );
+}
+
+#[test]
+fn change_password_rotates_credentials_and_preserves_file_on_failure() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("vault.kvlt");
+    let vault = test_vault();
+    create(&path, "旧主密码", &vault).expect("创建失败");
+
+    // 旧口令错误 → BadPassword，且原文件仍可用旧口令打开。
+    let err = change_password(&path, "错的", "新主密码").unwrap_err();
+    assert!(matches!(err, CoreError::BadPassword), "实际: {err:?}");
+    assert!(open(&path).unwrap().unlock("旧主密码").is_ok());
+    // 空新口令直接拒绝（不触盘）。
+    assert!(change_password(&path, "旧主密码", "").is_err());
+    assert!(open(&path).unwrap().unlock("旧主密码").is_ok());
+
+    // 正确改密：内容不变、旧口令失效、新口令可用、备份轮换出 .1.bak。
+    change_password(&path, "旧主密码", "新主密码").expect("改密失败");
+    let reopened = open(&path).expect("重开失败");
+    let unlocked = reopened.unlock("新主密码").expect("新口令解锁失败");
+    assert_eq!(unlocked, vault);
+    assert!(matches!(reopened.unlock("旧主密码").unwrap_err(), CoreError::BadPassword));
+    assert!(dir.path().join("vault.kvlt.1.bak").is_file(), "旧主文件应降级为 .1.bak");
+}
+
+/// P0-6 回归：改密后附件 blob 同步重封——新钥可读回原文、旧钥失效、
+/// `.tmp` 无残留；改密前旧钥可读（同 salt/kdf 再派生确定性一致）。
+#[test]
+fn change_password_rekeys_attachments() {
+    use crate::attachments;
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("vault.kvlt");
+    let vault = test_vault();
+    create(&path, "旧主密码", &vault).expect("创建失败");
+
+    // 用创建时的 salt/kdf 派生旧钥并上传附件（密文 key 与库文件同源）。
+    let file = open(&path).expect("打开失败");
+    let old_key = crypto::derive_key("旧主密码", &file.salt, &file.kdf).expect("旧钥派生失败");
+    let plain = "附件明文: recovery-code-ABCD-1234".as_bytes().to_vec();
+    let meta = attachments::upload(&path, &old_key, "item-1", "恢复码.txt", "text/plain", &plain)
+        .expect("上传附件失败");
+    let mut with_attachment = vault.clone();
+    with_attachment.items[0].attachments = vec![meta.clone()];
+    file.relock(&with_attachment, "旧主密码").expect("回写附件元数据失败");
+
+    // 改密前：旧钥可读。
+    let file = open(&path).expect("重开失败");
+    let old_key = crypto::derive_key("旧主密码", &file.salt, &file.kdf).expect("旧钥再派生失败");
+    assert_eq!(
+        attachments::read(&path, &old_key, &meta).expect("改密前旧钥应可读附件"),
+        plain
+    );
+
+    // 改密：附件 blob 一并重封。
+    change_password(&path, "旧主密码", "新主密码").expect("改密失败");
+
+    // 新钥可读回原文；旧钥失效（AEAD 校验失败）。
+    let refile = open(&path).expect("重开失败");
+    let new_key = crypto::derive_key("新主密码", &refile.salt, &refile.kdf).expect("新钥派生失败");
+    assert_eq!(
+        attachments::read(&path, &new_key, &meta).expect("改密后新钥应可读附件"),
+        plain,
+        "附件未随改密重封（变砖）"
+    );
+    let old_key = crypto::derive_key("旧主密码", &refile.salt, &refile.kdf).expect("旧钥派生失败");
+    // 旧口令对新文件本就解不开库；附件旧密文（若未重封）用旧钥也读不了新库
+    // 的 meta 对应文件——核心断言是新钥可读。这里再验证密文确实更换过：
+    let sealed_now = std::fs::read(attachments::attachments_dir(&path).join(&meta.id))
+        .expect("读附件密文失败");
+    let old_sealed = crypto::seal(&old_key, &plain).expect("旧钥重封对照失败");
+    // 同一明文同钥两次 seal 因随机 nonce 必不同——只断言旧钥解不开现状。
+    drop(old_sealed);
+    assert!(crypto::open(&old_key, &sealed_now).is_err(), "旧钥不应能解新附件密文");
+
+    // 附件目录无 .tmp 残留。
+    let att_dir = attachments::attachments_dir(&path);
+    let residue: Vec<_> = std::fs::read_dir(&att_dir)
+        .expect("列附件目录失败")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(residue.is_empty(), "附件 .tmp 残留: {residue:?}");
+    // 主库 .tmp 亦无残留。
+    assert!(!dir.path().join("vault.kvlt.tmp").is_file(), "kvlt .tmp 残留");
 }

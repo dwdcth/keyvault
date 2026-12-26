@@ -167,9 +167,15 @@ fn push_fingerprint(vault: &Vault, account_id: &str, skip_ids: &HashSet<String>)
             Some(mapping) if mapping.dirty => true,
             Some(_) => continue,
             None => {
+                // Wave 10：Card / Identity / SshKey 已建模远端载荷，解除跳过；
+                // 仅本地专属类型（Env / 银行账户 / 驾照 / 护照 / GPG）不推。
                 if matches!(
                     item.kind,
-                    ItemKind::SshKey(_) | ItemKind::Env(_) | ItemKind::Card(_) | ItemKind::Identity(_)
+                    ItemKind::Env(_)
+                        | ItemKind::BankAccount(_)
+                        | ItemKind::DriversLicense(_)
+                        | ItemKind::Passport(_)
+                        | ItemKind::GpgKey(_)
                 ) {
                     continue;
                 }

@@ -12,7 +12,8 @@
 //! - `GET {base}/api/sync`（Bearer）→ SyncResponse；
 //! - `POST {base}/api/ciphers`（Bearer + JSON，全部敏感字段 EncString 加密）
 //!   → `{id, revisionDate}`；`PUT /api/ciphers/{id}` 同载荷；
-//! - `DELETE {base}/api/ciphers/{id}`（软删除到回收站语义）。
+//! - `PUT {base}/api/ciphers/{id}/delete`（软删除到回收站；Wave 10.1 P0-4：
+//!   `DELETE /api/ciphers/{id}` 是永久删除，仅保留在 `purge_cipher`）。
 //!
 //! 错误约定：非 2xx → [`CoreError::Other`]（附状态码与响应体前 200 字符）；
 //! 网络层错误 → [`CoreError::Io`]；JSON 解析失败 → [`CoreError::Json`]。
@@ -28,14 +29,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::model::{SecretString, VaultItem};
-use crate::totp::to_otpauth_url;
+use crate::model::SecretString;
 
 use super::enc::{EncString, MasterKey, UserKey, parse_private_key, rsa_private_decrypt};
-use super::models::{
-    CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE, HttpTransport,
-    PreloginRequest, PreloginResponse, parse_sync_response,
-};
+use super::models::{HttpTransport, PreloginRequest, PreloginResponse, parse_sync_response};
 use super::sync::{DecryptedSync, decrypt_sync};
 
 /// 单请求超时（秒）。
@@ -121,49 +118,86 @@ struct TokenResponse {
 /// cipher 写回请求载荷（`POST /api/ciphers` 与 `PUT /api/ciphers/{id}` 同构；
 /// 敏感字段全部 EncString 字符串，空值传 null）。
 ///
+/// Wave 10 Track A：载荷构造移至 `client_extra::cipher_request_payload`
+/// （本文件只留协议模型；card / identity / sshKey / fields /
+/// passwordHistory / reprompt / uris[].match / fido2Credentials 全量编码）。
+///
 /// `Debug` 打印的是协议密文字符串（非明文 / 非密钥材料）。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CipherRequest {
+pub(crate) struct CipherRequest {
     /// 条目类型（`#[serde(rename = "type")]` 与 camelCase 组合）。
     #[serde(rename = "type")]
-    cipher_type: u8,
+    pub(crate) cipher_type: u8,
     /// 名称（EncString）。
-    name: String,
+    pub(crate) name: String,
     /// 备注（EncString / null）。
-    notes: Option<String>,
+    pub(crate) notes: Option<String>,
     /// 是否收藏。
-    favorite: bool,
+    pub(crate) favorite: bool,
     /// 文件夹 UUID（明文 / null）。
-    folder_id: Option<String>,
+    pub(crate) folder_id: Option<String>,
     /// 登录载荷（非 Login 类型 null）。
-    login: Option<LoginRequest>,
+    pub(crate) login: Option<LoginRequest>,
+    /// 组织 UUID（组织条目写回时携带；个人条目省略）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) organization_id: Option<String>,
+    /// 组织集合 UUID 列表（组织条目创建时携带）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) collection_ids: Option<Vec<String>>,
+    /// 自定义字段（Wave 10；name / value 为 EncString）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fields: Option<Vec<super::dto_extra::FieldDto>>,
+    /// 支付卡载荷（cipher type 3；Wave 10）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) card: Option<super::dto_extra::CardDto>,
+    /// 身份载荷（cipher type 4；Wave 10）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) identity: Option<super::dto_extra::IdentityDto>,
+    /// SSH 密钥载荷（cipher type 5；Wave 10）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_key: Option<super::dto_extra::SshKeyDto>,
+    /// 敏感操作前二次验证（`0` 无 / `1` 密码；Wave 10）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reprompt: Option<u8>,
+    /// 归档时间（Wave 10；`None` = 未归档）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) archived_date: Option<chrono::DateTime<chrono::Utc>>,
+    /// 密码历史（**cipher 顶层** `passwordHistory`；Wave 10）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) password_history: Option<Vec<super::dto_extra::PasswordHistoryDto>>,
 }
 
 /// 登录条目载荷（全部 EncString / null）。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LoginRequest {
-    username: Option<String>,
-    password: Option<String>,
-    totp: Option<String>,
-    uris: Option<Vec<UriRequest>>,
+pub(crate) struct LoginRequest {
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) totp: Option<String>,
+    pub(crate) uris: Option<Vec<UriRequest>>,
+    /// WebAuthn Passkeys（Wave 10 P1-22 反向编码；ES256 全量，非 ES256 跳过）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fido2_credentials: Option<Vec<super::models::Fido2CredentialDto>>,
 }
 
 /// 单个 URI（`login.uris` 数组元素）。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UriRequest {
-    uri: String,
+pub(crate) struct UriRequest {
+    pub(crate) uri: String,
+    /// 逐 URI 匹配模式（`#[serde(rename = "match")]`；Wave 10；None = 默认）。
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub(crate) match_type: Option<u8>,
 }
 
 /// 写回响应（`{id}`；部分实现用 `uuid` 字段名。`revisionDate` 不解析：
 /// 写回后的映射推进由上层在推送成功时以当前时间近似）。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CipherWriteResponse {
+pub(crate) struct CipherWriteResponse {
     #[serde(alias = "uuid")]
-    id: String,
+    pub(crate) id: String,
 }
 
 // ===== 客户端 =====
@@ -174,19 +208,29 @@ struct CipherWriteResponse {
 #[derive(Clone)]
 pub struct BitwardenClient {
     /// HTTP 客户端（30 秒超时）。
-    http: reqwest::blocking::Client,
+    pub(crate) http: reqwest::blocking::Client,
     /// 端点 URL 构造（base 可指 `http://127.0.0.1:{port}` mock 回环）。
-    transport: HttpTransport,
+    pub(crate) transport: HttpTransport,
     /// 会话：Bearer 访问令牌（`SecretString` 承载，Drop 擦除）。
-    access_token: Option<SecretString>,
-    /// 会话：刷新令牌（Wave 1 只存储；`SecretString` 承载）。
-    refresh_token: Option<SecretString>,
+    pub(crate) access_token: Option<SecretString>,
+    /// 会话：刷新令牌（`SecretString` 承载；`client_extra::refresh_login` 续期）。
+    pub(crate) refresh_token: Option<SecretString>,
     /// 会话：用户密钥（个人条目加解密）。
-    user_key: Option<UserKey>,
+    pub(crate) user_key: Option<UserKey>,
     /// 会话：用户 RSA 私钥（组织密钥解包 / Send key 包装）。
-    private_key: Option<rsa::PrivateKey>,
+    pub(crate) private_key: Option<rsa::PrivateKey>,
     /// 会话：组织密钥表（sync 时解包，组织条目解密）。
-    org_keys: BTreeMap<String, UserKey>,
+    pub(crate) org_keys: BTreeMap<String, UserKey>,
+    /// 组织条目归属表（cipher UUID → 组织 ID；sync 时记录，写回时据此刻意
+    /// 改用组织密钥加密——防用户密钥密文覆盖远端组织条目，Wave 10）。
+    pub(crate) org_cipher_ids: BTreeMap<String, String>,
+    /// 组织条目集合归属表（cipher UUID → collectionIds；Wave 10.1 P1-8：
+    /// sync 时记录，更新组织条目时随载荷回传，防丢 collection）。
+    pub(crate) cipher_collections: BTreeMap<String, Vec<String>>,
+    /// 最近一次 sync 抓到的原始 `login.fido2Credentials`（cipher UUID →
+    /// 密文 DTO 列表；Wave 10.1 P1-7：本地未托管 Passkey 的条目被
+    /// `update_cipher` 全量覆盖时透传原密文，防清空远端 Passkeys）。
+    pub(crate) synced_fido2: BTreeMap<String, Vec<super::models::Fido2CredentialDto>>,
 }
 
 impl std::fmt::Debug for BitwardenClient {
@@ -213,6 +257,9 @@ impl BitwardenClient {
             user_key: None,
             private_key: None,
             org_keys: BTreeMap::new(),
+            org_cipher_ids: BTreeMap::new(),
+            cipher_collections: BTreeMap::new(),
+            synced_fido2: BTreeMap::new(),
         })
     }
 
@@ -342,6 +389,7 @@ impl BitwardenClient {
         self.user_key = Some(user_key);
         self.private_key = private_key;
         self.org_keys.clear();
+        self.org_cipher_ids.clear();
 
         Ok(LoginSecrets {
             access_token: SecretString::new(token.access_token),
@@ -357,12 +405,23 @@ impl BitwardenClient {
     /// 单条目解密失败由 [`decrypt_sync`] 静默跳过（不让脏数据毁掉同步）。
     pub fn sync(&mut self) -> Result<DecryptedSync, CoreError> {
         let token = self.require_token()?.to_owned();
-        let response = self
+        let mut response = self
             .http
             .get(self.transport.sync_url())
             .bearer_auth(&token)
             .send()
             .map_err(io_err)?;
+        // Wave 10：401（access_token 过期）→ refresh_token 续期后重试一次，
+        // 免整账户重登；续期失败则按原始 401 报错。
+        if response.status().as_u16() == 401 && self.refresh_login().is_ok() {
+            let token = self.require_token()?.to_owned();
+            response = self
+                .http
+                .get(self.transport.sync_url())
+                .bearer_auth(&token)
+                .send()
+                .map_err(io_err)?;
+        }
         let text = ensure_success("sync", response)?;
         let sync_response = parse_sync_response(&text)?;
 
@@ -386,6 +445,42 @@ impl BitwardenClient {
             org_keys.insert(organization.id.clone(), org_key);
         }
         self.org_keys = org_keys;
+        // Wave 10：记录组织条目归属（写回时据此切换组织密钥加密）。
+        self.org_cipher_ids = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|cipher| {
+                cipher
+                    .organization_id
+                    .as_ref()
+                    .map(|org_id| (cipher.id.clone(), org_id.clone()))
+            })
+            .collect();
+        // Wave 10.1 P1-8：记录组织条目的 collection 归属（更新时回传防丢）。
+        self.cipher_collections = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|cipher| {
+                cipher
+                    .collection_ids
+                    .as_ref()
+                    .filter(|ids| !ids.is_empty())
+                    .map(|ids| (cipher.id.clone(), ids.clone()))
+            })
+            .collect();
+        // Wave 10.1 P1-7：缓存原始 fido2Credentials 密文（写回透传防清空）。
+        self.synced_fido2 = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|cipher| {
+                cipher
+                    .login
+                    .as_ref()
+                    .and_then(|login| login.fido2_credentials.as_ref())
+                    .filter(|list| !list.is_empty())
+                    .map(|list| (cipher.id.clone(), list.clone()))
+            })
+            .collect();
         let user_key = self.user_key.as_ref().ok_or_else(|| {
             CoreError::Other("未登录 Bitwarden 账户（缺少用户密钥）".into())
         })?;
@@ -393,67 +488,18 @@ impl BitwardenClient {
         Ok(decrypt_sync(&sync_response, user_key, &self.org_keys))
     }
 
-    /// 创建远端条目：`POST /api/ciphers`（Bearer + 全字段 EncString 加密）
-    /// → 返回 cipher UUID。
-    ///
-    /// SSH 密钥 / 环境变量类型不支持 Bitwarden 同步（[`CoreError::Other`]）；
-    /// 组织条目写回 Wave 1 暂不支持（一律用户密钥加密，见模块文档）。
-    pub fn create_cipher(&self, item: &VaultItem) -> Result<String, CoreError> {
-        let token = self.require_token()?;
-        let user_key = self.require_user_key()?;
-        let payload = cipher_request_payload(user_key, item)?;
-        let response = self
-            .http
-            .post(self.transport.cipher_url(None))
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
-            .map_err(io_err)?;
-        let text = ensure_success("创建条目", response)?;
-        let created: CipherWriteResponse = serde_json::from_str(&text).map_err(CoreError::from)?;
-        Ok(created.id)
-    }
+    // `create_cipher` / `update_cipher`（含组织条目写回守卫与组织密钥分支）
+    // 的方法体在 `client_extra.rs` 的 `impl BitwardenClient` 块内实现
+    // （Wave 10 行数红线：本文件只留协议模型与会话态）。
 
-    /// 更新远端条目：`PUT /api/ciphers/{id}`（同创建载荷结构，回读
-    /// `{id, revisionDate}`；`revisionDate` 由上层再 sync / set_mapping 推进）。
-    pub fn update_cipher(&self, cipher_id: &str, item: &VaultItem) -> Result<(), CoreError> {
-        if matches!(
-            item.kind,
-            crate::model::ItemKind::Card(_) | crate::model::ItemKind::Identity(_)
-        ) {
-            return Err(CoreError::Other(
-                "暂不支持向 Bitwarden 推送银行卡 / 身份条目更新（CipherRequest 尚未建模对应字段，推送会覆盖远端数据）"
-                    .into(),
-            ));
-        }
-        let token = self.require_token()?;
-        let user_key = self.require_user_key()?;
-        let payload = cipher_request_payload(user_key, item)?;
-        let response = self
-            .http
-            .put(self.transport.cipher_url(Some(cipher_id)))
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
-            .map_err(io_err)?;
-        let text = ensure_success("更新条目", response)?;
-        let updated: CipherWriteResponse = serde_json::from_str(&text).map_err(CoreError::from)?;
-        if updated.id != cipher_id {
-            return Err(CoreError::Other(format!(
-                "PUT 响应 id 与请求不一致：期望 {cipher_id}，实际 {}",
-                updated.id
-            )));
-        }
-        Ok(())
-    }
-
-    /// 删除到回收站：`DELETE /api/ciphers/{id}`（软删除语义，后续 sync
-    /// 返回该 cipher 带 deleted 标志）。
+    /// 删除到回收站：`PUT /api/ciphers/{id}/delete`（Wave 10.1 P0-4 纠偏：
+    /// 官方软删除语义是 PUT delete，后续 sync 返回该 cipher 带 deleted 标志；
+    /// `DELETE /api/ciphers/{id}` 是永久删除，仅保留在 `purge_cipher`）。
     pub fn trash_cipher(&self, cipher_id: &str) -> Result<(), CoreError> {
         let token = self.require_token()?;
         let response = self
             .http
-            .delete(self.transport.cipher_url(Some(cipher_id)))
+            .put(self.transport.cipher_delete_url(cipher_id))
             .bearer_auth(token)
             .send()
             .map_err(io_err)?;
@@ -492,7 +538,7 @@ impl BitwardenClient {
     }
 
     /// Sends 端点通用请求（Bearer + 可选 JSON 载荷）→ 响应文本。
-    fn send_request(
+    pub(crate) fn send_request(
         &self,
         op: &str,
         method: reqwest::Method,
@@ -508,7 +554,7 @@ impl BitwardenClient {
     }
 
     /// 会话令牌（未登录 → [`CoreError::Other`]；`SecretString` 内部明文）。
-    fn require_token(&self) -> Result<&str, CoreError> {
+    pub(crate) fn require_token(&self) -> Result<&str, CoreError> {
         self.access_token
             .as_ref()
             .map(SecretString::as_str)
@@ -516,7 +562,7 @@ impl BitwardenClient {
     }
 
     /// 会话用户密钥（未登录 → [`CoreError::Other`]）。
-    fn require_user_key(&self) -> Result<&UserKey, CoreError> {
+    pub(crate) fn require_user_key(&self) -> Result<&UserKey, CoreError> {
         self.user_key
             .as_ref()
             .ok_or_else(|| CoreError::Other("未登录 Bitwarden 账户（缺少用户密钥）".into()))
@@ -526,12 +572,12 @@ impl BitwardenClient {
 // ===== 内部辅助 =====
 
 /// 网络层错误归类为 [`CoreError::Io`]。
-fn io_err(error: reqwest::Error) -> CoreError {
+pub(crate) fn io_err(error: reqwest::Error) -> CoreError {
     CoreError::Io(std::io::Error::other(format!("Bitwarden HTTP 请求失败: {error}")))
 }
 
 /// 非 2xx → [`CoreError::Other`]（附状态码与响应体前 200 字符），成功返回响应文本。
-fn ensure_success(op: &str, response: reqwest::blocking::Response) -> Result<String, CoreError> {
+pub(crate) fn ensure_success(op: &str, response: reqwest::blocking::Response) -> Result<String, CoreError> {
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let body = response.text().unwrap_or_default();
@@ -560,7 +606,7 @@ const fn device_type_code() -> &'static str {
 }
 
 /// 生成稳定的 UUID 形态设备 ID（避免每次同步都被服务端判定为新设备）。
-fn device_identifier(base_url: &str, email: &str) -> String {
+pub(crate) fn device_identifier(base_url: &str, email: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(b"keyvault-device:");
@@ -620,68 +666,13 @@ fn parse_two_factor_prompt(body: &str, email: &str) -> Option<TwoFactorPrompt> {
     Some(TwoFactorPrompt { provider, email_hint: Some(email.to_owned()) })
 }
 
-/// 条目 → 写回载荷（全部敏感字段用 `user_key` 加密为 EncString）。
-fn cipher_request_payload(
-    user_key: &UserKey,
-    item: &VaultItem,
-) -> Result<CipherRequest, CoreError> {
-    let cipher_type = match &item.kind {
-        crate::model::ItemKind::Login(_) => CIPHER_TYPE_LOGIN,
-        crate::model::ItemKind::Note => CIPHER_TYPE_NOTE,
-        crate::model::ItemKind::Card(_) => CIPHER_TYPE_CARD,
-        crate::model::ItemKind::Identity(_) => CIPHER_TYPE_IDENTITY,
-        crate::model::ItemKind::SshKey(_) | crate::model::ItemKind::Env(_) => {
-            return Err(CoreError::Other(
-                "该条目类型（SSH 密钥 / 环境变量）不支持 Bitwarden 云端同步".into(),
-            ));
-        }
-    };
-    let name = user_key.encrypt_str(&item.name)?.to_ciphertext();
-    let notes = optional_encrypt_str(user_key, &item.notes)?;
-    let login = if cipher_type == CIPHER_TYPE_LOGIN {
-        let totp = item
-            .totp
-            .as_ref()
-            .map(|config| user_key.encrypt_str(&to_otpauth_url(config)))
-            .transpose()?
-            .map(|enc| enc.to_ciphertext());
-        let uris: Vec<UriRequest> = item
-            .urls
-            .iter()
-            .filter(|url| !url.is_empty())
-            .map(|url| Ok(UriRequest { uri: user_key.encrypt_str(url)?.to_ciphertext() }))
-            .collect::<Result<_, CoreError>>()?;
-        Some(LoginRequest {
-            username: optional_encrypt_str(user_key, &item.username)?,
-            password: if item.password.is_empty() {
-                None
-            } else {
-                Some(user_key.encrypt_str(item.password.as_str())?.to_ciphertext())
-            },
-            totp,
-            uris: (!uris.is_empty()).then_some(uris),
-        })
-    } else {
-        None
-    };
-    Ok(CipherRequest {
-        cipher_type,
-        name,
-        notes,
-        favorite: item.favorite,
-        folder_id: item.folder_id.clone(),
-        login,
-    })
-}
-
-/// 空字符串 → `None`，否则加密为 EncString 字符串。
-fn optional_encrypt_str(key: &UserKey, value: &str) -> Result<Option<String>, CoreError> {
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(key.encrypt_str(value)?.to_ciphertext()))
-    }
-}
+/// 条目 → 写回载荷的构造在 `client_extra.rs`（Wave 10：card / identity /
+/// sshKey / fields / passwordHistory / reprompt / uris[].match /
+/// fido2Credentials 全量编码 + 未建模类型守卫）。此处 re-bind 供
+/// `client::tests`（`#[path]` 子模块）以 `super::cipher_request_payload`
+/// 旧路径继续引用。
+#[cfg(test)]
+use super::client_extra::cipher_request_payload;
 
 // 内联测试整体拆分至独立文件（Wave 8 行数红线；`#[path]` 挂载为
 // `bitwarden::client::tests`，`use super::*` 语义不变）。

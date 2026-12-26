@@ -173,6 +173,9 @@ pub struct Fido2CredentialDto {
 pub struct UriDto {
     /// URL（EncString 密文）。
     pub uri: String,
+    /// 逐 URI 匹配模式（Wave 10；0=Domain 1=Host 2=StartsWith 3=Exact 4=Regex 5=Never）。
+    #[serde(default, rename = "match")]
+    pub match_type: Option<u8>,
 }
 
 /// 条目（cipher）：sync 响应的 `ciphers` 数组元素。
@@ -204,6 +207,10 @@ pub struct CipherDto {
     /// 所属组织 ID（非空即组织条目，用组织密钥解密）。
     #[serde(default)]
     pub organization_id: Option<String>,
+    /// 归属集合 ID 列表（组织条目；Wave 10.1 P1-8 解析并随映射保存，
+    /// 防更新组织条目时丢 collection）。
+    #[serde(default)]
+    pub collection_ids: Option<Vec<String>>,
     /// 远端最后修订时间（冲突解决基准）。
     #[serde(default)]
     pub revision_date: Option<DateTime<Utc>>,
@@ -213,6 +220,73 @@ pub struct CipherDto {
     /// 是否在回收站（官方部分实现只带该布尔位而不带 `deletedDate`）。
     #[serde(default)]
     pub deleted: bool,
+    // ===== Wave 10 扩展载荷（全 `#[serde(default)]` 容错）=====
+    /// 自定义字段（`fields`；name/value 为 EncString 密文；逐元素容错——
+    /// Wave 10.1 P0-3：单元素异常跳过该项，不打挂整份 sync）。
+    #[serde(default, deserialize_with = "deserialize_fields_lossy")]
+    pub fields: Option<Vec<crate::bitwarden::dto_extra::FieldDto>>,
+    /// 支付卡载荷（cipher type 3）。
+    #[serde(default)]
+    pub card: Option<crate::bitwarden::dto_extra::CardDto>,
+    /// 身份载荷（cipher type 4）。
+    #[serde(default)]
+    pub identity: Option<crate::bitwarden::dto_extra::IdentityDto>,
+    /// SSH 密钥载荷（cipher type 5）。
+    #[serde(default)]
+    pub ssh_key: Option<crate::bitwarden::dto_extra::SshKeyDto>,
+    /// 敏感操作前二次验证（`0` 无 / `1` 密码）。
+    #[serde(default)]
+    pub reprompt: Option<u8>,
+    /// 归档时间（`is_some()` 即归档态）。
+    #[serde(default)]
+    pub archived_date: Option<chrono::DateTime<chrono::Utc>>,
+    /// 密码历史（Wave 10 纠偏：官方 `CipherResponseModel.PasswordHistory`
+    /// 位于 **cipher 顶层**（与 fields / reprompt 同级），不在 login 内；
+    /// `lastUsedDate` 为明文时间，password 为密文；逐元素容错）。
+    #[serde(default, deserialize_with = "deserialize_password_history_lossy")]
+    pub password_history: Option<Vec<crate::bitwarden::dto_extra::PasswordHistoryDto>>,
+}
+
+/// 逐元素容错反序列化 `fields`（Wave 10.1 P0-3）：单个元素字段类型异常
+/// （如 `type` 为字符串）时跳过该项；字段为 `null` / 非数组视为 `None`。
+fn deserialize_fields_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::bitwarden::dto_extra::FieldDto>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let parsed = items
+        .into_iter()
+        .filter_map(|item| {
+            serde_json::from_value::<crate::bitwarden::dto_extra::FieldDto>(item).ok()
+        })
+        .collect();
+    Ok(Some(parsed))
+}
+
+/// 逐元素容错反序列化 `passwordHistory`（Wave 10.1 P0-3）。
+fn deserialize_password_history_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::bitwarden::dto_extra::PasswordHistoryDto>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let parsed = items
+        .into_iter()
+        .filter_map(|item| {
+            serde_json::from_value::<crate::bitwarden::dto_extra::PasswordHistoryDto>(item)
+                .ok()
+        })
+        .collect();
+    Ok(Some(parsed))
 }
 
 /// 组织（sync 响应的 `organizations` 数组元素）。
@@ -257,6 +331,62 @@ pub struct SyncResponse {
     /// 集合列表（Wave 1 只解析不映射 UI）。
     #[serde(default)]
     pub collections: Vec<CollectionDto>,
+    /// 等价域名（Wave 10：用户自定义 + 全局组，供 URL 匹配扩展；Wave 10.1
+    /// P0-3 lossy——结构异常时置 `None`，不打挂整份 sync）。
+    #[serde(default, deserialize_with = "deserialize_domains_lossy")]
+    pub domains: Option<crate::bitwarden::dto_extra::DomainsDto>,
+}
+
+/// lossy 反序列化 `domains`（Wave 10.1 P0-3）：整体 / 单元素结构异常时
+/// 降级为「跳过该元素」而非打挂整份 sync；字段缺失 → `None`。
+fn deserialize_domains_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::bitwarden::dto_extra::DomainsDto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::bitwarden::dto_extra::{DomainsDto, GlobalEquivalentDomainDto};
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Ok(None);
+    }
+    // 用户自定义组：[[domain, ...], ...]（单组非数组 / 单域名非字符串跳过）。
+    let equivalent_domains = value
+        .get("equivalentDomains")
+        .and_then(serde_json::Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(|group| {
+                    let arr = group.as_array()?;
+                    // 组内任一域名非字符串 → 整组丢弃：半残组只保留合法成员
+                    // 会产生错误的等价关系。
+                    let list: Vec<String> = arr
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()?;
+                    (!list.is_empty()).then_some(list)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // 全局组：[{type, domains, excluded}, ...]（单元素异常跳过）。
+    let global_equivalent_domains = value
+        .get("globalEquivalentDomains")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    serde_json::from_value::<GlobalEquivalentDomainDto>(item.clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some(DomainsDto { equivalent_domains, global_equivalent_domains }))
 }
 
 // ===== 官方协议常量 =====
@@ -269,6 +399,8 @@ pub const CIPHER_TYPE_NOTE: u8 = 2;
 pub const CIPHER_TYPE_CARD: u8 = 3;
 /// 条目类型：身份信息。
 pub const CIPHER_TYPE_IDENTITY: u8 = 4;
+/// 条目类型：SSH 密钥（Wave 10 Track A 建模双向同步）。
+pub const CIPHER_TYPE_SSH_KEY: u8 = 5;
 
 // ===== 解析 =====
 
@@ -334,279 +466,67 @@ impl HttpTransport {
         self.url("api/sends")
     }
 
+    // ===== Wave 10 Track A 扩展端点（client_extra 消费）=====
+
+    /// 文件夹端点：`{base}/api/folders`（`Some(id)` 为单文件夹操作路径）。
+    pub fn folder_url(&self, id: Option<&str>) -> String {
+        match id {
+            Some(id) => self.url(&format!("api/folders/{id}")),
+            None => self.url("api/folders"),
+        }
+    }
+
+    /// cipher 恢复端点：`{base}/api/ciphers/{id}/restore`（回收站还原）。
+    pub fn cipher_restore_url(&self, id: &str) -> String {
+        self.url(&format!("api/ciphers/{id}/restore"))
+    }
+
+    /// cipher 软删除端点：`{base}/api/ciphers/{id}/delete`（Wave 10.1 P0-4：
+    /// 回收站语义走 PUT delete，`DELETE /api/ciphers/{id}` 是永久删除）。
+    pub fn cipher_delete_url(&self, id: &str) -> String {
+        self.url(&format!("api/ciphers/{id}/delete"))
+    }
+
+    /// 组织条目创建端点：`{base}/api/ciphers/create`（Wave 10.1 P1-8：
+    /// 包装 `{"cipher": ..., "collectionIds": [...]}`）。
+    pub fn cipher_create_admin_url(&self) -> String {
+        self.url("api/ciphers/create")
+    }
+
+    /// 单个 Send 端点：`{base}/api/sends/{id}`（PUT 编辑用）。
+    pub fn send_url(&self, send_id: &str) -> String {
+        self.url(&format!("api/sends/{send_id}"))
+    }
+
+    /// Send 移除口令端点：`{base}/api/sends/{id}/remove-password`。
+    pub fn send_remove_password_url(&self, send_id: &str) -> String {
+        self.url(&format!("api/sends/{send_id}/remove-password"))
+    }
+
+    /// Send 文件 v2 创建端点：`{base}/api/sends/file/v2`。
+    pub fn send_file_v2_url(&self) -> String {
+        self.url("api/sends/file/v2")
+    }
+
+    /// Send 文件直传端点：`{base}/api/sends/{send_id}/file/{file_id}`。
+    pub fn send_file_upload_url(&self, send_id: &str, file_id: &str) -> String {
+        self.url(&format!("api/sends/{send_id}/file/{file_id}"))
+    }
+
+    /// 2FA Email 验证码重发端点（Wave 10.1 P0-5 纠偏）：
+    /// `{base}/api/two-factor/send-email-login`（api 域而非 identity 域）。
+    pub fn send_email_login_url(&self) -> String {
+        self.url("api/two-factor/send-email-login")
+    }
+
     /// `{base}/{path}`：base 尾部 `/` 去重后拼接。
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), path)
     }
 }
 
+// 内联测试整体拆分至独立文件（Wave 10.1 行数红线；`#[path]` 挂载为
+// `models::tests`，`use super::*` 语义不变——同 bitwarden 各模块先例）。
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// sync 响应 fixture：profile + 2 文件夹 + 6 条目（登录 TOTP / 笔记 / 卡 /
-    /// 身份 / 已删登录 / 组织登录）。密文字段为 EncString 形态字符串——本层
-    /// 只解析不解密（真实加密 / 解密断言在 `sync` 模块的动态 fixture 测试）。
-    const SYNC_FIXTURE: &str = r#"{
-        "profile": { "id": "profile-uuid-1", "email": "alice@example.com", "name": "Alice" },
-        "folders": [
-            { "id": "f-1", "name": "2.folder-cipher-one" },
-            { "id": "f-2", "name": "2.folder-cipher-two" }
-        ],
-        "ciphers": [
-            {
-                "id": "c-1", "type": 1, "name": "2.name-cipher",
-                "login": {
-                    "username": "2.username-cipher",
-                    "password": "2.password-cipher",
-                    "uris": [ { "uri": "2.uri-cipher" }, { "uri": "2.uri-cipher-2" } ],
-                    "totp": "2.totp-cipher"
-                },
-                "notes": "2.notes-cipher", "favorite": true, "folderId": "f-1",
-                "revisionDate": "2026-01-01T00:00:00.000Z"
-            },
-            {
-                "id": "c-2", "type": 2, "name": "2.note-name-cipher",
-                "notes": "2.note-text-cipher", "favorite": false
-            },
-            { "id": "c-3", "type": 3, "name": "2.card-name-cipher", "favorite": true, "folderId": "f-2" },
-            { "id": "c-4", "type": 4, "name": "2.identity-name-cipher" },
-            {
-                "id": "c-5", "type": 1, "name": "2.ghost-cipher",
-                "login": { "username": "2.ghost-user", "password": "2.ghost-pass", "uris": null, "totp": null },
-                "deleted": true, "deletedDate": "2026-02-02T03:04:05.000Z"
-            },
-            {
-                "id": "c-6", "type": 1, "name": "2.org-cipher",
-                "login": { "username": "2.org-user", "password": "2.org-pass" },
-                "organizationId": "org-1", "revisionDate": "2026-01-02T00:00:00.000Z"
-            }
-        ],
-        "organizations": [
-            { "id": "org-1", "key": "4.rsa-wrapped-org-key" }
-        ],
-        "collections": [
-            { "id": "col-1", "name": "2.collection-name-cipher" }
-        ]
-    }"#;
-
-    #[test]
-    fn parse_sync_response_fixture_fields() {
-        let sync = parse_sync_response(SYNC_FIXTURE).expect("解析失败");
-        // profile / folders。
-        assert_eq!(sync.profile.id, "profile-uuid-1");
-        assert_eq!(sync.profile.email, "alice@example.com");
-        assert_eq!(sync.profile.name.as_deref(), Some("Alice"));
-        assert_eq!(sync.folders.len(), 2);
-        assert_eq!(sync.folders[0].name, "2.folder-cipher-one");
-
-        // 登录条目：uris 对象数组 / folderId camelCase / revisionDate。
-        let login = sync.ciphers.iter().find(|c| c.id == "c-1").unwrap();
-        assert_eq!(login.cipher_type, CIPHER_TYPE_LOGIN);
-        let login_data = login.login.as_ref().unwrap();
-        assert_eq!(
-            login_data.uris.as_ref().unwrap()[..],
-            [
-                UriDto { uri: "2.uri-cipher".to_owned() },
-                UriDto { uri: "2.uri-cipher-2".to_owned() }
-            ]
-        );
-        assert_eq!(
-            login_data.uris.as_deref().unwrap()[1].uri.as_str(),
-            "2.uri-cipher-2"
-        );
-        assert_eq!(login_data.totp.as_deref(), Some("2.totp-cipher"));
-        assert!(login.favorite);
-        assert_eq!(login.folder_id.as_deref(), Some("f-1"));
-        assert_eq!(
-            login.revision_date.unwrap().to_rfc3339(),
-            "2026-01-01T00:00:00+00:00"
-        );
-        assert_eq!(login.organization_id, None);
-        assert!(!login.deleted);
-
-        // 组织条目：organizationId。
-        let org_cipher = sync.ciphers.iter().find(|c| c.id == "c-6").unwrap();
-        assert_eq!(org_cipher.organization_id.as_deref(), Some("org-1"));
-        assert_eq!(
-            org_cipher.revision_date.unwrap().to_rfc3339(),
-            "2026-01-02T00:00:00+00:00"
-        );
-
-        // organizations / collections 解析（Wave 1 只解析不映射 UI）。
-        assert_eq!(sync.organizations.len(), 1);
-        assert_eq!(sync.organizations[0].id, "org-1");
-        assert_eq!(
-            sync.organizations[0].key.as_deref(),
-            Some("4.rsa-wrapped-org-key")
-        );
-        assert_eq!(sync.collections.len(), 1);
-        assert_eq!(sync.collections[0].id, "col-1");
-        assert_eq!(
-            sync.collections[0].name.as_deref(),
-            Some("2.collection-name-cipher")
-        );
-
-        // 可选字段缺省（无 login / notes 的卡条目）。
-        let card = sync.ciphers.iter().find(|c| c.id == "c-3").unwrap();
-        assert_eq!(card.cipher_type, CIPHER_TYPE_CARD);
-        assert!(card.login.is_none());
-        assert!(card.notes.is_none());
-        assert!(card.favorite);
-        assert!(card.revision_date.is_none());
-        assert!(card.deleted_date.is_none());
-    }
-
-    #[test]
-    fn deleted_semantics_both_fields_modeled() {
-        let sync = parse_sync_response(SYNC_FIXTURE).expect("解析失败");
-        // c-5：deleted 布尔位与 deletedDate 同时建模。
-        let ghost = sync.ciphers.iter().find(|c| c.id == "c-5").unwrap();
-        assert!(ghost.deleted);
-        assert_eq!(
-            ghost.deleted_date.unwrap().to_rfc3339(),
-            "2026-02-02T03:04:05+00:00"
-        );
-
-        // 只带 deletedDate、不带 deleted 布尔的实现（Vaultwarden 变体）同样解析。
-        let json = serde_json::json!({
-            "profile": { "id": "p", "email": "e@x.com" },
-            "folders": [],
-            "ciphers": [
-                { "id": "d-1", "type": 1, "name": "2.x", "deletedDate": "2026-03-03T00:00:00.000Z" }
-            ],
-            "organizations": [],
-            "collections": []
-        })
-        .to_string();
-        let parsed = parse_sync_response(&json).expect("解析失败");
-        let cipher = &parsed.ciphers[0];
-        assert!(!cipher.deleted); // 布尔位缺省 false
-        assert!(cipher.deleted_date.is_some()); // 但 deletedDate 已解析（软删除语义）
-    }
-
-    #[test]
-    fn parse_failures_are_format_error() {
-        let err = parse_sync_response("不是 JSON").unwrap_err();
-        assert!(matches!(err, CoreError::Format(_)), "实际: {err:?}");
-        // 缺 profile 字段同样 Format。
-        let err = parse_sync_response(r#"{"folders":[],"ciphers":[]}"#).unwrap_err();
-        assert!(matches!(err, CoreError::Format(_)), "实际: {err:?}");
-    }
-
-    #[test]
-    fn prelogin_models_roundtrip_and_aliases() {
-        // 请求体序列化。
-        let request = PreloginRequest {
-            email: "alice@example.com".into(),
-        };
-        assert_eq!(
-            serde_json::to_string(&request).expect("序列化失败"),
-            r#"{"email":"alice@example.com"}"#
-        );
-        // 官方 camelCase 形态（kdfIterations / kdfMemory / kdfParallelism）。
-        let official = serde_json::json!({
-            "kdf": 1,
-            "kdfIterations": 600_000,
-            "kdfMemory": 64,
-            "kdfParallelism": 4
-        })
-        .to_string();
-        let response: PreloginResponse = serde_json::from_str(&official).expect("官方形态解析失败");
-        assert_eq!(response.kdf, KdfType::ARGON2ID.0);
-        assert_eq!(response.iterations, 600_000);
-        assert_eq!(response.memory, Some(64));
-        assert_eq!(response.parallelism, Some(4));
-        // 简写形态。
-        let shorthand = serde_json::json!({ "kdf": 0, "iterations": 100_000 }).to_string();
-        let response: PreloginResponse = serde_json::from_str(&shorthand).expect("解析失败");
-        assert_eq!(response.kdf, KdfType::PBKDF2_SHA256.0);
-        assert_eq!(response.memory, None);
-        assert_eq!(response.parallelism, None);
-        // KdfType 以纯数字序列化（serde transparent newtype）。
-        assert_eq!(
-            serde_json::to_string(&KdfType::ARGON2ID).expect("序列化失败"),
-            "1"
-        );
-        let parsed: KdfType = serde_json::from_str("0").expect("解析失败");
-        assert_eq!(parsed, KdfType::PBKDF2_SHA256);
-    }
-
-    #[test]
-    fn transport_urls_are_well_formed() {
-        let transport = HttpTransport::new("https://vault.bitwarden.com");
-        assert_eq!(
-            transport.prelogin_url(),
-            "https://vault.bitwarden.com/identity/accounts/prelogin"
-        );
-        assert_eq!(
-            transport.legacy_prelogin_url(),
-            "https://vault.bitwarden.com/api/accounts/prelogin"
-        );
-        assert_eq!(
-            transport.login_url(),
-            "https://vault.bitwarden.com/identity/connect/token"
-        );
-        assert_eq!(transport.sync_url(), "https://vault.bitwarden.com/api/sync");
-        assert_eq!(
-            transport.cipher_url(None),
-            "https://vault.bitwarden.com/api/ciphers"
-        );
-        assert_eq!(
-            transport.cipher_url(Some("uuid-1")),
-            "https://vault.bitwarden.com/api/ciphers/uuid-1"
-        );
-        assert_eq!(
-            transport.send_base_url(),
-            "https://vault.bitwarden.com/api/sends"
-        );
-        // 自托管 Vaultwarden + 尾部 `/`：拼接时归一。
-        let self_hosted = HttpTransport::new("  https://bw.example.com/  ");
-        assert_eq!(
-            self_hosted.prelogin_url(),
-            "https://bw.example.com/identity/accounts/prelogin"
-        );
-        assert_eq!(self_hosted.sync_url(), "https://bw.example.com/api/sync");
-        assert_eq!(
-            self_hosted.cipher_url(Some("x")),
-            "https://bw.example.com/api/ciphers/x"
-        );
-        // mock 回环注入（本地假服务器测试用）。
-        let mock = HttpTransport::new("http://127.0.0.1:38080");
-        assert_eq!(
-            mock.prelogin_url(),
-            "http://127.0.0.1:38080/identity/accounts/prelogin"
-        );
-    }
-
-    #[test]
-    fn fido2_credentials_deserialize_skips_malformed_elements() {
-        let json = serde_json::json!({
-            "profile": { "id": "p", "email": "e@x.com" },
-            "folders": [],
-            "ciphers": [{
-                "id": "c-fido",
-                "type": 1,
-                "name": "2.n",
-                "login": {
-                    "fido2Credentials": [
-                        { "credentialId": "2.ok-1", "rpId": "2.rp" },
-                        { "credentialId": 12345, "rpId": "2.bad" },
-                        "not-an-object",
-                        { "credentialId": "2.ok-2", "creationDate": "2026-01-01T00:00:00Z" }
-                    ]
-                }
-            }]
-        })
-        .to_string();
-        let parsed = parse_sync_response(&json).expect("坏元素不应拖垮整份 sync 响应");
-        let list = parsed.ciphers[0]
-            .login
-            .as_ref()
-            .and_then(|l| l.fido2_credentials.as_deref())
-            .expect("应保留合法数组");
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].credential_id.as_deref(), Some("2.ok-1"));
-        assert_eq!(list[1].credential_id.as_deref(), Some("2.ok-2"));
-    }
-}
+#[path = "models_tests.rs"]
+mod tests;

@@ -1,10 +1,19 @@
 //! 条目 / 账户 / Send 编辑弹窗的表单草稿与双向转换
 //! （`EditDraft` ⇄ `VaultItem`，`KindDraft` ⇄ `ItemKind`）。
+//!
+//! Wave 10 Track B 扩容：多 URL + 逐 URL 匹配模式、可重复自定义字段、
+//! 文件夹 / 过期日期 / reprompt、改密自动压入密码历史、4 个新条目类型的
+//! 真实可编辑草稿（取代冻结期 `Preserved` 占位）。
 
 use keyvault_core::model::{
-    CardData, EnvData, EnvVar, IdentityData, ItemKind, LoginData, SecretString, SshKeyData,
-    TotpConfig, VaultItem,
+    BankAccountData, CardData, DriversLicenseData, EnvData, EnvVar, GpgKeyData, IdentityData,
+    ItemKind, ItemKindTag, LoginData, PassportData, SecretString, SshKeyData, TotpConfig,
+    VaultItem,
 };
+
+// 草稿行类型（多 URL / 自定义字段）定义于编辑行 UI 模块 `views::modals_fields`
+//（Wave 10 拆分，控本文件行数红线；模块互引在 Rust 中合法）。
+use crate::views::modals_fields::{FieldDraft, UrlDraft};
 
 /// 条目编辑弹窗草稿（新建 / 编辑共用）。
 #[derive(Debug, Clone)]
@@ -14,7 +23,7 @@ pub struct EditDraft {
     /// 所属账户 ID。
     pub account_id: String,
     /// 类型筛选（决定 `kind_draft` 形态）。
-    pub kind_tag: keyvault_core::model::ItemKindTag,
+    pub kind_tag: ItemKindTag,
     /// 名称。
     pub name: String,
     /// 用户名。
@@ -23,8 +32,6 @@ pub struct EditDraft {
     pub password: String,
     /// 确认密码。
     pub password_confirm: String,
-    /// 主 URL。
-    pub url: String,
     /// TOTP（Base32 密钥或 otpauth:// URI）。
     pub totp: String,
     /// 备注。
@@ -37,10 +44,24 @@ pub struct EditDraft {
     pub kind_draft: KindDraft,
     /// 待确认的目标类型（Wave 8：编辑中切换 `kind_tag` 会清空类型化草稿，
     /// 有数据时先经确认弹窗；`None` = 无待确认切换）。
-    pub pending_kind: Option<keyvault_core::model::ItemKindTag>,
+    pub pending_kind: Option<ItemKindTag>,
+    // ===== Wave 10 Track B 扩容 =====
+    /// 多 URL 列表 + 逐 URL 匹配模式（P1-1）。
+    pub urls: Vec<UrlDraft>,
+    /// 自定义字段行（P0-3）。
+    pub fields: Vec<FieldDraft>,
+    /// 所属文件夹 ID（空串 = 无文件夹；P1-6）。
+    pub folder: String,
+    /// 过期日期（`YYYY-MM-DD` 文本；空 = 不过期；P1-6）。
+    pub expires: String,
+    /// 敏感操作前二次验证主密码开关（P1-3）。
+    pub reprompt: bool,
+    /// SSH 证书（独立承载以避免破坏 `generator.rs` 解构；收口可并入变体）。
+    pub ssh_certificate: String,
 }
 
-/// 类型化编辑草稿（全部为表单友好 `String`）。
+/// 类型化编辑草稿（全部为表单友好 `String`；变体大小差异属表单形态使然）。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Default)]
 pub enum KindDraft {
     /// 登录（`LoginData`）。
@@ -48,7 +69,7 @@ pub enum KindDraft {
         /// 应用提示。
         app_hint: String,
     },
-    /// 支付卡（`CardData`）。
+    /// 支付卡（`CardData`；Wave 10 补 `from_month` / `from_year`）。
     Card {
         /// 持卡人。
         cardholder: String,
@@ -62,40 +83,64 @@ pub enum KindDraft {
         expiry_year: String,
         /// 安全码。
         cvv: String,
+        /// 起始月（Wave 10）。
+        from_month: String,
+        /// 起始年（Wave 10）。
+        from_year: String,
     },
-    /// 身份（`IdentityData`）。
+    /// 身份（`IdentityData`；Wave 10 补齐 Bitwarden 20 字段）。
     Identity {
-        /// 全名。
-        full_name: String,
-        /// 邮箱。
-        email: String,
-        /// 电话。
-        phone: String,
-        /// 地址。
-        address: String,
-        /// 证件号。
-        document: String,
+        full_name: String, email: String, phone: String, address: String,
+        document: String, title: String, middle_name: String, last_name: String,
+        company: String, ssn: String, username: String, passport_number: String,
+        license_number: String, address1: String, address2: String, address3: String,
+        city: String, state: String, postal_code: String, country: String,
     },
     /// 笔记（无额外字段）。
     #[default]
     Note,
-    /// SSH 密钥（`SshKeyData`）。
+    /// SSH 密钥（`SshKeyData`；证书见 [`EditDraft::ssh_certificate`]）。
     SshKey {
-        /// 公钥。
         public_key: String,
-        /// 私钥。
         private_key: String,
-        /// 算法名。
         key_type: String,
-        /// 指纹。
         fingerprint: String,
-        /// 注释。
         comment: String,
     },
     /// 环境变量（`KEY=VALUE` 每行一条）。
     Env {
         /// 变量文本。
         vars: String,
+    },
+    /// 银行账户（Wave 10 P1-5 真实化）。
+    BankAccount {
+        bank_name: String,
+        account_type: String,
+        account_number: String,
+        routing_number: String,
+        expiry: String,
+    },
+    /// 驾照（Wave 10 P1-5 真实化）。
+    DriversLicense {
+        full_name: String,
+        number: String,
+        issuing_country: String,
+        expiry_date: String,
+    },
+    /// 护照（Wave 10 P1-5 真实化）。
+    Passport {
+        full_name: String,
+        number: String,
+        issuing_country: String,
+        nationality: String,
+        expiry_date: String,
+    },
+    /// GPG 密钥（Wave 10 P1-5 真实化；PEM 元数据）。
+    GpgKey {
+        public_pem: String,
+        private_pem: String,
+        fingerprint: String,
+        key_type: String,
     },
 }
 
@@ -144,27 +189,61 @@ pub struct SendDraft {
     pub max_accesses: u32,
 }
 
+/// 全部字符串去除首尾空白后为空。
+fn all_blank(vals: &[&str]) -> bool {
+    vals.iter().all(|s| s.trim().is_empty())
+}
+
+/// 逗号分隔标签文本 → 去空白非空标签列表（`merge_into` / `to_item` 共用）。
+fn parse_tags(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// 解析 `YYYY-MM-DD` 过期日期（当日 23:59:59 UTC；非法 / 空 → `None`）。
+pub fn parse_expiry(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(23, 59, 59)
+        .map(|dt| dt.and_utc())
+}
+
+/// 草稿 URL 列表 →（去重保序 URL 列表, 逐 URL 模式表）。
+fn urls_and_modes(urls: &[UrlDraft]) -> (Vec<String>, std::collections::BTreeMap<String, u8>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let fresh: Vec<String> = urls
+        .iter()
+        .map(|u| u.url.trim().to_owned())
+        .filter(|u| !u.is_empty() && seen.insert(u.clone()))
+        .collect();
+    let mut modes = std::collections::BTreeMap::new();
+    for u in urls {
+        let key = u.url.trim().to_owned();
+        let kept = !key.is_empty() && fresh.contains(&key);
+        if let (Some(mode), true) = (u.match_mode, kept) {
+            modes.insert(key, mode);
+        }
+    }
+    (fresh, modes)
+}
+
 impl EditDraft {
     /// 空白草稿（新建登录条目）。
     pub fn blank() -> Self {
-        Self::blank_with(String::new(), keyvault_core::model::ItemKindTag::Login)
+        Self::blank_with(String::new(), ItemKindTag::Login)
     }
 
     /// 按指定类型新建空白草稿。
-    pub fn blank_with(
-        account_id: String,
-        kind_tag: keyvault_core::model::ItemKindTag,
-    ) -> Self {
-        use keyvault_core::model::ItemKindTag;
+    pub fn blank_with(account_id: String, kind_tag: ItemKindTag) -> Self {
         let kind_tag = if kind_tag == ItemKindTag::All {
             ItemKindTag::Login
         } else {
             kind_tag
         };
         let kind_draft = match kind_tag {
-            ItemKindTag::Login | ItemKindTag::All => {
-                KindDraft::Login { app_hint: String::new() }
-            }
+            ItemKindTag::Login | ItemKindTag::All => KindDraft::Login { app_hint: String::new() },
             ItemKindTag::Card => KindDraft::Card {
                 cardholder: String::new(),
                 number: String::new(),
@@ -172,6 +251,8 @@ impl EditDraft {
                 expiry_month: String::new(),
                 expiry_year: String::new(),
                 cvv: String::new(),
+                from_month: String::new(),
+                from_year: String::new(),
             },
             ItemKindTag::Identity => KindDraft::Identity {
                 full_name: String::new(),
@@ -179,6 +260,21 @@ impl EditDraft {
                 phone: String::new(),
                 address: String::new(),
                 document: String::new(),
+                title: String::new(),
+                middle_name: String::new(),
+                last_name: String::new(),
+                company: String::new(),
+                ssn: String::new(),
+                username: String::new(),
+                passport_number: String::new(),
+                license_number: String::new(),
+                address1: String::new(),
+                address2: String::new(),
+                address3: String::new(),
+                city: String::new(),
+                state: String::new(),
+                postal_code: String::new(),
+                country: String::new(),
             },
             ItemKindTag::Note => KindDraft::Note,
             ItemKindTag::SshKey => KindDraft::SshKey {
@@ -189,6 +285,32 @@ impl EditDraft {
                 comment: String::new(),
             },
             ItemKindTag::Env => KindDraft::Env { vars: String::new() },
+            ItemKindTag::BankAccount => KindDraft::BankAccount {
+                bank_name: String::new(),
+                account_type: String::new(),
+                account_number: String::new(),
+                routing_number: String::new(),
+                expiry: String::new(),
+            },
+            ItemKindTag::DriversLicense => KindDraft::DriversLicense {
+                full_name: String::new(),
+                number: String::new(),
+                issuing_country: String::new(),
+                expiry_date: String::new(),
+            },
+            ItemKindTag::Passport => KindDraft::Passport {
+                full_name: String::new(),
+                number: String::new(),
+                issuing_country: String::new(),
+                nationality: String::new(),
+                expiry_date: String::new(),
+            },
+            ItemKindTag::GpgKey => KindDraft::GpgKey {
+                public_pem: String::new(),
+                private_pem: String::new(),
+                fingerprint: String::new(),
+                key_type: String::new(),
+            },
         };
         Self {
             editing_id: None,
@@ -198,23 +320,25 @@ impl EditDraft {
             username: String::new(),
             password: String::new(),
             password_confirm: String::new(),
-            url: String::new(),
             totp: String::new(),
             notes: String::new(),
             tags: String::new(),
             favorite: false,
             kind_draft,
             pending_kind: None,
+            urls: Vec::new(),
+            fields: Vec::new(),
+            folder: String::new(),
+            expires: String::new(),
+            reprompt: false,
+            ssh_certificate: String::new(),
         }
     }
 
     /// 从条目构建编辑草稿。
     pub fn from_item(item: &VaultItem, account_id: &str) -> Self {
-        use keyvault_core::model::ItemKind;
         let kind_draft = match &item.kind {
-            ItemKind::Login(data) => {
-                KindDraft::Login { app_hint: data.app_hint.clone() }
-            }
+            ItemKind::Login(data) => KindDraft::Login { app_hint: data.app_hint.clone() },
             ItemKind::Card(data) => KindDraft::Card {
                 cardholder: data.cardholder.clone(),
                 number: data.number.as_str().to_owned(),
@@ -222,6 +346,8 @@ impl EditDraft {
                 expiry_month: data.expiry_month.clone(),
                 expiry_year: data.expiry_year.clone(),
                 cvv: data.cvv.as_str().to_owned(),
+                from_month: data.from_month.clone(),
+                from_year: data.from_year.clone(),
             },
             ItemKind::Identity(data) => KindDraft::Identity {
                 full_name: data.full_name.clone(),
@@ -229,6 +355,21 @@ impl EditDraft {
                 phone: data.phone.clone(),
                 address: data.address.clone(),
                 document: data.document.clone(),
+                title: data.title.clone(),
+                middle_name: data.middle_name.clone(),
+                last_name: data.last_name.clone(),
+                company: data.company.clone(),
+                ssn: data.ssn.as_str().to_owned(),
+                username: data.username.clone(),
+                passport_number: data.passport_number.as_str().to_owned(),
+                license_number: data.license_number.as_str().to_owned(),
+                address1: data.address1.clone(),
+                address2: data.address2.clone(),
+                address3: data.address3.clone(),
+                city: data.city.clone(),
+                state: data.state.clone(),
+                postal_code: data.postal_code.clone(),
+                country: data.country.clone(),
             },
             ItemKind::Note => KindDraft::Note,
             ItemKind::SshKey(data) => KindDraft::SshKey {
@@ -237,6 +378,32 @@ impl EditDraft {
                 key_type: data.key_type.clone(),
                 fingerprint: data.fingerprint.clone(),
                 comment: data.comment.clone(),
+            },
+            ItemKind::BankAccount(data) => KindDraft::BankAccount {
+                bank_name: data.bank_name.clone(),
+                account_type: data.account_type.clone(),
+                account_number: data.account_number.as_str().to_owned(),
+                routing_number: data.routing_number.clone(),
+                expiry: data.expiry.clone(),
+            },
+            ItemKind::DriversLicense(data) => KindDraft::DriversLicense {
+                full_name: data.full_name.clone(),
+                number: data.number.as_str().to_owned(),
+                issuing_country: data.issuing_country.clone(),
+                expiry_date: data.expiry_date.clone(),
+            },
+            ItemKind::Passport(data) => KindDraft::Passport {
+                full_name: data.full_name.clone(),
+                number: data.number.as_str().to_owned(),
+                issuing_country: data.issuing_country.clone(),
+                nationality: data.nationality.clone(),
+                expiry_date: data.expiry_date.clone(),
+            },
+            ItemKind::GpgKey(data) => KindDraft::GpgKey {
+                public_pem: data.public_pem.clone(),
+                private_pem: data.private_pem.as_str().to_owned(),
+                fingerprint: data.fingerprint.clone(),
+                key_type: data.key_type.clone(),
             },
             ItemKind::Env(data) => KindDraft::Env {
                 vars: data
@@ -255,7 +422,6 @@ impl EditDraft {
             username: item.username.clone(),
             password: item.password.as_str().to_owned(),
             password_confirm: item.password.as_str().to_owned(),
-            url: item.primary_url().unwrap_or_default().to_owned(),
             totp: item
                 .totp
                 .as_ref()
@@ -266,6 +432,22 @@ impl EditDraft {
             favorite: item.favorite,
             kind_draft,
             pending_kind: None,
+            urls: item
+                .urls
+                .iter()
+                .map(|u| UrlDraft { url: u.clone(), match_mode: item.uri_match_mode(u) })
+                .collect(),
+            fields: item.fields.iter().map(FieldDraft::from_field).collect(),
+            folder: item.folder_id.clone().unwrap_or_default(),
+            expires: item
+                .expires_at
+                .map(|t| t.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            reprompt: item.reprompt,
+            ssh_certificate: match &item.kind {
+                ItemKind::SshKey(data) => data.certificate.clone(),
+                _ => String::new(),
+            },
         }
     }
 
@@ -274,62 +456,112 @@ impl EditDraft {
     pub fn kind_draft_is_blank(&self) -> bool {
         match &self.kind_draft {
             KindDraft::Login { app_hint } => app_hint.trim().is_empty(),
-            KindDraft::Card { cardholder, number, brand, expiry_month, expiry_year, cvv } => {
-                [cardholder, number, brand, expiry_month, expiry_year, cvv]
-                    .iter()
-                    .all(|s| s.trim().is_empty())
-            }
-            KindDraft::Identity { full_name, email, phone, address, document } => {
-                [full_name, email, phone, address, document]
-                    .iter()
-                    .all(|s| s.trim().is_empty())
-            }
+            KindDraft::Card {
+                cardholder,
+                number,
+                brand,
+                expiry_month,
+                expiry_year,
+                cvv,
+                from_month,
+                from_year,
+            } => all_blank(&[cardholder, number, brand, expiry_month, expiry_year, cvv, from_month, from_year]),
+            KindDraft::Identity {
+                full_name,
+                email,
+                phone,
+                address,
+                document,
+                title,
+                middle_name,
+                last_name,
+                company,
+                ssn,
+                username,
+                passport_number,
+                license_number,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+            } => all_blank(&[
+                full_name,
+                email,
+                phone,
+                address,
+                document,
+                title,
+                middle_name,
+                last_name,
+                company,
+                ssn,
+                username,
+                passport_number,
+                license_number,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+            ]),
             KindDraft::Note => true,
             KindDraft::SshKey { public_key, private_key, fingerprint, comment, .. } => {
-                // key_type 有默认值（ssh-ed25519），不视为「有数据」。
-                [public_key, private_key, fingerprint, comment]
-                    .iter()
-                    .all(|s| s.trim().is_empty())
+                // key_type 有默认值（ssh-ed25519），不视为「有数据」；
+                // 证书独立承载，同样参与空白判定。
+                all_blank(&[public_key, private_key, fingerprint, comment])
+                    && self.ssh_certificate.trim().is_empty()
             }
             KindDraft::Env { vars } => vars.trim().is_empty(),
+            KindDraft::BankAccount {
+                bank_name,
+                account_type,
+                account_number,
+                routing_number,
+                expiry,
+            } => all_blank(&[bank_name, account_type, account_number, routing_number, expiry]),
+            KindDraft::DriversLicense {
+                full_name,
+                number,
+                issuing_country,
+                expiry_date,
+            } => all_blank(&[full_name, number, issuing_country, expiry_date]),
+            KindDraft::Passport {
+                full_name,
+                number,
+                issuing_country,
+                nationality,
+                expiry_date,
+            } => all_blank(&[full_name, number, issuing_country, nationality, expiry_date]),
+            KindDraft::GpgKey { public_pem, private_pem, fingerprint, key_type } => {
+                all_blank(&[public_pem, private_pem, fingerprint, key_type])
+            }
         }
     }
 
-    /// 把草稿**合并**进既有条目（编辑提交路径，Wave 8 P0-2 丢字段修复）。
+    /// 把草稿**合并**进既有条目（编辑提交路径）。
     ///
-    /// 只覆盖草稿实际承载的字段；以下数据**原样保留**：
-    /// - `id` / `account_id` / `created_at` / `deleted` / `deleted_at`；
-    /// - `fields` / `attachments` / `folder_id` / `expires_at`（不在编辑弹窗内，
-    ///   此前 `*item = to_item(...)` 全量覆盖正是丢这些字段的根因）；
-    /// - `password_changed_at`：仅当密码明文变化时推进为 `now`；
-    /// - 次要 URLs：草稿 URL 按空白拆分后 upsert 到队首并去重，其余既有
-    ///   URL 原序保留；草稿 URL 为空时既有 URL 全部保留；
-    /// - 既有 `TotpConfig` 的 algorithm / digits / period / issuer /
-    ///   account_name：草稿只编辑 secret 文本，参数绝不回退默认值；草稿
-    ///   清空时保留原配置整体（防误清，编辑弹窗不提供删除 TOTP 的途径）。
+    /// 草稿外数据原样保留：`id` / `account_id` / `created_at` / `deleted(_at)` /
+    /// `archived_at` / `attachments`。改密时旧密码压入 `password_history`
+    /// （P1-2）；`urls` / `uri_match_modes` / `fields` / `folder` / `expires` /
+    /// `reprompt` 由草稿整表重建（`from_item` 预填，见各字段文档）；TOTP 只
+    /// 编辑 secret 文本，既有参数保留，清空不删配置（防误清）。
     pub fn merge_into(&self, item: &mut VaultItem, now: chrono::DateTime<chrono::Utc>) {
         item.name = self.name.trim().to_owned();
         item.username = self.username.clone();
         if self.password != item.password.as_str() {
+            // 旧密码入历史（空 / 与当前相同自动跳过，封顶 20）。
+            item.push_password_history(item.password.clone(), now);
             item.password = SecretString::new(self.password.clone());
             item.password_changed_at = Some(now);
         }
-        // URL upsert：草稿 URL（空白拆分，与 to_item 同规则）非空才动既有列表。
-        if !self.url.trim().is_empty() {
-            let fresh: Vec<String> = self
-                .url
-                .split_whitespace()
-                .map(str::to_owned)
-                .filter(|u| !u.is_empty())
-                .collect();
-            let mut urls = fresh.clone();
-            for existing in &item.urls {
-                if !existing.is_empty() && !fresh.iter().any(|u| u == existing) {
-                    urls.push(existing.clone());
-                }
-            }
-            item.urls = urls;
-        }
+        let (urls, modes) = urls_and_modes(&self.urls);
+        item.urls = urls;
+        item.uri_match_modes = modes;
         // TOTP：secret 文本变化 → 保留既有参数仅换 secret；清空 → 原样保留。
         if !self.totp.trim().is_empty() {
             let secret = SecretString::new(self.totp.trim());
@@ -345,20 +577,22 @@ impl EditDraft {
                     });
                 }
                 Some(_) => {}
-                None => {
-                    item.totp = Some(TotpConfig { secret, ..Default::default() });
-                }
+                None => item.totp = Some(TotpConfig { secret, ..Default::default() }),
             }
         }
         item.notes = self.notes.clone();
-        item.tags = self
-            .tags
-            .split(',')
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
-            .collect();
+        item.tags = parse_tags(&self.tags);
         item.favorite = self.favorite;
-        item.kind = kind_from_draft(&self.kind_draft);
+        item.kind = self.kind_from_draft();
+        item.fields = self.fields.iter().map(FieldDraft::to_field).collect();
+        item.folder_id = (!self.folder.is_empty()).then(|| self.folder.clone());
+        // 过期往返零漂移：同日保留原精确时刻（防未编辑重写归一）。
+        let parsed = parse_expiry(&self.expires);
+        item.expires_at = match (parsed, item.expires_at) {
+            (Some(new), Some(old)) if new.date_naive() == old.date_naive() => Some(old),
+            (new, _) => new,
+        };
+        item.reprompt = self.reprompt;
     }
 
     /// 草稿 → 领域条目（`modals.rs` 提交时经 `app.commit_edit` 使用）。
@@ -372,13 +606,8 @@ impl EditDraft {
         id: &str,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> VaultItem {
-        let kind = kind_from_draft(&self.kind_draft);
-        let urls: Vec<String> = self
-            .url
-            .split_whitespace()
-            .map(str::to_owned)
-            .filter(|u| !u.is_empty())
-            .collect();
+        let kind = self.kind_from_draft();
+        let (urls, modes) = urls_and_modes(&self.urls);
         let totp = (!self.totp.trim().is_empty()).then(|| TotpConfig {
             secret: SecretString::new(self.totp.trim()),
             ..Default::default()
@@ -392,256 +621,169 @@ impl EditDraft {
             urls,
             totp,
             notes: self.notes.clone(),
-            tags: self
-                .tags
-                .split(',')
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty())
-                .collect(),
-            fields: Vec::new(),
+            tags: parse_tags(&self.tags),
+            fields: self.fields.iter().map(FieldDraft::to_field).collect(),
             attachments: Vec::new(),
             kind,
-            folder_id: None,
+            folder_id: (!self.folder.is_empty()).then(|| self.folder.clone()),
             favorite: self.favorite,
             deleted: false,
             deleted_at: None,
-            expires_at: None,
+            expires_at: parse_expiry(&self.expires),
             password_changed_at: Some(created_at),
             created_at,
             updated_at: chrono::Utc::now(),
+            reprompt: self.reprompt,
+            archived_at: None,
+            password_history: Vec::new(),
+            uri_match_modes: modes,
         }
     }
-}
 
-/// 类型化草稿 → 领域载荷（`to_item` 新建与 `merge_into` 更新共用）。
-fn kind_from_draft(kind_draft: &KindDraft) -> ItemKind {
-    match kind_draft {
-        KindDraft::Login { app_hint } => ItemKind::Login(LoginData { app_hint: app_hint.clone() }),
-        KindDraft::Card { cardholder, number, brand, expiry_month, expiry_year, cvv } => {
-            ItemKind::Card(CardData {
+    /// 类型化草稿 → 领域载荷（`to_item` 新建与 `merge_into` 更新共用）。
+    fn kind_from_draft(&self) -> ItemKind {
+        match &self.kind_draft {
+            KindDraft::Login { app_hint } => ItemKind::Login(LoginData { app_hint: app_hint.clone() }),
+            KindDraft::Card {
+                cardholder,
+                number,
+                brand,
+                expiry_month,
+                expiry_year,
+                cvv,
+                from_month,
+                from_year,
+            } => ItemKind::Card(CardData {
                 cardholder: cardholder.clone(),
                 number: SecretString::new(number.clone()),
                 brand: brand.clone(),
                 expiry_month: expiry_month.clone(),
                 expiry_year: expiry_year.clone(),
                 cvv: SecretString::new(cvv.clone()),
-            })
-        }
-        KindDraft::Identity { full_name, email, phone, address, document } => {
-            ItemKind::Identity(IdentityData {
+                from_month: from_month.clone(),
+                from_year: from_year.clone(),
+            }),
+            KindDraft::Identity {
+                full_name,
+                email,
+                phone,
+                address,
+                document,
+                title,
+                middle_name,
+                last_name,
+                company,
+                ssn,
+                username,
+                passport_number,
+                license_number,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+            } => ItemKind::Identity(IdentityData {
                 full_name: full_name.clone(),
                 email: email.clone(),
                 phone: phone.clone(),
                 address: address.clone(),
                 document: document.clone(),
-            })
-        }
-        KindDraft::Note => ItemKind::Note,
-        KindDraft::SshKey { public_key, private_key, key_type, fingerprint, comment } => {
-            ItemKind::SshKey(SshKeyData {
-                public_key: public_key.clone(),
-                private_key: SecretString::new(private_key.clone()),
-                key_type: key_type.clone(),
-                fingerprint: fingerprint.clone(),
-                comment: comment.clone(),
-            })
-        }
-        KindDraft::Env { vars } => ItemKind::Env(EnvData {
-            variables: vars
-                .lines()
-                .filter_map(|line| {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        return None;
-                    }
-                    let (key, value) = line.split_once('=')?;
-                    Some(EnvVar {
-                        key: key.trim().to_owned(),
-                        value: SecretString::new(value.trim()),
-                    })
-                })
-                .collect(),
-        }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::{DateTime, Utc};
-
-    /// 测试固定时间戳。
-    fn ts(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).expect("测试时间戳非法")
-    }
-
-    /// 带「草稿外数据」的完整条目 fixture：自定义字段 / 附件 / 文件夹 /
-    /// 过期时间 / 多 URL / 带参数 TOTP / 历史密码修改时间。
-    fn rich_item() -> VaultItem {
-        VaultItem {
-            id: "item-1".to_owned(),
-            account_id: "acc-1".to_owned(),
-            name: "原名".to_owned(),
-            username: "原用户".to_owned(),
-            password: SecretString::new("原密码"),
-            urls: vec![
-                "https://a.example.com".to_owned(),
-                "https://b.example.com".to_owned(),
-            ],
-            totp: Some(TotpConfig {
-                algorithm: keyvault_core::model::TotpAlgorithm::Sha512,
-                digits: 8,
-                period: 60,
-                issuer: Some("签发方".to_owned()),
-                account_name: Some("acct@example.com".to_owned()),
-                secret: SecretString::new("BASE32SECRET"),
+                title: title.clone(),
+                middle_name: middle_name.clone(),
+                last_name: last_name.clone(),
+                company: company.clone(),
+                ssn: SecretString::new(ssn.clone()),
+                username: username.clone(),
+                passport_number: SecretString::new(passport_number.clone()),
+                license_number: SecretString::new(license_number.clone()),
+                address1: address1.clone(),
+                address2: address2.clone(),
+                address3: address3.clone(),
+                city: city.clone(),
+                state: state.clone(),
+                postal_code: postal_code.clone(),
+                country: country.clone(),
             }),
-            notes: "原备注".to_owned(),
-            tags: vec!["原标签".to_owned()],
-            fields: vec![keyvault_core::model::CustomField {
-                label: "自定义".to_owned(),
-                value: SecretString::new("值"),
-                hidden: true,
-            }],
-            attachments: vec![keyvault_core::model::AttachmentMeta {
-                id: "att-1".to_owned(),
-                name: "file.bin".to_owned(),
-                mime: "application/octet-stream".to_owned(),
-                size_bytes: 42,
-            }],
-            kind: ItemKind::Login(Default::default()),
-            folder_id: Some("folder-9".to_owned()),
-            favorite: true,
-            deleted: false,
-            deleted_at: None,
-            expires_at: Some(ts(1_900_000_000)),
-            password_changed_at: Some(ts(1_800_000_000)),
-            created_at: ts(1_700_000_000),
-            updated_at: ts(1_800_000_000),
+            KindDraft::Note => ItemKind::Note,
+            KindDraft::SshKey { public_key, private_key, key_type, fingerprint, comment } => {
+                ItemKind::SshKey(SshKeyData {
+                    public_key: public_key.clone(),
+                    private_key: SecretString::new(private_key.clone()),
+                    key_type: key_type.clone(),
+                    fingerprint: fingerprint.clone(),
+                    comment: comment.clone(),
+                    certificate: self.ssh_certificate.clone(),
+                })
+            }
+            KindDraft::BankAccount {
+                bank_name,
+                account_type,
+                account_number,
+                routing_number,
+                expiry,
+            } => ItemKind::BankAccount(BankAccountData {
+                bank_name: bank_name.clone(),
+                account_type: account_type.clone(),
+                account_number: SecretString::new(account_number.clone()),
+                routing_number: routing_number.clone(),
+                expiry: expiry.clone(),
+            }),
+            KindDraft::DriversLicense {
+                full_name,
+                number,
+                issuing_country,
+                expiry_date,
+            } => ItemKind::DriversLicense(DriversLicenseData {
+                full_name: full_name.clone(),
+                number: SecretString::new(number.clone()),
+                issuing_country: issuing_country.clone(),
+                expiry_date: expiry_date.clone(),
+            }),
+            KindDraft::Passport {
+                full_name,
+                number,
+                issuing_country,
+                nationality,
+                expiry_date,
+            } => ItemKind::Passport(PassportData {
+                full_name: full_name.clone(),
+                number: SecretString::new(number.clone()),
+                issuing_country: issuing_country.clone(),
+                nationality: nationality.clone(),
+                expiry_date: expiry_date.clone(),
+            }),
+            KindDraft::GpgKey { public_pem, private_pem, fingerprint, key_type } => {
+                ItemKind::GpgKey(GpgKeyData {
+                    public_pem: public_pem.clone(),
+                    private_pem: SecretString::new(private_pem.clone()),
+                    fingerprint: fingerprint.clone(),
+                    key_type: key_type.clone(),
+                })
+            }
+            KindDraft::Env { vars } => ItemKind::Env(EnvData {
+                variables: vars
+                    .lines()
+                    .filter_map(|line| {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            return None;
+                        }
+                        let (key, value) = line.split_once('=')?;
+                        Some(EnvVar {
+                            key: key.trim().to_owned(),
+                            value: SecretString::new(value.trim()),
+                        })
+                    })
+                    .collect(),
+            }),
         }
-    }
-
-    /// P0-2 核心：编辑提交（merge_into）不丢草稿外字段。
-    #[test]
-    fn merge_preserves_unedited_data() {
-        let item = rich_item();
-        let mut draft = EditDraft::from_item(&item, "acc-1");
-        draft.name = "新名称".to_owned();
-        draft.notes = "新备注".to_owned();
-        let mut target = item.clone();
-        let now = ts(1_950_000_000);
-        draft.merge_into(&mut target, now);
-        assert_eq!(target.name, "新名称");
-        assert_eq!(target.notes, "新备注");
-        // 草稿外字段原样保留（此前 to_item 全量覆盖会全部清空）。
-        assert_eq!(target.fields.len(), 1);
-        assert_eq!(target.fields[0].label, "自定义");
-        assert_eq!(target.attachments.len(), 1);
-        assert_eq!(target.folder_id.as_deref(), Some("folder-9"));
-        assert_eq!(target.expires_at, Some(ts(1_900_000_000)));
-        assert_eq!(target.created_at, ts(1_700_000_000));
-        assert_eq!(target.account_id, "acc-1");
-        assert!(target.favorite);
-        // 密码未改 → password_changed_at 保留旧值。
-        assert_eq!(target.password_changed_at, Some(ts(1_800_000_000)));
-        // URL 草稿未动 → 全部保留。
-        assert_eq!(target.urls.len(), 2);
-        // TOTP 未动 → 参数与 secret 完整保留。
-        let totp = target.totp.as_ref().expect("TOTP 应保留");
-        assert_eq!(totp.period, 60);
-        assert_eq!(totp.digits, 8);
-        assert_eq!(totp.algorithm, keyvault_core::model::TotpAlgorithm::Sha512);
-        assert_eq!(totp.issuer.as_deref(), Some("签发方"));
-        assert_eq!(totp.secret.as_str(), "BASE32SECRET");
-    }
-
-    /// 密码明文变化才推进 password_changed_at。
-    #[test]
-    fn merge_advances_password_changed_at_only_on_change() {
-        let item = rich_item();
-        let mut draft = EditDraft::from_item(&item, "acc-1");
-        draft.password = "全新密码".to_owned();
-        draft.password_confirm = "全新密码".to_owned();
-        let mut target = item.clone();
-        let now = ts(1_950_000_000);
-        draft.merge_into(&mut target, now);
-        assert_eq!(target.password.as_str(), "全新密码");
-        assert_eq!(target.password_changed_at, Some(now));
-    }
-
-    /// 主 URL upsert：新 URL 提为首位，既有次要 URL 去重保留。
-    #[test]
-    fn merge_upserts_primary_url_keeps_secondary() {
-        let item = rich_item();
-        let mut draft = EditDraft::from_item(&item, "acc-1");
-        draft.url = "https://login.example.com".to_owned();
-        let mut target = item.clone();
-        draft.merge_into(&mut target, ts(1_950_000_000));
-        assert_eq!(
-            target.urls,
-            vec![
-                "https://login.example.com".to_owned(),
-                "https://a.example.com".to_owned(),
-                "https://b.example.com".to_owned(),
-            ]
-        );
-        // upsert 同值不重复：再次合并相同 URL 长度不变。
-        let draft2 = EditDraft {
-            url: "https://a.example.com".to_owned(),
-            ..EditDraft::from_item(&target, "acc-1")
-        };
-        let before = target.urls.len();
-        draft2.merge_into(&mut target, ts(1_960_000_000));
-        assert_eq!(target.urls.len(), before);
-        assert_eq!(target.urls[0], "https://a.example.com");
-    }
-
-    /// TOTP secret 变化时保留既有参数；草稿清空时保留原配置整体。
-    #[test]
-    fn merge_totp_params_survive_secret_change_and_clear() {
-        let item = rich_item();
-        // secret 变化：参数保留。
-        let mut draft = EditDraft::from_item(&item, "acc-1");
-        draft.totp = "NEWSECRET".to_owned();
-        let mut target = item.clone();
-        draft.merge_into(&mut target, ts(1_950_000_000));
-        let totp = target.totp.as_ref().expect("TOTP 应存在");
-        assert_eq!(totp.secret.as_str(), "NEWSECRET");
-        assert_eq!(totp.period, 60);
-        assert_eq!(totp.digits, 8);
-        assert_eq!(totp.issuer.as_deref(), Some("签发方"));
-        // 草稿清空：原配置整体保留（编辑弹窗不提供删 TOTP 途径，防误清）。
-        let mut draft2 = EditDraft::from_item(&item, "acc-1");
-        draft2.totp.clear();
-        let mut target2 = item.clone();
-        draft2.merge_into(&mut target2, ts(1_950_000_000));
-        let totp2 = target2.totp.as_ref().expect("清空草稿不应删除 TOTP");
-        assert_eq!(totp2.secret.as_str(), "BASE32SECRET");
-        assert_eq!(totp2.period, 60);
-        // 原本无 TOTP + 草稿非空 → 新建默认参数配置。
-        let mut bare = rich_item();
-        bare.totp = None;
-        let mut draft3 = EditDraft::from_item(&bare, "acc-1");
-        draft3.totp = "FRESH".to_owned();
-        draft3.merge_into(&mut bare, ts(1_950_000_000));
-        let totp3 = bare.totp.as_ref().expect("新 TOTP 应建立");
-        assert_eq!(totp3.secret.as_str(), "FRESH");
-        assert_eq!(totp3.period, 30);
-    }
-
-    /// 类型化草稿空白判定（kind 切换确认门槛）。
-    #[test]
-    fn kind_draft_blank_detection() {
-        let mut draft = EditDraft::blank();
-        assert!(draft.kind_draft_is_blank());
-        draft.totp = "key".to_owned(); // 基础字段不算类型化草稿数据。
-        assert!(draft.kind_draft_is_blank());
-        if let KindDraft::Login { app_hint } = &mut draft.kind_draft {
-            app_hint.push_str("移动端 App");
-        }
-        assert!(!draft.kind_draft_is_blank());
-        // SSH：key_type 默认值不算数据。
-        let ssh = EditDraft::blank_with(String::new(), keyvault_core::model::ItemKindTag::SshKey);
-        assert!(ssh.kind_draft_is_blank());
     }
 }
+
+// 内联测试整体拆分至独立文件（行数红线；`#[path]` 挂载为
+// `edit::tests`，`use super::*` 语义不变）。
+#[cfg(test)]
+#[path = "edit_tests.rs"]
+mod tests;

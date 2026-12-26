@@ -14,7 +14,7 @@ use crate::app::KeyVaultApp;
 /// 单次展示的最大候选条数。
 const MAX_SUGGESTIONS: usize = 8;
 
-/// 全部支持的过滤前缀及简短中文说明。
+/// 全部支持的过滤前缀及简短中文说明（Wave 10 增 email / field / attachment）。
 const PREFIXES: &[(&str, &str)] = &[
     ("user:", "用户名"),
     ("site:", "网址/域名"),
@@ -25,6 +25,9 @@ const PREFIXES: &[(&str, &str)] = &[
     ("folder:", "文件夹"),
     ("account:", "账户"),
     ("type:", "类型"),
+    ("email:", "邮箱"),
+    ("field:", "自定义字段"),
+    ("attachment:", "附件名"),
     ("has:", "包含属性"),
     ("is:", "状态"),
 ];
@@ -47,8 +50,13 @@ const HAS_VALUES: &[(&str, &str)] = &[
     ("attachment", "附件"),
 ];
 
-/// `is:` 预设候选值。
-const IS_VALUES: &[(&str, &str)] = &[("fav", "收藏"), ("trash", "回收站")];
+/// `is:` 预设候选值（Wave 10 增 archived / reprompt）。
+const IS_VALUES: &[(&str, &str)] = &[
+    ("fav", "收藏"),
+    ("trash", "回收站"),
+    ("archived", "归档"),
+    ("reprompt", "主密码重验"),
+];
 
 /// 一条补全候选。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +240,37 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
                 }
                 push_dynamic(&mut out, prefix_raw, set, "站点");
             }
+            "field:" | "field_name:" => {
+                let mut set = BTreeSet::new();
+                for item in vault.items.iter().filter(|i| !i.deleted) {
+                    for f in &item.fields {
+                        if !f.label.is_empty() && contains_ci(&f.label, &partial) {
+                            set.insert(f.label.as_str());
+                        }
+                    }
+                }
+                push_dynamic(&mut out, prefix_raw, set, "字段名");
+            }
+            "attachment:" | "file:" => {
+                let mut set = BTreeSet::new();
+                for item in vault.items.iter().filter(|i| !i.deleted) {
+                    for a in &item.attachments {
+                        if !a.name.is_empty() && contains_ci(&a.name, &partial) {
+                            set.insert(a.name.as_str());
+                        }
+                    }
+                }
+                push_dynamic(&mut out, prefix_raw, set, "附件");
+            }
+            "email:" => {
+                let mut set = BTreeSet::new();
+                for item in vault.items.iter().filter(|i| !i.deleted) {
+                    if item.username.contains('@') && contains_ci(&item.username, &partial) {
+                        set.insert(item.username.as_str());
+                    }
+                }
+                push_dynamic(&mut out, prefix_raw, set, "邮箱");
+            }
             _ => {}
         }
     } else {
@@ -388,6 +427,23 @@ mod tests {
         );
         assert_eq!(format_value("folder:", "VIP \"Prod\""), "folder:\"VIP \\\"Prod\\\"\"");
         assert_eq!(active_token("is:fav folder:\"My Work\" "), None);
+    }
+
+    /// Wave 10：新限定词的前缀 / 值补全。
+    #[test]
+    fn wave10_limiters_complete() {
+        let vault = crate::demo::demo_vault();
+        // 前缀补全覆盖 email / field / attachment。
+        assert_eq!(suggestions(&vault, "em")[0].token, "email:");
+        assert_eq!(suggestions(&vault, "fie")[0].token, "field:");
+        assert_eq!(suggestions(&vault, "att")[0].token, "attachment:");
+        // is: 新值（归档 / 主密码重验）。
+        let arch = suggestions(&vault, "is:arch");
+        assert_eq!(arch.len(), 1);
+        assert_eq!(arch[0].token, "is:archived");
+        let rep = suggestions(&vault, "is:rep");
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].token, "is:reprompt");
     }
 
     #[test]

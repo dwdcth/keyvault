@@ -46,7 +46,7 @@ zxcvbn = "3.1.2"
 # NOTE(2026-12-24 core 实现者): ssh-key 0.7.1 的 default features 不含 `ed25519`，
 # 不开此 feature 时 `PrivateKey::random(rng, Algorithm::Ed25519)` 会在运行时返回
 # AlgorithmUnknown（lib.rs 契约的 generate_ed25519_keypair 无法工作）。同版本不变，仅开启 feature。
-ssh-key = { version = "0.7.1", features = ["ed25519"] }
+ssh-key = { version = "0.7.1", features = ["ed25519", "p256", "rsa"] }
 passwords = "3.1.19"
 diceware_wordlists = "1.2.3"
 url = "2.5.9"

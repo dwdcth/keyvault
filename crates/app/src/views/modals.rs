@@ -11,7 +11,7 @@ use keyvault_core::model::{Account, AccountKind, ItemKindTag, Vault};
 
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::bus::AppMsg;
-use crate::edit::{AddAccountKind, EditDraft, KindDraft};
+use crate::edit::{AddAccountKind, EditDraft};
 use crate::platform;
 
 /// 弹窗总入口：解锁态每帧由 `App::ui`（app_run.rs）无条件调用。
@@ -57,6 +57,10 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // modals_kdbx：.kdbx4 导出弹窗 + 加密备份弹窗（Wave 8 迁入）。
     super::modals_kdbx::render(app, ui);
     super::modals_account_edit::render(app, ui);
+    // Wave 10 Track B：主密码重验 / 文件夹管理 / 过滤方案弹窗。
+    super::modals_reprompt::render(app, ui);
+    super::modals_folders::render(app, ui);
+    super::modals_presets::render(app, ui);
 
     // ===== 遮罩 / Esc 关闭后的状态清理（须在声明之后询问）=====
     if ui.dialog_dismissed("add_account") {
@@ -69,7 +73,8 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 // ===== 1. 条目编辑 / 新建弹窗 =====
 
-/// 条目编辑弹窗（key = "edit_item"）：类型 segmented + 基本字段 + 类型化字段 + 保存校验。
+/// 条目编辑弹窗（key = "edit_item"）：类型 flow 芯片条（P1-11 替换
+/// segmented）+ 基本字段 + 类型化字段 + 保存校验。
 fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let title = if app.edit_draft.editing_id.is_some() {
         "编辑条目"
@@ -77,20 +82,47 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         "新建条目"
     };
     ui.dialog("edit_item").title(title).children(|ui| {
-        // 类型切换：changed 时按需重置类型化草稿（Wave 8：有数据先确认）。
+        // 类型切换：P1-11 视觉修复——10 类 `ui.segmented` 单行排放，在
+        // 512px 弹窗宽度内溢出裁切末尾的「GPG」；改为可换行 flow 芯片条
+        //（选中 primary / 未选 outline，同「添加账户」三枚胶囊的既有形态）。
         let tag_before = app.edit_draft.kind_tag;
-        let kind_changed = ui
-            .segmented(&mut app.edit_draft.kind_tag)
-            .children(|group| {
-                group.item(ItemKindTag::Login, "登录");
-                group.item(ItemKindTag::Card, "支付卡");
-                group.item(ItemKindTag::Identity, "身份");
-                group.item(ItemKindTag::Note, "笔记");
-                group.item(ItemKindTag::SshKey, "SSH 密钥");
-                group.item(ItemKindTag::Env, "环境变量");
-            });
+        let mut picked_kind: Option<ItemKindTag> = None;
+        ui.flow().gap(4).children(|ui| {
+            for kind in [
+                ItemKindTag::Login,
+                ItemKindTag::Card,
+                ItemKindTag::Identity,
+                ItemKindTag::Note,
+                ItemKindTag::SshKey,
+                ItemKindTag::Env,
+                // Wave 10 新类型（P1-5：真实可编辑）。
+                ItemKindTag::BankAccount,
+                ItemKindTag::DriversLicense,
+                ItemKindTag::Passport,
+                ItemKindTag::GpgKey,
+            ] {
+                let label = kind.label();
+                let active = app.edit_draft.kind_tag == kind;
+                ui.key(label, |ui| {
+                    let chip = if active {
+                        ui.button(label).primary().small()
+                    } else {
+                        ui.button(label).outline().small()
+                    };
+                    if chip.clicked() && !active {
+                        picked_kind = Some(kind);
+                    }
+                });
+            }
+        });
+        let kind_changed = picked_kind.is_some();
+        if let Some(next) = picked_kind {
+            app.edit_draft.kind_tag = next;
+        }
         if kind_changed {
             if app.edit_draft.kind_draft_is_blank() {
+                let target_kind = app.edit_draft.kind_tag;
+                leave_login_cleanup(app, tag_before, target_kind);
                 app.edit_draft.kind_draft = EditDraft::blank_with(
                     app.edit_draft.account_id.clone(),
                     app.edit_draft.kind_tag,
@@ -117,6 +149,10 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 confirm_switch = ui.button("确认切换").danger().small().clicked();
             });
             if confirm_switch {
+                // P1-11：确认切换离开登录类型时同样清理隐藏凭据草稿
+                //（此刻 `kind_tag` 仍是旧类型，即切换前的真实起点）。
+                let switch_from = app.edit_draft.kind_tag;
+                leave_login_cleanup(app, switch_from, target);
                 app.edit_draft.kind_tag = target;
                 app.edit_draft.kind_draft = EditDraft::blank_with(
                     app.edit_draft.account_id.clone(),
@@ -177,14 +213,6 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .submitted();
                 });
             }
-            field(ui, "URL", |ui| {
-                submitted |= ui
-                    .text_input(&mut app.edit_draft.url)
-                    .placeholder("https://")
-                    .w_fill()
-                    .response()
-                    .submitted();
-            });
             field(ui, "TOTP 密钥", |ui| {
                 submitted |= ui
                     .text_input(&mut app.edit_draft.totp)
@@ -203,6 +231,8 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .response()
                 .submitted();
         });
+        // 标签建议芯片（P2-21：复用库内已有标签）。
+        super::modals_fields::render_tag_suggest(app, ui);
         label_row(ui, "备注", |ui| {
             ui.textarea(&mut app.edit_draft.notes)
                 .placeholder("备注（Markdown）")
@@ -217,121 +247,19 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
             ui.switch(&mut app.edit_draft.favorite, "加入收藏夹").changed();
         });
+        // 文件夹 / 过期日期 / 主密码重验（P1-6 / P1-3）。
+        super::modals_fields::render_meta_rows(app, ui, &mut submitted);
 
-        // 类型化字段（按 kind_draft 形态绑定各 String 字段）。
-        match &mut app.edit_draft.kind_draft {
-            KindDraft::Login { app_hint } => {
-                field(ui, "应用提示", |ui| {
-                    submitted |= ui
-                        .text_input(app_hint)
-                        .placeholder("登录页备注")
-                        .w_fill()
-                        .response()
-                        .submitted();
-                });
-            }
-            KindDraft::Card { cardholder, number, brand, expiry_month, expiry_year, cvv } => {
-                field(ui, "持卡人", |ui| {
-                    submitted |= ui.text_input(cardholder).w_fill().response().submitted();
-                });
-                field(ui, "卡号", |ui| {
-                    submitted |= ui
-                        .text_input(number)
-                        .password()
-                        .revealable()
-                        .w_fill()
-                        .mono()
-                        .response()
-                        .submitted();
-                });
-                field(ui, "卡组织", |ui| {
-                    submitted |= ui
-                        .text_input(brand)
-                        .placeholder("Visa / 万事达 / 招商银行")
-                        .w_fill()
-                        .response()
-                        .submitted();
-                });
-                field(ui, "有效期月", |ui| {
-                    submitted |= ui
-                        .text_input(expiry_month)
-                        .placeholder("MM")
-                        .w_fill()
-                        .mono()
-                        .response()
-                        .submitted();
-                });
-                field(ui, "有效期年", |ui| {
-                    submitted |= ui
-                        .text_input(expiry_year)
-                        .placeholder("YYYY")
-                        .w_fill()
-                        .mono()
-                        .response()
-                        .submitted();
-                });
-                field(ui, "安全码", |ui| {
-                    submitted |= ui
-                        .text_input(cvv)
-                        .password()
-                        .revealable()
-                        .w_fill()
-                        .mono()
-                        .response()
-                        .submitted();
-                });
-            }
-            KindDraft::Identity { full_name, email, phone, address, document } => {
-                field(ui, "全名", |ui| {
-                    submitted |= ui.text_input(full_name).w_fill().response().submitted();
-                });
-                field(ui, "邮箱", |ui| {
-                    submitted |= ui.text_input(email).w_fill().response().submitted();
-                });
-                field(ui, "电话", |ui| {
-                    submitted |= ui.text_input(phone).w_fill().response().submitted();
-                });
-                label_row(ui, "通讯地址", |ui| {
-                    submitted |= ui.text_input(address).w_fill().response().submitted();
-                });
-                field(ui, "证件号", |ui| {
-                    submitted |= ui.text_input(document).w_fill().response().submitted();
-                });
-            }
-            KindDraft::Note => {}
-            KindDraft::SshKey { public_key, private_key, key_type, fingerprint, comment } => {
-                field(ui, "公钥", |ui| {
-                    submitted |= ui.text_input(public_key).w_fill().mono().response().submitted();
-                });
-                // 私钥走多行 textarea（Wave 8：OpenSSH PEM 天然多行，
-                // 单行 password 输入框无法正确承载 / 编辑）。
-                label_row(ui, "私钥", |ui| {
-                    ui.textarea(private_key)
-                        .placeholder("-----BEGIN OPENSSH PRIVATE KEY-----")
-                        .h(140)
-                        .w_fill()
-                        .mono();
-                });
-                field(ui, "算法", |ui| {
-                    submitted |= ui.text_input(key_type).w_fill().mono().response().submitted();
-                });
-                field(ui, "指纹", |ui| {
-                    submitted |= ui.text_input(fingerprint).w_fill().mono().response().submitted();
-                });
-                field(ui, "注释", |ui| {
-                    submitted |= ui.text_input(comment).w_fill().response().submitted();
-                });
-            }
-            KindDraft::Env { vars } => {
-                label_row(ui, "变量", |ui| {
-                    ui.textarea(vars)
-                        .placeholder("KEY=VALUE 每行一条")
-                        .h(120)
-                        .w_fill()
-                        .mono();
-                });
-            }
+        // 类型化字段（P1-5：数据驱动表单，见 modals_fields）。
+        super::modals_fields::render_kind_fields(app, ui, &mut submitted);
+        // Wave 10 Track E：Auto-Type 序列行（自定义字段草稿）。
+        crate::autotype_ui::render_edit_row(app, ui);
+        // 多 URL + 逐 URL 匹配模式（P1-1，登录类）。
+        if show_secret {
+            super::modals_fields::render_url_rows(app, ui, &mut submitted);
         }
+        // 自定义字段可重复行（P0-3）。
+        super::modals_fields::render_field_rows(app, ui, &mut submitted);
 
         // 底部按钮：取消 / 保存。
         let mut cancel = false;
@@ -352,10 +280,14 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 && !app.edit_draft.password.is_empty()
                 && (app.edit_draft.password_confirm.is_empty()
                     || app.edit_draft.password != app.edit_draft.password_confirm);
+            let expires_bad = !app.edit_draft.expires.trim().is_empty()
+                && crate::edit::parse_expiry(&app.edit_draft.expires).is_none();
             if name_empty {
                 app.push_toast(ToastTone::Warning, "请填写名称", "名称不能为空");
             } else if pw_mismatch {
                 app.push_toast(ToastTone::Warning, "密码不一致", "请完整填写确认密码且两次输入相同");
+            } else if expires_bad {
+                app.push_toast(ToastTone::Warning, "过期日期格式错误", "请按 YYYY-MM-DD 填写（如 2030-12-31）");
             } else {
                 match app.commit_edit() {
                     Ok(()) => {
@@ -616,10 +548,13 @@ fn create_account(app: &mut KeyVaultApp) {
                 let account_id = id.clone();
                 let epoch = app.lock_epoch;
                 bus.spawn(move |bus| {
-                    let result = keyvault_core::kdbx::import_kdbx(
+                    let result = keyvault_core::kdbx::import_kdbx_ex(
                         std::path::Path::new(&path),
                         Some(password.as_str()),
+                        None,
+                        None,
                     )
+                    .map(|imp| (imp.label, imp.items, imp.folders))
                     .map_err(|e| e.to_string());
                     bus.send(AppMsg::KdbxImportDone {
                         epoch,
@@ -735,6 +670,35 @@ fn hotkey_row(ui: &mut Ui<'_>, label: &str, display: &str, registered: bool) {
 
 // ===== 共享小部件 =====
 
+/// 类型切换真正提交时调用：离开登录类型 → 清理隐藏的登录凭据草稿
+/// （P1-11：口令明文不得残留在已不可见的字段里随条目静默保存）。
+fn leave_login_cleanup(app: &mut KeyVaultApp, from: ItemKindTag, to: ItemKindTag) {
+    if from == ItemKindTag::Login && to != ItemKindTag::Login {
+        clear_login_secret_draft(app);
+    }
+}
+
+/// 清理登录凭据草稿（密码 / 确认 / TOTP），带**存量保护**：
+///
+/// - 新建条目（无 `editing_id`）：三个字段全部清空（纯用户输入，弃即弃）；
+/// - 编辑已有条目且草稿口令与存量**一致**：口令**保留**——`merge_into` 按
+///   「不同才覆写」合并，清了等值口令反而会把存量密码抹成空串并压入历史；
+/// - 编辑已有条目且草稿口令已被改过：清空 = 放弃未保存的改密（存量不动）；
+/// - 确认框与 TOTP 恒清空：前者纯 scratch，后者「清空 = 保留既有配置」。
+fn clear_login_secret_draft(app: &mut KeyVaultApp) {
+    let stored_same = app
+        .edit_draft
+        .editing_id
+        .as_deref()
+        .and_then(|id| app.item(Some(id)))
+        .is_some_and(|it| it.password.as_str() == app.edit_draft.password);
+    if !stored_same {
+        app.edit_draft.password.clear();
+    }
+    app.edit_draft.password_confirm.clear();
+    app.edit_draft.totp.clear();
+}
+
 /// 单行字段：固定宽 96 标签列 + 填充控件区（`modals_sync` 同构复用）。
 pub(crate) fn field(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -746,11 +710,72 @@ pub(crate) fn field(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'
 }
 
 /// 顶部对齐的字段行（textarea 等多行控件用）。
-fn label_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
+pub(crate) fn label_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().gap(8).items_start().children(|ui| {
         ui.container(Style::row().w(96).items_center()).children(|ui| {
             ui.text(label).text_sm().muted();
         });
         ui.column().w_fill().children(|ui| control(ui));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P1-11 回归：离开登录类型时清理隐藏凭据草稿的存量保护规则。
+    #[test]
+    fn leaving_login_clears_secret_draft_without_wiping_stored() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let item_id = app
+            .vault
+            .as_ref()
+            .expect("演示库")
+            .items
+            .iter()
+            .find(|i| !i.password.as_str().is_empty())
+            .map(|i| i.id.clone())
+            .expect("演示库含带密码条目");
+        let stored_pw = app.item(Some(&item_id)).unwrap().password.as_str().to_owned();
+
+        // ① 编辑已有条目、草稿口令与存量一致 → 保留（清了会被 merge_into 抹空）。
+        app.open_edit(Some(&item_id));
+        assert_eq!(app.edit_draft.password, stored_pw, "open_edit 预填存量口令");
+        clear_login_secret_draft(&mut app);
+        assert_eq!(app.edit_draft.password, stored_pw, "等值口令必须保留");
+        assert!(app.edit_draft.password_confirm.is_empty());
+        assert!(app.edit_draft.totp.is_empty(), "TOTP 清空 = 保留既有配置");
+
+        // ② 编辑已有条目、口令已改 → 清空（放弃未保存的改密，存量不动）。
+        app.open_edit(Some(&item_id));
+        app.edit_draft.password = "typed-new-pw".to_owned();
+        clear_login_secret_draft(&mut app);
+        assert!(app.edit_draft.password.is_empty());
+        assert_eq!(
+            app.item(Some(&item_id)).unwrap().password.as_str(),
+            stored_pw,
+            "存量口令不受草稿清理影响"
+        );
+
+        // ③ 新建条目（无 editing_id）→ 全部清空。
+        app.open_edit(None);
+        app.edit_draft.password = "brand-new".to_owned();
+        app.edit_draft.password_confirm = "brand-new".to_owned();
+        app.edit_draft.totp = "JBSWY3DPEHPK3PXP".to_owned();
+        clear_login_secret_draft(&mut app);
+        assert!(app.edit_draft.password.is_empty());
+        assert!(app.edit_draft.password_confirm.is_empty());
+        assert!(app.edit_draft.totp.is_empty());
+
+        // ④ leave_login_cleanup 只在「登录 → 非登录」方向生效。
+        app.open_edit(None);
+        app.edit_draft.kind_tag = ItemKindTag::Login;
+        app.edit_draft.password = "x".to_owned();
+        leave_login_cleanup(&mut app, ItemKindTag::Note, ItemKindTag::Login);
+        assert_eq!(app.edit_draft.password, "x", "进入登录类型不清理");
+        leave_login_cleanup(&mut app, ItemKindTag::Login, ItemKindTag::Login);
+        assert_eq!(app.edit_draft.password, "x", "同类型不清理");
+        leave_login_cleanup(&mut app, ItemKindTag::Login, ItemKindTag::Note);
+        assert!(app.edit_draft.password.is_empty(), "离开登录才清理");
+    }
 }

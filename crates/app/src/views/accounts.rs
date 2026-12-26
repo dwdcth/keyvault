@@ -2,20 +2,24 @@
 //!
 //! 交互纪律：循环控件 `ui.key(账户ID)` 包裹、操作经 `pending_*` 收集后统一派发；
 //! 删除账户会连同其名下条目一并移除并清理悬空选中。
-
-use std::collections::HashSet;
+//!
+//! Wave 10 审查拆分：同步 / 推送机制（批次收集、手动 / 自动派发、
+//! 登录与推送 worker）移居 `accounts_sync.rs`；下方 `pub use` 再导出
+//! 维持 `bw_auto_sync.rs` / `app_run.rs` / `modals_sync.rs` 的既有路径。
 
 use cpui::{Color, IconName, Style, Ui};
-use keyvault_core::bitwarden::{BitwardenClient, dirty_items};
-use keyvault_core::model::{Account, AccountKind, Vault, VaultItem};
+use keyvault_core::model::{Account, AccountKind};
 
-use crate::app::{KeyVaultApp, ToastTone};
-use crate::bus::{AppMsg, SyncOutcome, UiBus};
+use crate::app::KeyVaultApp;
 use crate::theme::{card_style, empty_state, fmt_rel_time};
 
-/// 账户类型标签（用于同步按钮的按类型文案派发）。
+// 拆分兼容层：外部调用点零改动（见模块文档）。
+pub use super::accounts_sync::{start_auto_push_if_ready, start_sync_worker};
+pub(crate) use super::accounts_sync::matches_passkey;
+
+/// 账户类型标签（用于同步按钮的按类型文案派发；`accounts_sync` 派发共用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardKind {
+pub(super) enum CardKind {
     /// 本地保险库。
     Local,
     /// Bitwarden / Vaultwarden。
@@ -193,8 +197,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         }
     }
-    dispatch_sync(app, pending_sync);
-    dispatch_push(app, pending_push);
+    // 同步 / 推送派发在 `accounts_sync`（行数红线拆分）。
+    super::accounts_sync::dispatch_sync(app, pending_sync);
+    super::accounts_sync::dispatch_push(app, pending_push);
     dispatch_lock(app, pending_lock);
     dispatch_delete(app, pending_delete);
     // KeePass 账户「导出 .kdbx4」：转 modals_kdbx 弹窗收集路径与口令。
@@ -203,222 +208,6 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn is_account_locked(app: &KeyVaultApp, id: &str) -> bool {
-    app.vault
-        .as_ref()
-        .and_then(|v| v.accounts.iter().find(|a| a.id == id))
-        .is_some_and(|a| a.locked)
-}
-
-pub(crate) fn matches_passkey(
-    item: &VaultItem,
-    passkeys: &[keyvault_core::passkeys::PasskeyCredential],
-) -> bool {
-    matches!(item.kind, keyvault_core::model::ItemKind::Login(_))
-        && item.urls.iter().any(|url| {
-            passkeys
-                .iter()
-                .any(|pk| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
-        })
-}
-
-/// 收集某 Bitwarden 账户待推送的安全条目批（手动与双向自动推送共用）。
-///
-/// 跳过 `item.deleted`、`skip_item_ids`、关联 Passkey 的登录条目，以及
-/// 未映射的 `SshKey`/`Env`/`Card`/`Identity`。
-pub fn collect_push_batch(
-    vault: &Vault,
-    account_id: &str,
-    skip_item_ids: &HashSet<String>,
-) -> (Vec<(VaultItem, String)>, Vec<VaultItem>, usize, usize) {
-    let mut skipped_unsupported = 0_usize;
-    let mut skipped_passkey = 0_usize;
-    let mut dirty = Vec::new();
-    for item in dirty_items(vault, account_id) {
-        if item.deleted || skip_item_ids.contains(&item.id) {
-            continue;
-        }
-        if matches_passkey(&item, &vault.passkeys) {
-            skipped_passkey += 1;
-            continue;
-        }
-        let cipher_id = vault
-            .sync_state
-            .mappings
-            .get(&item.id)
-            .map(|mapping| mapping.cipher_id.clone())
-            .unwrap_or_default();
-        dirty.push((item, cipher_id));
-    }
-    let mut unmapped = Vec::new();
-    for item in &vault.items {
-        if item.account_id != account_id
-            || item.deleted
-            || skip_item_ids.contains(&item.id)
-            || vault.sync_state.mappings.contains_key(&item.id)
-        {
-            continue;
-        }
-        if matches!(
-            item.kind,
-            keyvault_core::model::ItemKind::SshKey(_)
-                | keyvault_core::model::ItemKind::Env(_)
-                | keyvault_core::model::ItemKind::Card(_)
-                | keyvault_core::model::ItemKind::Identity(_)
-        ) {
-            skipped_unsupported += 1;
-            continue;
-        }
-        if matches_passkey(item, &vault.passkeys) {
-            skipped_passkey += 1;
-            continue;
-        }
-        unmapped.push(item.clone());
-    }
-    (dirty, unmapped, skipped_unsupported, skipped_passkey)
-}
-
-/// 若会话匹配且空闲，为指定 Bitwarden 账户发起无冲突后台推送。
-///
-/// 跳过 `app.sync_conflicts.queue` 中的全部冲突条目；启动成功返回 `true`。
-pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool {
-    if app.sync_busy || is_account_locked(app, account_id) {
-        return false;
-    }
-    if app.bw_session_account.as_deref() != Some(account_id) {
-        return false;
-    }
-    let (Some(bus), Some(client), Some(vault)) = (
-        app.bus.clone(),
-        app.bw_session.clone(),
-        app.vault.as_ref(),
-    ) else {
-        return false;
-    };
-    let skip_ids: HashSet<String> = app
-        .sync_conflicts
-        .queue
-        .iter()
-        .map(|pair| pair.local.id.clone())
-        .collect();
-    let (dirty, unmapped, _, _) = collect_push_batch(vault, account_id, &skip_ids);
-    if dirty.is_empty() && unmapped.is_empty() {
-        return false;
-    }
-    crate::bw_auto_sync::clear_push_due(account_id);
-    app.sync_busy = true;
-    start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
-    true
-}
-
-/// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
-/// 消费 `bw_sync_target`）；Kdbx 提示写回能力；Local 实时保存无需同步。
-/// Wave 8：同步进行中（`sync_busy`）一律拒绝并提示。
-fn dispatch_sync(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
-    for (id, kind) in pending {
-        if is_account_locked(app, &id) {
-            app.push_toast(ToastTone::Warning, "账户已锁定", "请先解锁该账户后再执行同步");
-            continue;
-        }
-        if app.sync_busy {
-            app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
-            continue;
-        }
-        match kind {
-            CardKind::Bitwarden => {
-                // 打开同步口令弹窗（登录 + 拉取云端后建立会话）。
-                app.bw_sync_target = Some(id);
-            }
-            CardKind::Kdbx => app.push_toast(
-                ToastTone::Info,
-                "KDBX 账户",
-                ".kdbx 条目已全量导入本地保险库（写回引擎在 core 层就绪）",
-            ),
-            CardKind::Local => app.push_toast(
-                ToastTone::Info,
-                "本地账户",
-                "本地保险库实时保存，无需手动同步",
-            ),
-        }
-    }
-}
-
-/// 推送按钮：已有**该账户**的登录会话 → 直接推送；否则打开口令弹窗
-/// （登录并拉取云端后即可推送本地修改）。Wave 8：`sync_busy` 门控。
-fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKind)>) {
-    for (id, kind) in pending {
-        if kind != CardKind::Bitwarden {
-            continue;
-        }
-        if is_account_locked(app, &id) {
-            app.push_toast(ToastTone::Warning, "账户已锁定", "请先解锁该账户后再执行推送");
-            continue;
-        }
-        if app.sync_busy {
-            app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
-            continue;
-        }
-        let session_ready =
-            app.bw_session.is_some() && app.bw_session_account.as_deref() == Some(id.as_str());
-        if !session_ready {
-            app.push_toast(
-                ToastTone::Info,
-                "需要先登录同步",
-                "将打开主密码弹窗：登录并拉取云端后即可推送本地修改",
-            );
-            app.bw_sync_target = Some(id);
-            continue;
-        }
-        let Some(bus) = app.bus.clone() else { continue };
-        let Some(client) = app.bw_session.clone() else { continue };
-        let skip_ids: HashSet<String> = app
-            .sync_conflicts
-            .queue
-            .iter()
-            .map(|pair| pair.local.id.clone())
-            .collect();
-        let (dirty, unmapped, skipped_unsupported, skipped_passkey) = app
-            .vault
-            .as_ref()
-            .map(|vault| collect_push_batch(vault, &id, &skip_ids))
-            .unwrap_or_default();
-        if skipped_unsupported > 0 || skipped_passkey > 0 {
-            let mut reasons = Vec::new();
-            if skipped_unsupported > 0 {
-                reasons.push(format!(
-                    "{skipped_unsupported} 条暂不支持的类型（SSH/环境变量/支付卡/身份）"
-                ));
-            }
-            if skipped_passkey > 0 {
-                reasons.push(format!(
-                    "{skipped_passkey} 条关联 Passkey 的登录条目（防覆盖远端凭据）"
-                ));
-            }
-            app.push_toast(
-                ToastTone::Warning,
-                "已跳过部分条目",
-                format!("推送跳过 {}", reasons.join("、")),
-            );
-        }
-        if dirty.is_empty() && unmapped.is_empty() {
-            if skipped_unsupported == 0 && skipped_passkey == 0 {
-                if !skip_ids.is_empty() {
-                    app.push_toast(
-                        ToastTone::Warning,
-                        "请先处理同步冲突",
-                        "待推送条目均处于冲突队列中，解决后再推送",
-                    );
-                } else {
-                    app.toast_ok("无需推送", "没有待推送的本地修改");
-                }
-            }
-            continue;
-        }
-        crate::bw_auto_sync::clear_push_due(&id);
-        app.sync_busy = true;
-        start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
-    }
-}
 /// 锁定 / 解锁切换 + 托盘刷新 + 落盘。
 fn dispatch_lock(app: &mut KeyVaultApp, pending: Vec<String>) {
     for id in pending {
@@ -611,7 +400,7 @@ fn render_card(
                 let sync_tip = match card.kind {
                     CardKind::Local => "本地账户实时保存",
                     CardKind::Bitwarden => "从 Bitwarden 云端拉取同步",
-                    CardKind::Kdbx => "KeePass 账户（导出请点下载按钮）",
+                    CardKind::Kdbx => "同步 KeePass 文件（拉取外部变更并写回）",
                 };
                 if ui
                     .button("")
@@ -680,90 +469,4 @@ fn render_card(
             });
         });
     });
-}
-
-// ===== 云端 worker（后台线程 → UiBus 回报；UI 线程零阻塞） =====
-
-/// 同步 worker：prelogin → 密码登录 → 拉取解密 → `BitwardenSyncDone` 回报。
-///
-/// 无 2FA UI：服务器要求两步验证时以错误文本回报（回调传 `None`）；
-/// `modals_sync::render_bw_sync` 确认后调用。
-#[allow(clippy::too_many_arguments)]
-pub fn start_sync_worker(
-    bus: &UiBus,
-    epoch: u64,
-    account_id: String,
-    server_url: String,
-    email: String,
-    password: String,
-    pending_prefs: Option<keyvault_core::model::SyncAccountPrefs>,
-    is_auto: bool,
-) {
-    let expected_endpoint = (server_url.clone(), email.clone());
-    bus.spawn(move |bus| {
-        let result = Box::new(sync_worker_body(&server_url, &email, &password));
-        bus.send(AppMsg::BitwardenSyncDone {
-            epoch,
-            account_id,
-            expected_endpoint,
-            pending_prefs,
-            is_auto,
-            result,
-        });
-    });
-}
-
-/// 同步 worker 主体（错误文本统一带中文上下文）。
-fn sync_worker_body(server_url: &str, email: &str, password: &str) -> Result<SyncOutcome, String> {
-    let mut client = BitwardenClient::new(server_url)
-        .map_err(|e| format!("Bitwarden 客户端构建失败: {e}"))?;
-    let kdf = client
-        .prelogin(email)
-        .map_err(|e| format!("获取登录参数失败: {e}"))?;
-    client
-        .login_with_password(email, password, &kdf, None)
-        .map_err(|e| format!("Bitwarden 登录失败: {e}"))?;
-    let sync = client.sync().map_err(|e| format!("拉取云端数据失败: {e}"))?;
-    Ok(SyncOutcome { client, sync })
-}
-
-/// 推送 worker：已映射脏条目 `update_cipher` + 未映射条目 `create_cipher`
-/// → acks（`BitwardenPushDone`；映射推进由 UI 层 `set_mapping` 完成）。
-fn start_push_worker(
-    bus: &UiBus,
-    epoch: u64,
-    client: BitwardenClient,
-    dirty: Vec<(VaultItem, String)>,
-    unmapped: Vec<VaultItem>,
-) {
-    bus.spawn(move |bus| {
-        let result = push_worker_body(&client, dirty, unmapped);
-        bus.send(AppMsg::BitwardenPushDone { epoch, result });
-    });
-}
-
-/// 推送 worker 主体：逐条更新 / 创建；任一失败**不回滚已成功条目**——
-/// Wave 8：`Err` 载荷携带已确认的部分 ack（UI 层照样 `set_mapping` 落盘，
-/// 重推幂等，丢弃会造成映射漂移），成功则整体 `Ok(acks)`。
-fn push_worker_body(
-    client: &BitwardenClient,
-    dirty: Vec<(VaultItem, String)>,
-    unmapped: Vec<VaultItem>,
-) -> Result<crate::bus::PushAcks, (crate::bus::PushAcks, String)> {
-    let mut acks = Vec::new();
-    // 已映射脏条目 → PUT 更新（cipher UUID 已在映射中）。
-    for (item, cipher_id) in dirty {
-        if let Err(e) = client.update_cipher(&cipher_id, &item) {
-            return Err((acks, format!("更新条目「{}」失败: {e}", item.name)));
-        }
-        acks.push((item.id, cipher_id));
-    }
-    // 未映射条目 → POST 创建（新 cipher UUID 回填映射）。
-    for item in unmapped {
-        match client.create_cipher(&item) {
-            Ok(cipher_id) => acks.push((item.id, cipher_id)),
-            Err(e) => return Err((acks, format!("创建条目「{}」失败: {e}", item.name))),
-        }
-    }
-    Ok(acks)
 }

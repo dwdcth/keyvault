@@ -68,6 +68,32 @@ impl MatchMode {
             Self::Never => "never",
         }
     }
+
+    /// Bitwarden `UriMatchType` 数码解析（Wave 10 Track B P1-1；
+    /// `0=Domain 1=Host 2=StartsWith 3=Exact 4=Regex 5=Never`；未知 → `None`）。
+    pub const fn from_bw_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::BaseDomain),
+            1 => Some(Self::Host),
+            2 => Some(Self::StartsWith),
+            3 => Some(Self::Exact),
+            4 => Some(Self::Regex),
+            5 => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// 对应的 Bitwarden 数码（[`Self::from_bw_code`] 的逆映射）。
+    pub const fn bw_code(self) -> u8 {
+        match self {
+            Self::BaseDomain => 0,
+            Self::Host => 1,
+            Self::StartsWith => 2,
+            Self::Exact => 3,
+            Self::Regex => 4,
+            Self::Never => 5,
+        }
+    }
 }
 
 /// 读条目匹配模式（`url-match-mode` 字段；缺省 / 未知值 → `BaseDomain`）。
@@ -77,6 +103,159 @@ pub fn item_match_mode(item: &VaultItem) -> MatchMode {
         .find(|f| f.label == MODE_FIELD)
         .and_then(|f| MatchMode::parse(f.value.as_str()))
         .unwrap_or_default()
+}
+
+/// 比较 / 索引用 host 规范形（P1-10）：trim + 小写 + 剥 FQDN 绝对形式
+/// 尾点（`https://evil.com.` 与 `https://evil.com` 同一站点，尾点不剥会
+/// 绕过黑名单与域名匹配）。
+fn canonical_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// 主机名归一（等价域名比较用）：小写 + 去掉 `www.` 前缀 + 剥尾点。
+fn normalize_host(host: &str) -> String {
+    let canon = canonical_host(host);
+    canon
+        .strip_prefix("www.")
+        .unwrap_or(&canon)
+        .to_owned()
+}
+
+/// 等价域名判定（Wave 10 Track B P1-1）：两 host 归一后相等，或同属
+/// `equivalent_domains` 中某一组（组内域名互为等价站点）。
+///
+/// 组内成员同样做归一比较；空组 / 无法归一的输入不命中。
+pub fn equivalent_host_hit(host_a: &str, host_b: &str, groups: &[Vec<String>]) -> bool {
+    let a = normalize_host(host_a);
+    let b = normalize_host(host_b);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    groups.iter().any(|group| {
+        let hits_a = group.iter().any(|m| normalize_host(m) == a);
+        let hits_b = group.iter().any(|m| normalize_host(m) == b);
+        hits_a && hits_b
+    })
+}
+
+/// 带等价域名的模式匹配（Wave 10）：`BaseDomain` / `Host` 在原语义之上，
+/// 等价域名组内主机也算命中；其余模式与 [`matches_with_mode`] 完全一致。
+///
+/// P1-10：`Exact` / `StartsWith` **不再**套用等价域名放宽——精确 / 前缀
+/// 语义下把命中面扩大到整组等价域等于放大凭据暴露面（用户选精确匹配的
+/// 意图就是锁死单一 URL）；`BaseDomain` 的等价命中保留 scheme / 端口校验
+/// 与子域匹配（见 [`base_domain_equivalent`]）。
+pub fn matches_with_mode_domains(
+    mode: MatchMode,
+    item_url: &str,
+    page_url: &str,
+    equivalent_domains: &[Vec<String>],
+) -> bool {
+    if equivalent_domains.is_empty() {
+        return matches_with_mode(mode, item_url, page_url);
+    }
+    match mode {
+        MatchMode::BaseDomain => {
+            base_domain_match(item_url, page_url)
+                || base_domain_equivalent(item_url, page_url, equivalent_domains)
+        }
+        MatchMode::Host => {
+            host_match(item_url, page_url)
+                || host_pair_equivalent(item_url, page_url, equivalent_domains)
+        }
+        _ => matches_with_mode(mode, item_url, page_url),
+    }
+}
+
+/// `BaseDomain` 语义下的等价域名命中（P1-10）：scheme（http/https 等价、
+/// 其余须相等）与端口校验**照旧**，host 相等扩展为「同组等价」，子域匹配
+/// 扩展为「条目 host 所在等价组的任一成员，页面为其子域也命中」
+/// （条目 `example.com`、组含 `example.org` → 页面 `sub.example.org` 命中）。
+fn base_domain_equivalent(
+    item_url: &str,
+    page_url: &str,
+    equivalent_domains: &[Vec<String>],
+) -> bool {
+    let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
+        return false;
+    };
+    // scheme：与 base_domain_match 同规则（http/https 等价，其余须相等）。
+    let both_web =
+        matches!(item.scheme(), "http" | "https") && matches!(page.scheme(), "http" | "https");
+    if !both_web && item.scheme() != page.scheme() {
+        return false;
+    }
+    // 端口：与 base_domain_match 同规则（显式与缺省对齐，不同端口不命中）。
+    if !ports_match(&item, &page) {
+        return false;
+    }
+    let (Some(item_host), Some(page_host)) = (item.host_str(), page.host_str()) else {
+        return false;
+    };
+    // ① host 归一相等或同组等价（等号情形）。
+    if equivalent_host_hit(item_host, page_host, equivalent_domains) {
+        return true;
+    }
+    // ② 子域情形：条目 host 在组内时，组的任一成员（含自身）覆盖其子域。
+    let page_canon = canonical_host(page_host);
+    equivalent_domains.iter().any(|group| {
+        let item_in_group = group
+            .iter()
+            .any(|m| normalize_host(m) == normalize_host(item_host));
+        item_in_group
+            && group.iter().any(|m| {
+                let member = canonical_host(m);
+                page_canon == member || page_canon.ends_with(&format!(".{member}"))
+            })
+    })
+}
+
+/// 解析两 URL 的 host 并做等价域名判定（任一解析失败 → `false`）。
+fn host_pair_equivalent(
+    item_url: &str,
+    page_url: &str,
+    equivalent_domains: &[Vec<String>],
+) -> bool {
+    let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
+        return false;
+    };
+    match (item.host_str(), page.host_str()) {
+        (Some(a), Some(b)) => equivalent_host_hit(a, b, equivalent_domains),
+        _ => false,
+    }
+}
+
+/// 条目 URL 与页面 URL 的统一匹配入口（Wave 10 Track B P1-1）。
+///
+/// 逐 URL 模式解析优先级：`item.uri_match_modes`（BW 数码，见
+/// [`MatchMode::from_bw_code`]）→ 遗留条目级 `url-match-mode` 自定义字段
+/// （[`item_match_mode`]）→ 默认 `BaseDomain`。任一 URL 命中即 `true`。
+pub fn matches_uri(
+    item: &VaultItem,
+    page_url: &str,
+    equivalent_domains: &[Vec<String>],
+) -> bool {
+    let legacy = item_match_mode(item);
+    item.urls.iter().any(|url| {
+        let mode = effective_mode_opt(item, url).unwrap_or(legacy);
+        matches_with_mode_domains(mode, url, page_url, equivalent_domains)
+    })
+}
+
+/// 逐 URL 生效模式（Wave 10 Track 3 P1-9：watchtower / 浏览器桥接共用）：
+/// `uri_match_modes` 按条目 URL 精确键（BW 数码）优先，无逐 URL 模式时
+/// 回退条目级遗留字段 [`item_match_mode`]。
+pub fn effective_mode(item: &VaultItem, url: &str) -> MatchMode {
+    effective_mode_opt(item, url).unwrap_or_else(|| item_match_mode(item))
+}
+
+/// 逐 URL 模式的窄化查找（仅 `uri_match_modes` 命中时返回 `Some`）。
+fn effective_mode_opt(item: &VaultItem, url: &str) -> Option<MatchMode> {
+    item.uri_match_mode(url)
+        .and_then(MatchMode::from_bw_code)
 }
 
 /// 按模式判定条目 URL 与页面 URL 是否命中。
@@ -111,12 +290,12 @@ fn base_domain_match(item_url: &str, page_url: &str) -> bool {
         return false;
     }
 
-    // host（小写比较）。
+    // host（小写 + 剥 FQDN 尾点比较；P1-10）。
     let (Some(item_host), Some(page_host)) = (item.host_str(), page.host_str()) else {
         return false;
     };
-    let item_host = item_host.to_ascii_lowercase();
-    let page_host = page_host.to_ascii_lowercase();
+    let item_host = canonical_host(item_host);
+    let page_host = canonical_host(page_host);
     if page_host != item_host && !page_host.ends_with(&format!(".{item_host}")) {
         return false;
     }
@@ -133,13 +312,13 @@ fn ports_match(item: &Url, page: &Url) -> bool {
     }
 }
 
-/// Host 语义：仅 host 完全相等（小写），scheme / 端口 / 路径全忽略。
+/// Host 语义：仅 host 完全相等（小写 + 剥尾点），scheme / 端口 / 路径全忽略。
 fn host_match(item_url: &str, page_url: &str) -> bool {
     let (Ok(item), Ok(page)) = (Url::parse(item_url), Url::parse(page_url)) else {
         return false;
     };
     match (item.host_str(), page.host_str()) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (Some(a), Some(b)) => canonical_host(a) == canonical_host(b),
         _ => false,
     }
 }
@@ -147,13 +326,15 @@ fn host_match(item_url: &str, page_url: &str) -> bool {
 /// 黑名单判定：`url` 命中 `blocked` 中任一 pattern → `true`。
 ///
 /// 语义见 `lib.rs` 契约（精确相等 / URL host 及子域 / 裸 host 后缀）。
+/// P1-10：host 比较统一剥 FQDN 尾点——`https://evil.com.`（绝对形式）与
+/// `https://evil.com` 同站，尾点不剥会被用于绕过黑名单。
 pub fn is_blocked(blocked: &[String], url: &str) -> bool {
     if blocked.is_empty() || url.is_empty() {
         return false;
     }
     let page_host = Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+        .and_then(|u| u.host_str().map(canonical_host));
     blocked.iter().any(|pattern| {
         if pattern == url {
             return true;
@@ -161,9 +342,9 @@ pub fn is_blocked(blocked: &[String], url: &str) -> bool {
         // pattern 可解析为 URL → 取其 host 比较（页面 host 相等或子域）。
         // pattern 带 scheme 而 url 解析失败 / 无 host → 不命中该条。
         let pattern_host = match Url::parse(pattern) {
-            Ok(p) => p.host_str().map(|h| h.to_ascii_lowercase()),
+            Ok(p) => p.host_str().map(canonical_host),
             // 裸 host（无 scheme）：整串按 host 语义比较（相等或 ".{pattern}" 后缀）。
-            Err(_) => Some(pattern.to_ascii_lowercase()),
+            Err(_) => Some(canonical_host(pattern)),
         };
         match (&page_host, &pattern_host) {
             (Some(page), Some(pat)) => page == pat || page.ends_with(&format!(".{pat}")),
@@ -258,6 +439,10 @@ mod tests {
             password_changed_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 
@@ -266,6 +451,7 @@ mod tests {
             label: label.to_owned(),
             value: SecretString::new(value),
             hidden: false,
+        kind: Default::default(),
         }
     }
 
@@ -286,6 +472,108 @@ mod tests {
         }
         assert_eq!(MatchMode::parse("nonsense"), None);
         assert_eq!(MatchMode::parse(""), None);
+    }
+
+    /// BW `UriMatchType` 数码 ↔ `MatchMode` 往返（0-5；未知数码 → `None`）。
+    #[test]
+    fn bw_code_roundtrip() {
+        for code in 0..=5u8 {
+            let mode = MatchMode::from_bw_code(code).expect("0-5 必须可解析");
+            assert_eq!(mode.bw_code(), code);
+        }
+        assert_eq!(MatchMode::from_bw_code(6), None);
+        assert_eq!(MatchMode::from_bw_code(255), None);
+    }
+
+    /// 等价域名：归一（小写 / 去 www）相等或同组命中。
+    #[test]
+    fn equivalent_host_hit_normalizes_and_groups() {
+        let groups = vec![
+            vec!["Example.com".to_owned(), "example.org".to_owned()],
+            vec!["a.de".to_owned(), "b.de".to_owned()],
+        ];
+        // 归一相等。
+        assert!(equivalent_host_hit("WWW.Example.com", "example.com", &groups));
+        assert!(equivalent_host_hit("example.com", "example.COM", &[]));
+        // 同组等价。
+        assert!(equivalent_host_hit("example.com", "example.org", &groups));
+        assert!(equivalent_host_hit("www.a.de", "b.de", &groups));
+        // 跨组 / 无组不相干。
+        assert!(!equivalent_host_hit("example.com", "a.de", &groups));
+        assert!(!equivalent_host_hit("example.com", "example.org", &[]));
+        // 子域不因等价组放大（BaseDomain 语义负责子域）。
+        assert!(!equivalent_host_hit("sub.example.com", "example.org", &groups));
+        // 空串不命中。
+        assert!(!equivalent_host_hit("", "example.com", &groups));
+    }
+
+    /// 等价域名接入 BaseDomain / Host；Exact / StartsWith 不受影响。
+    #[test]
+    fn matches_with_mode_domains_applies_equivalences() {
+        let groups = vec![vec!["example.com".to_owned(), "example.org".to_owned()]];
+        // BaseDomain：等价域名命中。
+        assert!(matches_with_mode_domains(
+            MatchMode::BaseDomain,
+            "https://example.com",
+            "https://example.org/login",
+            &groups
+        ));
+        // Host：等价域名命中（原本 host 不等）。
+        assert!(matches_with_mode_domains(
+            MatchMode::Host,
+            "https://example.com",
+            "https://example.org",
+            &groups
+        ));
+        // 无组时回退原语义。
+        assert!(!matches_with_mode_domains(
+            MatchMode::Host,
+            "https://example.com",
+            "https://example.org",
+            &[]
+        ));
+        // Exact / StartsWith 不参与等价域名。
+        assert!(!matches_with_mode_domains(
+            MatchMode::Exact,
+            "https://example.com",
+            "https://example.org",
+            &groups
+        ));
+    }
+
+    /// 统一入口：逐 URL 模式（uri_match_modes）优先于条目级遗留字段。
+    #[test]
+    fn matches_uri_prefers_per_url_mode() {
+        let mut it = item(vec![]);
+        it.urls = vec![
+            "https://a.example.com".to_owned(),
+            "https://b.example.com".to_owned(),
+        ];
+        // 无任何模式 → 默认 BaseDomain。
+        assert!(matches_uri(&it, "https://a.example.com/x", &[]));
+        assert!(!matches_uri(&it, "https://c.example.com", &[]));
+        // 逐 URL 模式：b 走 Never、a 走 Host。
+        it.uri_match_modes
+            .insert("https://b.example.com".to_owned(), 5);
+        it.uri_match_modes
+            .insert("https://a.example.com".to_owned(), 1);
+        assert!(!matches_uri(&it, "https://b.example.com", &[]));
+        // Host 模式：子域不命中。
+        assert!(!matches_uri(&it, "https://sub.a.example.com", &[]));
+        assert!(matches_uri(&it, "https://a.example.com/deep", &[]));
+        // 遗留条目级字段兜底（无逐 URL 模式的 URL）。
+        let mut legacy = item(vec![field(MODE_FIELD, "starts-with")]);
+        legacy.urls = vec!["https://example.com/app/".to_owned()];
+        assert!(matches_uri(&legacy, "https://example.com/app/deep", &[]));
+        assert!(!matches_uri(&legacy, "https://example.com/other", &[]));
+        // P1-10：StartsWith 不再套用等价域名放宽（等价域命中面扩大违反
+        // 精确 / 前缀语义的意图）；BaseDomain 模式下等价域照常生效
+        //（正例见 url_match_track3_tests）。
+        let groups = vec![vec!["example.com".to_owned(), "example.org".to_owned()]];
+        assert!(
+            !matches_uri(&legacy, "https://example.org/app/x", &groups),
+            "StartsWith 不得经等价域名放宽"
+        );
     }
 
     #[test]
@@ -467,4 +755,12 @@ mod tests {
         // url 解析失败 → None。
         assert_eq!(resolve_override(&rules, "not a url"), None);
     }
+
+    // Track 3（P1-10）回归测试整体拆分至独立文件（行数红线）。
 }
+
+// Wave 10 Track 3 审查修复（P1-10 尾点 / 等价域名收紧）的回归测试
+//（独立挂载文件，`use super::*` 语义与内联 mod 一致）。
+#[cfg(test)]
+#[path = "url_match_track3_tests.rs"]
+mod track3_tests;

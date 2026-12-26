@@ -600,8 +600,8 @@ mod tests {
             notes: String::new(),
             tags: Vec::new(),
             fields: vec![
-                CustomField { label: "application".to_owned(), value: SecretString::new("cli"), hidden: false },
-                CustomField { label: "api_token".to_owned(), value: SecretString::new("never-expose"), hidden: true },
+                CustomField { label: "application".to_owned(), value: SecretString::new("cli"), hidden: false, kind: Default::default() },
+                CustomField { label: "api_token".to_owned(), value: SecretString::new("never-expose"), hidden: true, kind: Default::default() },
             ],
             attachments: Vec::new(),
             kind: ItemKind::Login(Default::default()),
@@ -613,6 +613,10 @@ mod tests {
             password_changed_at: None,
             created_at: now,
             updated_at: now,
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 

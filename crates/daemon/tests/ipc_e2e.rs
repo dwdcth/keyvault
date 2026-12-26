@@ -67,6 +67,10 @@ fn test_vault() -> Vault {
         password_changed_at: Some(now),
         created_at: now,
         updated_at: now,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     };
     let plain = VaultItem {
         id: ITEM_PLAIN_ID.to_owned(),
@@ -89,6 +93,10 @@ fn test_vault() -> Vault {
         password_changed_at: None,
         created_at: now,
         updated_at: now,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     };
     Vault {
         accounts: vec![account],

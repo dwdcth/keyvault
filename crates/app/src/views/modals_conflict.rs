@@ -412,6 +412,10 @@ mod tests {
             kind: ItemKind::Login(LoginData::default()), folder_id: None, favorite: false,
             deleted: false, deleted_at: None, expires_at: None, password_changed_at: None,
             created_at: ts(1_800_000_000), updated_at: ts(1_800_000_000),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 

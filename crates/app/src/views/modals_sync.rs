@@ -145,6 +145,9 @@ impl SyncConflictUi {
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     crate::views::modals_conflict::render(app, ui);
     render_bw_sync(app, ui);
+    // Bitwarden 两步验证弹窗（Wave 10 P0-1：worker 回调经全局 WAKER 唤醒，
+    // 状态自持，不依赖 app）。
+    crate::views::modals_twofa::render(ui);
 }
 
 // ===== Bitwarden 同步口令弹窗 =====
@@ -415,6 +418,10 @@ mod tests {
             password_changed_at: None,
             created_at: ts(1_800_000_000),
             updated_at: ts(1_800_000_000),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 

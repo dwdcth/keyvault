@@ -1,11 +1,14 @@
-//! KeePass `.kdbx4` 写回（Wave 1，子代理 B）。
+//! KeePass `.kdbx4` 写回（Wave 1，子代理 B；Wave 10 Track D 扩展密钥文件）。
 //!
-//! 两个字段同名的契约入口（`lib.rs` `### kdbx` 段，签名冻结）：
+//! 公开入口（`lib.rs` `### kdbx` 段，签名冻结）：
 //!
 //! - [`export_kdbx`]：新建导出——把 `vault` 中指定账户的全部条目（含回收站）
 //!   写成一个全新的 `.kdbx4` 数据库；
 //! - [`write_back_kdbx`]：已有文件回写——打开现有 `.kdbx`，按锚点 diff 后
-//!   原地保存。
+//!   原地保存；
+//! - Wave 10 追加 `_ex` 变体（[`export_kdbx_ex`] / [`write_back_kdbx_ex`]）：
+//!   额外接受**密钥文件**参数（`None` 与冻结签名行为一致），供
+//!   `modals_kdbx` 导出弹窗与 `kdbx::sync` 同步闭环使用。
 //!
 //! ## 映射规则（[`import`](super::import) 的反向）
 //!
@@ -45,19 +48,21 @@ use std::fs;
 use std::path::Path;
 
 use keepass::db::{DatabaseSaveError, Entry, EntryId, GroupId, fields};
-use keepass::{Database, DatabaseKey};
+use keepass::Database;
 
 use crate::error::CoreError;
 use crate::model::{Folder, Vault, VaultItem};
 use crate::totp::to_otpauth_url;
 
-/// 回写锚点字段名（受保护自定义字段，值 = `VaultItem.id`）。
-const ANCHOR_FIELD: &str = "kv:id";
+/// 回写锚点字段名（受保护自定义字段，值 = `VaultItem.id`；`sync` 模块
+/// 拉取侧据其判定「外来条目」）。
+pub(crate) const ANCHOR_FIELD: &str = "kv:id";
 
 /// 回收站组名（KeePass 中文客户端惯例名）。
 const RECYCLE_BIN_NAME: &str = "回收站";
 
-/// 新建导出 `.kdbx4`：该账户全部条目（含回收站）→ 全新 keepass 数据库 → 保存。
+/// 新建导出 `.kdbx4`（冻结签名）：该账户全部条目（含回收站）→ 全新 keepass
+/// 数据库 → 保存。
 ///
 /// - 写路径不存在（如父目录缺失）→ [`CoreError::Io`]；
 /// - 序列化 / 加密失败 → [`CoreError::Other`]；
@@ -65,6 +70,17 @@ const RECYCLE_BIN_NAME: &str = "回收站";
 pub fn export_kdbx(
     path: &Path,
     password: &str,
+    vault: &Vault,
+    account_id: &str,
+) -> Result<(), CoreError> {
+    export_kdbx_ex(path, password, None, vault, account_id)
+}
+
+/// 新建导出（Wave 10）：`keyfile` 参与新库加密（`None` = 仅口令）。
+pub fn export_kdbx_ex(
+    path: &Path,
+    password: &str,
+    keyfile: Option<&Path>,
     vault: &Vault,
     account_id: &str,
 ) -> Result<(), CoreError> {
@@ -78,10 +94,10 @@ pub fn export_kdbx(
         };
         add_item_entry(&mut database, target, item);
     }
-    save_database(&database, path, password)
+    save_database(&database, path, password, keyfile)
 }
 
-/// 已有 `.kdbx` 回写：打开现有库 → 按 `kv:id` 锚点 diff → 原地保存。
+/// 已有 `.kdbx` 回写（冻结签名）：打开现有库 → 按 `kv:id` 锚点 diff → 原地保存。
 ///
 /// - 文件不存在 → [`CoreError::Io`]（`fs::File::open`）；
 /// - 口令错误 / 解析失败 → [`CoreError::Kdbx`]（`DatabaseOpenError` 自动 From）。
@@ -91,10 +107,44 @@ pub fn write_back_kdbx(
     vault: &Vault,
     account_id: &str,
 ) -> Result<(), CoreError> {
-    let mut file = fs::File::open(path)?;
-    let mut database = Database::open(&mut file, DatabaseKey::new().with_password(password))?;
+    write_back_kdbx_ex(path, password, None, vault, account_id)
+}
 
-    // 现有条目按 kv:id 锚点字段建立映射：VaultItem.id ↔ KeePass EntryId。
+/// 已有 `.kdbx` 回写（Wave 10）：`keyfile` 与打开既有库配套。
+pub fn write_back_kdbx_ex(
+    path: &Path,
+    password: &str,
+    keyfile: Option<&Path>,
+    vault: &Vault,
+    account_id: &str,
+) -> Result<(), CoreError> {
+    let mut database = open_database(path, password, keyfile)?;
+    apply_write_back(&mut database, vault, account_id);
+    save_database(&database, path, password, keyfile)
+}
+
+/// 打开既有库（`sync` 模块复用：拉取与回写共用一次解密）。
+pub(crate) fn open_database(
+    path: &Path,
+    password: &str,
+    keyfile: Option<&Path>,
+) -> Result<Database, CoreError> {
+    let mut file = fs::File::open(path)?;
+    let key = super::import::build_key(Some(password), keyfile)?;
+    Ok(Database::open(&mut file, key)?)
+}
+
+/// 锚点 diff 回写主体（不落盘；`write_back_kdbx_ex` 与 `sync` 共用）。
+///
+/// 现有条目按 `kv:id` 锚点字段建立映射：VaultItem.id ↔ KeePass EntryId：
+/// - 有锚点 → 覆盖全部字段，再按删除状态归位组；
+/// - 无锚点 → 新增条目（已删直接进回收站组，未删挂文件夹对应组）；
+/// - 锚点指向 vault 中已不存在的条目 → 保守不动（不删除、不改动）。
+pub(crate) fn apply_write_back(
+    database: &mut Database,
+    vault: &Vault,
+    account_id: &str,
+) {
     let anchors: HashMap<String, EntryId> = database
         .iter_all_entries()
         .filter_map(|entry| {
@@ -106,40 +156,52 @@ pub fn write_back_kdbx(
 
     for item in vault.items.iter().filter(|item| item.account_id == account_id) {
         match anchors.get(item.id.as_str()) {
-            // 有锚点：覆盖全部字段，再按删除状态归位组。
+            // 有锚点：外部更新保护（P1-10）——条目 `last_modification` 晚于
+            // 本地 `updated_at`（外部 KeePass 客户端改过）→ 保守不动，
+            // 不盲覆盖；否则覆盖已映射字段（**不整体 clear()**——远端
+            // 未映射的自定义属性 / 次要字段尽量保留），再按删除状态归位组。
             Some(entry_id) => {
-                if let Some(mut entry) = database.entry_mut(*entry_id) {
-                    entry.fields.clear();
+                let remote_newer = database
+                    .entry(*entry_id)
+                    .and_then(|entry| entry.times.last_modification)
+                    .is_some_and(|last_mod| last_mod.and_utc() > item.updated_at);
+                if !remote_newer
+                    && let Some(mut entry) = database.entry_mut(*entry_id)
+                {
                     apply_item_fields(&mut entry, item);
                 }
                 let target = if item.deleted {
-                    ensure_recycle_bin(&mut database)
+                    ensure_recycle_bin(database)
                 } else {
-                    folder_target(&mut database, &vault.folders, item)
+                    folder_target(database, &vault.folders, item)
                 };
-                move_entry_if_needed(&mut database, *entry_id, target);
+                move_entry_if_needed(database, *entry_id, target);
             }
             // 无锚点：新增条目（已删直接进回收站组，未删挂文件夹对应组）。
             None => {
                 let target = if item.deleted {
-                    ensure_recycle_bin(&mut database)
+                    ensure_recycle_bin(database)
                 } else {
-                    folder_target(&mut database, &vault.folders, item)
+                    folder_target(database, &vault.folders, item)
                 };
-                add_item_entry(&mut database, target, item);
+                add_item_entry(database, target, item);
             }
         }
     }
-    // 锚点指向 vault 中已不存在的条目：保守不动（不删除、不改动）。
-    save_database(&database, path, password)
 }
 
 /// 保存数据库到路径：先完整序列化进内存（缓冲 [`zeroize::Zeroizing`]
-/// 包裹，Drop 擦除），再以 0o600 私有写一次性落盘
-///（保存失败不在磁盘上留下半截文件；Wave 8 P0-8）。
-fn save_database(database: &Database, path: &Path, password: &str) -> Result<(), CoreError> {
+/// 包裹，Drop 擦除），再写同目录 `.tmp`（0o600 + `sync_all`）后**原子
+/// `rename`** 落盘（P1-10：失败不在磁盘上留下半截主文件，`.tmp` 残留
+/// 会被下次写入覆盖；Wave 8 P0-8 的纪律升级为原子替换）。
+pub(crate) fn save_database(
+    database: &Database,
+    path: &Path,
+    password: &str,
+    keyfile: Option<&Path>,
+) -> Result<(), CoreError> {
     let mut buffer = zeroize::Zeroizing::new(Vec::new());
-    let key = DatabaseKey::new().with_password(password);
+    let key = super::import::build_key(Some(password), keyfile)?;
     database
         .save(&mut *buffer, key)
         .map_err(|err| match err {
@@ -149,13 +211,16 @@ fn save_database(database: &Database, path: &Path, password: &str) -> Result<(),
             }
             other => CoreError::Other(format!("KDBX 保存失败: {other}")),
         })?;
-    super::private_io::write_private(path, &buffer)
+    super::private_io::write_private_atomic(path, &buffer)
 }
 
 /// 把 [`VaultItem`] 的全部字段写进一个 KeePass 条目（export 新建与
 /// write_back 覆盖共用同一套映射，保证往返语义一致）。
 ///
 /// 跳过与内建字段 / 锚点重名的自定义字段标签（防止覆盖标准字段与锚点）。
+/// 写回覆盖路径**不整体 `clear()`**（P1-10）：远端条目上未被本地映射的
+/// 自定义字段（收藏 / reprompt / 次要属性等）尽量保留，同名键被本地值
+/// 覆盖。
 fn apply_item_fields(entry: &mut Entry, item: &VaultItem) {
     entry.set_unprotected(fields::TITLE, item.name.as_str());
     entry.set_unprotected(fields::USERNAME, item.username.as_str());
@@ -172,7 +237,10 @@ fn apply_item_fields(entry: &mut Entry, item: &VaultItem) {
         if is_reserved_field(&field.label) {
             continue;
         }
-        if field.hidden {
+        // P1-10：受保护判定用 `effective_kind()`——`CustomField.hidden`
+        // 布尔位与 `kind` 不一致的旧数据下，`FieldKind::Hidden` 语义优先，
+        // 防隐藏字段明文写入 KDBX XML。
+        if matches!(field.effective_kind(), crate::model::FieldKind::Hidden) {
             entry.set_protected(field.label.as_str(), field.value.as_str());
         } else {
             entry.set_unprotected(field.label.as_str(), field.value.as_str());
@@ -285,10 +353,15 @@ fn ensure_group_chain(database: &mut Database, chain: &[String]) -> GroupId {
     current
 }
 
-/// 在父组下找同名直接子组。
+/// 在父组下找同名直接子组（P1-10：跳过回收站组——本地名为「回收站」的
+/// 普通文件夹不得把存活条目折叠进真回收站，命中时视为不存在、新建同名组）。
 fn child_group_by_name(database: &Database, parent: GroupId, name: &str) -> Option<GroupId> {
+    let recycle_bin = database.recycle_bin().map(|group| group.id());
     let parent = database.group(parent)?;
-    parent.groups().find(|g| g.name == name).map(|g| g.id())
+    parent
+        .groups()
+        .find(|g| g.name == name && Some(g.id()) != recycle_bin)
+        .map(|g| g.id())
 }
 
 /// 在父组下新建子组（父组不存在时退回根组，条目仍可挂根不丢）。

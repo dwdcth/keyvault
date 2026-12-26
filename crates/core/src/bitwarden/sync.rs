@@ -23,8 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Utc};
 
 use crate::model::{
-    CardData, CipherMapping, Folder, IdentityData, ItemKind, LoginData, SecretString, Vault,
-    VaultItem,
+    CipherMapping, Folder, ItemKind, LoginData, SecretString, Vault, VaultItem,
 };
 use crate::passkeys::{PasskeyAlg, PasskeyCredential, cose_key_bytes};
 use crate::totp::parse_otpauth;
@@ -32,9 +31,10 @@ use crate::totp::parse_otpauth;
 use super::conflict::ConflictPair;
 use super::enc::{EncString, UserKey};
 use super::models::{
-    CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE, CipherDto,
-    Fido2CredentialDto, SyncResponse,
+    CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE,
+    CIPHER_TYPE_SSH_KEY, CipherDto, Fido2CredentialDto, SyncResponse,
 };
+use super::sync_extra;
 
 // ===== 解密后的同步载荷 =====
 
@@ -51,6 +51,13 @@ pub struct DecryptedSync {
     pub mappings: Vec<CipherMapping>,
     /// 从 `login.fido2Credentials` 解密出的软件 Passkeys（合并入 `vault.passkeys`）。
     pub passkeys: Vec<PasskeyCredential>,
+    /// 等价域名组（Wave 10：`SyncResponse.domains` 的用户自定义组 + 全局组，
+    /// `apply_sync` 合并入 `vault.sync_state.equivalent_domains`）。
+    pub equivalent_domains: Vec<Vec<String>>,
+    /// 远端 sync 响应是否携带 `domains` 字段（Wave 10.1 P2：`true` 时
+    /// 即使远端为空也同步清空本地等价域名；`false`（老服务器缺字段）
+    /// 保留本地不动）。
+    pub domains_from_remote: bool,
 }
 
 /// 一次 [`apply_sync`] 的结果统计。
@@ -94,6 +101,28 @@ pub fn decrypt_sync(
     let profile_id = response.profile.id.clone();
     let account_id = response.profile.email.clone();
 
+    // 等价域名（Wave 10）：用户自定义组 + 全局组（`excluded == true` 的
+    // 全局组跳过——服务器策略排除位，P0-3）都进（远端权威，
+    // `apply_sync` 携带 domains 字段时整体替换本地）。
+    let (equivalent_domains, domains_from_remote) = match response.domains.as_ref() {
+        Some(domains) => {
+            let groups: Vec<Vec<String>> = domains
+                .equivalent_domains
+                .iter()
+                .chain(
+                    domains
+                        .global_equivalent_domains
+                        .iter()
+                        .filter(|global| !global.excluded)
+                        .map(|global| &global.domains),
+                )
+                .cloned()
+                .collect();
+            (groups, true)
+        }
+        None => (Vec::new(), false),
+    };
+
     // 文件夹：name 解密失败的跳过（不毁掉整个同步）。
     let mut folders = Vec::with_capacity(response.folders.len());
     for dto in &response.folders {
@@ -132,7 +161,7 @@ pub fn decrypt_sync(
         }
     }
 
-    DecryptedSync { profile_id, folders, items, mappings, passkeys }
+    DecryptedSync { profile_id, folders, items, mappings, passkeys, equivalent_domains, domains_from_remote }
 }
 
 /// 宽松解码 base64url / standard base64（Bitwarden 客户端与 Vaultwarden 并存两种变体）。
@@ -245,6 +274,18 @@ fn decrypt_field(key: &UserKey, raw: &str) -> Option<String> {
     key.decrypt_str(&enc).ok()
 }
 
+/// 解密「字段存在则必须成功」的核心凭据字段（Wave 10.1 P1-9）。
+///
+/// - 字段缺失（`None`）→ `Some(None)`（按空值处理）；
+/// - 字段存在但密文损坏 / 解密失败 → `None`（调用方跳过整条目——
+///   绝不以空串覆盖本地有效值、不推进 `revision_date`）。
+fn decrypt_required(key: &UserKey, raw: Option<&str>) -> Option<Option<String>> {
+    match raw {
+        None => Some(None),
+        Some(raw) => decrypt_field(key, raw).map(Some),
+    }
+}
+
 /// 单个 cipher →（条目， 映射）；解密失败 / 未知类型返回 `None`。
 fn cipher_to_item(
     cipher: &CipherDto,
@@ -254,44 +295,68 @@ fn cipher_to_item(
     let kind = match cipher.cipher_type {
         CIPHER_TYPE_LOGIN => ItemKind::Login(LoginData::default()),
         CIPHER_TYPE_NOTE => ItemKind::Note,
-        CIPHER_TYPE_CARD => ItemKind::Card(CardData::default()),
-        CIPHER_TYPE_IDENTITY => ItemKind::Identity(IdentityData::default()),
-        // 未知类型（SSH 密钥等）：不在六类模型内 → 跳过。
+        CIPHER_TYPE_CARD => {
+            ItemKind::Card(sync_extra::decode_card(key, cipher.card.as_ref()))
+        }
+        CIPHER_TYPE_IDENTITY => {
+            ItemKind::Identity(sync_extra::decode_identity(key, cipher.identity.as_ref()))
+        }
+        // Wave 10：SSH 密钥 type 5 建模双向同步（私钥解密失败 → 跳过整条）。
+        CIPHER_TYPE_SSH_KEY => {
+            ItemKind::SshKey(sync_extra::decode_ssh_key(key, cipher.ssh_key.as_ref())?)
+        }
+        // 未知类型（服务器新增 / 实验类型）：不在模型内 → 跳过。
         _ => return None,
     };
 
     let login = cipher.login.as_ref();
     // 任一字段解密失败 → 整条跳过（脏数据不毁掉同步）。
     let name = decrypt_field(key, &cipher.name)?;
-    let username = login
-        .and_then(|l| l.username.as_deref())
-        .and_then(|raw| decrypt_field(key, raw))
-        .unwrap_or_default();
-    let password = login
-        .and_then(|l| l.password.as_deref())
-        .and_then(|raw| decrypt_field(key, raw))
-        .unwrap_or_default();
+    // 核心凭据字段（P1-9）：密文**存在**但解密失败 → 跳过整条（不以空串
+    // 覆盖本地有效值）；字段缺失 → 空值。
+    let username = decrypt_required(
+        key,
+        login.and_then(|l| l.username.as_deref()),
+    )?
+    .unwrap_or_default();
+    let password = decrypt_required(
+        key,
+        login.and_then(|l| l.password.as_deref()),
+    )?
+    .unwrap_or_default();
     // uris：全部非空解密 uri 依序导入（Wave 8 P0-11：次要 URI 不再丢弃；
-    // 任一 uri 解密失败仅跳过该条 uri，不毁掉整条目）。
-    let urls = login
+    // 任一 uri 解密失败仅跳过该条 uri，不毁掉整条目）。Wave 10：逐 URI
+    // `match` 线值在**同一趟**里配对收集（先过滤再按下标对齐会在 uri 解密
+    // 失败时错位挂到相邻 url）。
+    let urls_and_modes: Vec<(String, Option<u8>)> = login
         .and_then(|l| l.uris.as_ref())
         .map(|uris| {
             uris.iter()
-                .filter_map(|uri| decrypt_field(key, &uri.uri))
-                .filter(|url| !url.is_empty())
-                .collect::<Vec<String>>()
+                .filter_map(|uri| {
+                    let url = decrypt_field(key, &uri.uri)?;
+                    (!url.is_empty()).then_some((url, uri.match_type))
+                })
+                .collect()
         })
         .unwrap_or_default();
-    // totp：解密后按 otpauth 解析（失败静默 None）。
-    let totp = login
-        .and_then(|l| l.totp.as_deref())
-        .and_then(|raw| decrypt_field(key, raw))
+    let urls: Vec<String> = urls_and_modes.iter().map(|(url, _)| url.clone()).collect();
+    // P2：match 模式的 key 与 `VaultItem::uri_match_mode` 查询一致按 trim 后
+    // 明文存（密文两侧空白差异不再导致模式失联）。
+    let uri_match_modes: std::collections::BTreeMap<String, u8> = urls_and_modes
+        .into_iter()
+        .filter_map(|(url, mode)| mode.map(|mode| (url.trim().to_owned(), mode)))
+        .collect();
+    // totp：解密后按 otpauth 解析（P1-9：密文存在但解密失败 → 跳过整条，
+    // 防本地 TOTP 被静默清空；解析失败静默 None）。
+    let totp = decrypt_required(key, login.and_then(|l| l.totp.as_deref()))?
         .and_then(|raw| parse_otpauth(&raw).ok());
-    let notes = cipher
-        .notes
-        .as_deref()
-        .and_then(|raw| decrypt_field(key, raw))
+    let notes = decrypt_required(key, cipher.notes.as_deref())?
         .unwrap_or_default();
+    // Wave 10 扩展载荷：自定义字段 / 密码历史（cipher 顶层）/ reprompt / 归档。
+    let fields = sync_extra::decode_fields(key, cipher.fields.as_deref());
+    let password_history =
+        sync_extra::decode_password_history(key, cipher.password_history.as_deref());
+    let reprompt = cipher.reprompt.is_some_and(|value| value == 1);
 
     let deleted = cipher.deleted || cipher.deleted_date.is_some();
     let now = Utc::now();
@@ -307,7 +372,7 @@ fn cipher_to_item(
         notes,
         // Bitwarden 无标签概念（文件夹即分组），标签留空。
         tags: Vec::new(),
-        fields: Vec::new(),
+        fields,
         attachments: Vec::new(),
         kind,
         folder_id: cipher.folder_id.clone(),
@@ -318,6 +383,10 @@ fn cipher_to_item(
         password_changed_at: None,
         created_at: now,
         updated_at: now,
+    reprompt,
+    archived_at: cipher.archived_date,
+    password_history,
+    uri_match_modes,
     };
     let mapping = CipherMapping {
         cipher_id: cipher.id.clone(),
@@ -357,10 +426,20 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
     // P0-11：一次建索引替代逐条线性扫——cipher_id →（本地条目 id，映射
     // 快照）与 条目 id → 下标（HashMap，O(N*M) → O(N+M)；键值克隆断开
     // 对 `vault` 的借用，循环内的可变写不再与索引冲突）。
+    // P2（Wave 10.1）：仅索引**当前账户**的映射（多账户本地库下，其他
+    // 账户的同 cipher_id 映射不得劫持本次同步）。
+    let account_items: HashMap<&str, usize> = vault
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.account_id == account_id)
+        .map(|(idx, item)| (item.id.as_str(), idx))
+        .collect();
     let by_cipher: HashMap<String, (String, CipherMapping)> = vault
         .sync_state
         .mappings
         .iter()
+        .filter(|(local_id, _)| account_items.contains_key(local_id.as_str()))
         .map(|(local_id, mapping)| {
             (mapping.cipher_id.clone(), (local_id.clone(), mapping.clone()))
         })
@@ -396,6 +475,21 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
         };
 
         if remote_item.deleted {
+            // P2（Wave 10.1）：远端软删除撞上本地脏编辑 → 留冲突提示
+            // （快照进 `conflicts`，保本地、映射不动），不再静默吞掉本地
+            // 编辑；本地非脏或删除已同步过 → 置 deleted（幂等）。
+            if mapping.dirty && remote_map.revision_date > mapping.revision_date {
+                report.conflicted += 1;
+                if let Some(&idx) = item_index.get(local_id.as_str()) {
+                    report.conflicts.push(ConflictPair {
+                        local: vault.items[idx].clone(),
+                        remote: remote_item.clone(),
+                        mapping,
+                        remote_revision: remote_map.revision_date,
+                    });
+                }
+                continue;
+            }
             // 远端软删除 → 本地置 deleted（软删除优先于本地脏编辑）。
             if let Some(&idx) = item_index.get(local_id.as_str()) {
                 let item = &mut vault.items[idx];
@@ -461,6 +555,13 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
         }
     }
 
+    // 等价域名（Wave 10）：远端携带 `domains` 字段（用户组 + 未排除的全局
+    // 组）→ 远端权威整体替换（P2：远端清空时同步清空，不抹残留）；远端
+    // 缺省（无 domains 字段的老服务器）→ 保留本地不动。
+    if remote.domains_from_remote {
+        vault.sync_state.equivalent_domains = remote.equivalent_domains.clone();
+    }
+
     // 远端 Passkeys（login.fido2Credentials）按 credential id upsert，
     // 跳过本地删除墓碑，签名计数器取较大值防止回退。
     for cred in &remote.passkeys {
@@ -484,9 +585,11 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
 /// （`updated_at` 刷新为当前时间；幂等）。`pub(super)`：`conflict` 模块的
 /// `take_remote_inplace` 复用同一覆盖语义。
 ///
-/// Wave 8 P0-11：`attachments` / `tags` / `fields` / `expires_at` /
-/// `password_changed_at` 在**远端缺省**（空集合 / `None`——Bitwarden 同步
-/// 载荷从不携带这五项）时保留本地值，远端同步不再清空本地专属元数据。
+/// Wave 10：`fields` / `password_history` / `reprompt` / `archived_at` /
+/// `uri_match_modes` 已由 Bitwarden 同步载荷全量承载 → 改为**无条件覆盖**
+/// （远端是权威；远端清空即本地清空）。仍保留本地的只剩四项本地专属
+/// 元数据（Wave 8 P0-11 纪律）：`attachments` / `tags` / `expires_at` /
+/// `password_changed_at`（Bitwarden 同步载荷从不携带，远端缺省不动本地）。
 pub(super) fn overwrite_fields(local: &mut VaultItem, remote: &VaultItem) {
     local.name = remote.name.clone();
     local.username = remote.username.clone();
@@ -494,11 +597,13 @@ pub(super) fn overwrite_fields(local: &mut VaultItem, remote: &VaultItem) {
     local.urls = remote.urls.clone();
     local.totp = remote.totp.clone();
     local.notes = remote.notes.clone();
+    local.fields = remote.fields.clone();
+    local.password_history = remote.password_history.clone();
+    local.reprompt = remote.reprompt;
+    local.archived_at = remote.archived_at;
+    local.uri_match_modes = remote.uri_match_modes.clone();
     if !remote.tags.is_empty() {
         local.tags = remote.tags.clone();
-    }
-    if !remote.fields.is_empty() {
-        local.fields = remote.fields.clone();
     }
     if !remote.attachments.is_empty() {
         local.attachments = remote.attachments.clone();

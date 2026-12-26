@@ -107,164 +107,35 @@ impl Default for TotpConfig {
     }
 }
 
-/// 条目类型筛选标签（`None`/`All` = 全部）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ItemKindTag {
-    /// 全部类型。
-    #[default]
-    All,
-    /// 登录凭证。
-    Login,
-    /// 支付卡。
-    Card,
-    /// 身份信息。
-    Identity,
-    /// 安全笔记。
-    Note,
-    /// SSH 密钥。
-    SshKey,
-    /// 环境变量。
-    Env,
-}
+/// 条目类型体系（标签 / 载荷 / 字段类型）拆分至 `model/kinds.rs`（Wave 10
+/// 行数红线），全量再导出——下游 `crate::model::Xxx` 路径不变。
+mod kinds;
 
-impl ItemKindTag {
-    /// 中文显示名。
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Login => "登录",
-            Self::Card => "支付卡",
-            Self::Identity => "身份",
-            Self::Note => "笔记",
-            Self::SshKey => "SSH 密钥",
-            Self::Env => "环境变量",
-        }
-    }
-}
+pub use kinds::{
+    BankAccountData, CardData, DriversLicenseData, EnvData, EnvVar, FieldKind, GpgKeyData,
+    IdentityData, ItemKind, ItemKindTag, LoginData, PassportData, SshKeyData,
+};
 
-/// 登录条目的扩展数据（核心用户名 / 密码 / URL / TOTP 位于 [`VaultItem`] 公共字段）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoginData {
-    /// 预留：登录页备注、移动端 App 标记等。
-    pub app_hint: String,
-}
-
-/// 支付卡数据。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CardData {
-    /// 持卡人姓名。
-    pub cardholder: String,
-    /// 卡号。
-    pub number: SecretString,
-    /// 卡组织（Visa / 万事达等）。
-    pub brand: String,
-    /// 有效期月（`MM`）。
-    pub expiry_month: String,
-    /// 有效期年（`YYYY`）。
-    pub expiry_year: String,
-    /// 安全码。
-    pub cvv: SecretString,
-}
-
-/// 身份数据。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentityData {
-    /// 全名。
-    pub full_name: String,
-    /// 邮箱。
-    pub email: String,
-    /// 电话。
-    pub phone: String,
-    /// 通讯地址。
-    pub address: String,
-    /// 证件号（身份证 / 护照等）。
-    pub document: String,
-}
-
-/// SSH 密钥数据。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SshKeyData {
-    /// 公钥（OpenSSH 单行格式）。
-    pub public_key: String,
-    /// 私钥（OpenSSH PEM 格式）。
-    pub private_key: SecretString,
-    /// 算法名，如 `ssh-ed25519`。
-    pub key_type: String,
-    /// 指纹（`SHA256:` 前缀的 Base64）。
-    pub fingerprint: String,
-    /// 注释。
-    pub comment: String,
-}
-
-/// 单个环境变量。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvVar {
-    /// 变量名，如 `DATABASE_URL`。
-    pub key: String,
-    /// 变量值。
-    pub value: SecretString,
-}
-
-/// 环境变量集合数据。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvData {
-    /// 变量列表。
-    pub variables: Vec<EnvVar>,
-}
-
-/// 条目的类型化载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ItemKind {
-    /// 登录凭证。
-    Login(LoginData),
-    /// 支付卡。
-    Card(CardData),
-    /// 身份信息。
-    Identity(IdentityData),
-    /// 安全笔记。
-    Note,
-    /// SSH 密钥。
-    SshKey(SshKeyData),
-    /// 环境变量。
-    Env(EnvData),
-}
-
-impl Default for ItemKind {
-    fn default() -> Self {
-        Self::Login(LoginData::default())
-    }
-}
-
-impl ItemKind {
-    /// 对应的筛选标签。
-    pub fn tag(&self) -> ItemKindTag {
-        match self {
-            Self::Login(_) => ItemKindTag::Login,
-            Self::Card(_) => ItemKindTag::Card,
-            Self::Identity(_) => ItemKindTag::Identity,
-            Self::Note => ItemKindTag::Note,
-            Self::SshKey(_) => ItemKindTag::SshKey,
-            Self::Env(_) => ItemKindTag::Env,
-        }
-    }
-
-    /// 中文显示名。
-    pub fn label(&self) -> &'static str {
-        self.tag().label()
-    }
-}
-
-/// 自定义字段。
+/// 自定义字段（Wave 10：`kind` 对齐 Bitwarden 字段类型；旧库仅 `hidden`
+/// 布尔——反序列化后经 [`FieldKind::normalized`] 归一读取）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomField {
     /// 字段名。
     pub label: String,
     /// 字段值。
     pub value: SecretString,
-    /// 是否为隐藏文本。
+    /// 是否为隐藏文本（旧库兼容位；语义以 `kind` 归一结果为准）。
     pub hidden: bool,
+    /// 字段类型（Wave 10；旧库缺省 `Text`）。
+    #[serde(default)]
+    pub kind: FieldKind,
+}
+
+impl CustomField {
+    /// 归一后的有效类型（`hidden && Text` → `Hidden`）。
+    pub fn effective_kind(&self) -> FieldKind {
+        self.kind.normalized(self.hidden)
+    }
 }
 
 /// 附件元数据（附件本体不入库，只记录元信息）。
@@ -280,7 +151,16 @@ pub struct AttachmentMeta {
     pub size_bytes: u64,
 }
 
-/// 保险库条目：六类条目的统一抽象（公共字段 + 类型化载荷）。
+/// 密码历史条目（Wave 10；改密时旧值入档，封顶 20 条）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordHistoryEntry {
+    /// 历史密码。
+    pub password: SecretString,
+    /// 该密码最后一次生效的起始时间。
+    pub changed_at: DateTime<Utc>,
+}
+
+/// 保险库条目：条目的统一抽象（公共字段 + 类型化载荷）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultItem {
     /// 条目 ID（UUID 字符串）。
@@ -323,7 +203,23 @@ pub struct VaultItem {
     pub created_at: DateTime<Utc>,
     /// 最后更新时间。
     pub updated_at: DateTime<Utc>,
+    /// 敏感操作前二次验证主密码（Wave 10；对齐 Bitwarden reprompt）。
+    #[serde(default)]
+    pub reprompt: bool,
+    /// 归档时间（Wave 10；`Some` 即归档态，列表默认排除）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
+    /// 密码历史（Wave 10；封顶 20 条，见 [`VaultItem::push_password_history`]）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_history: Vec<PasswordHistoryEntry>,
+    /// 逐 URL 匹配模式（Wave 10；key 为 `url.trim()`，value 对齐 Bitwarden
+    /// `UriMatchType`：0=Domain 1=Host 2=StartsWith 3=Exact 4=Regex 5=Never）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub uri_match_modes: std::collections::BTreeMap<String, u8>,
 }
+
+/// 密码历史上限（超出裁最旧）。
+pub const PASSWORD_HISTORY_CAP: usize = 20;
 
 impl VaultItem {
     /// 条目类型标签。
@@ -339,6 +235,38 @@ impl VaultItem {
     /// 是否为登录类且配置了 TOTP。
     pub fn has_totp(&self) -> bool {
         self.totp.is_some()
+    }
+
+    /// 指定 URL 的逐条匹配模式（Wave 10；精确 key 命中，未配置返回 `None`）。
+    pub fn uri_match_mode(&self, url: &str) -> Option<u8> {
+        self.uri_match_modes.get(url.trim()).copied()
+    }
+
+    /// 是否处于归档态。
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
+
+    /// 把旧密码压入历史（封顶 [`PASSWORD_HISTORY_CAP`]，跳过空串与最近重复）。
+    ///
+    /// 调用方在改密时传入**旧值**（即当前 `password` 的克隆）——与当前
+    /// 密码的比较不在此做（否则改密入档必然自我命中）；去重只针对最近
+    /// 一条历史，防连续两次相同改密重复入档。
+    pub fn push_password_history(&mut self, old: SecretString, now: DateTime<Utc>) {
+        if old.is_empty() {
+            return;
+        }
+        if self.password_history.last().is_some_and(|e| e.password == old) {
+            return;
+        }
+        self.password_history.push(PasswordHistoryEntry {
+            password: old,
+            changed_at: now,
+        });
+        let overflow = self.password_history.len().saturating_sub(PASSWORD_HISTORY_CAP);
+        if overflow > 0 {
+            self.password_history.drain(..overflow);
+        }
     }
 }
 
@@ -579,6 +507,10 @@ pub struct SyncState {
     /// 用户本地主动删除过的 Passkey ID 墓碑（防止下次 Bitwarden 同步复活）。
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub deleted_passkey_ids: std::collections::BTreeSet<String>,
+    /// 等价域名组（Wave 10；来自 Bitwarden `domains` 同步 + 用户自定义，
+    /// 组内域名视为同一站点参与 URL 匹配）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equivalent_domains: Vec<Vec<String>>,
     /// WebDAV / 同步文件夹端到端加密同步配置与 3-way 基线（旧库缺省为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_sync: Option<RemoteSyncConfig>,
@@ -633,6 +565,19 @@ impl Vault {
     /// 存活条目数（非回收站）。
     pub fn alive_count(&self) -> usize {
         self.items.iter().filter(|i| !i.deleted).count()
+    }
+
+    /// 按 id 或（名称, 父级）去重并入文件夹（Wave10 审查修复：kdbx 拉取合并）。
+    pub fn merge_folders(&mut self, folders: Vec<Folder>) {
+        for f in folders {
+            let dup = self
+                .folders
+                .iter()
+                .any(|x| x.id == f.id || (x.name == f.name && x.parent_id == f.parent_id));
+            if !dup {
+                self.folders.push(f);
+            }
+        }
     }
 
     /// 回收站条目数。

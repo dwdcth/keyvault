@@ -1,7 +1,11 @@
 //! `bitwarden::client` 内联测试（Wave 8 起拆分为独立文件，行数红线；
 //! `#[path]` 挂载为 `client::tests`，`use super::*` 语义不变——子模块
 //! 可直接访问 `BitwardenClient` 私有字段注入会话态）。
+use crate::model::VaultItem;
 use super::*;
+use crate::bitwarden::models::{
+    CIPHER_TYPE_CARD, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE, CIPHER_TYPE_SSH_KEY,
+};
 use crate::model::{CustomField, LoginData};
 use chrono::{DateTime, Utc};
 
@@ -33,6 +37,10 @@ fn login_item() -> VaultItem {
         password_changed_at: None,
         created_at: DateTime::<Utc>::UNIX_EPOCH,
         updated_at: DateTime::<Utc>::UNIX_EPOCH,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 
@@ -101,7 +109,7 @@ fn token_response_parses_official_and_alias_shapes() {
 fn cipher_request_payload_encrypts_all_fields() {
     let key = test_key();
     let item = login_item();
-    let payload = cipher_request_payload(&key, &item).expect("载荷构造失败");
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("载荷构造失败");
     // 明文字段全部加密（可解回）。
     assert_eq!(payload.cipher_type, CIPHER_TYPE_LOGIN);
     assert_eq!(decrypt_field(&key, &payload.name), "GitHub 中文条目");
@@ -145,7 +153,7 @@ fn cipher_request_payload_nulls_for_empty_values() {
     item.notes = String::new();
     item.urls = vec![String::new()];
     item.totp = None;
-    let payload = cipher_request_payload(&key, &item).expect("载荷构造失败");
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("载荷构造失败");
     assert_eq!(payload.notes, None);
     let login = payload.login.as_ref().expect("登录载荷缺失");
     assert_eq!(login.username, None);
@@ -164,17 +172,27 @@ fn cipher_request_payload_non_login_kinds() {
     let key = test_key();
     let mut item = login_item();
     item.kind = crate::model::ItemKind::Note;
-    let payload = cipher_request_payload(&key, &item).expect("载荷构造失败");
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("载荷构造失败");
     assert_eq!(payload.cipher_type, CIPHER_TYPE_NOTE);
     assert!(payload.login.is_none());
-    // 卡 / 身份占位（无登录载荷）。
+    // 卡 / 身份占位（无登录载荷；Wave 10 起载荷子对象由 client_extra 编码，
+    // 专项断言见 client_extra_tests）。
     item.kind = crate::model::ItemKind::Card(crate::model::CardData::default());
-    let payload = cipher_request_payload(&key, &item).expect("载荷构造失败");
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("载荷构造失败");
     assert_eq!(payload.cipher_type, CIPHER_TYPE_CARD);
     assert!(payload.login.is_none());
-    // SSH 密钥 / 环境变量：不支持。
+    // SSH 密钥（type 5，Wave 10 建模）→ 正常产出载荷。
     item.kind = crate::model::ItemKind::SshKey(crate::model::SshKeyData::default());
-    let err = cipher_request_payload(&key, &item).unwrap_err();
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("载荷构造失败");
+    assert_eq!(payload.cipher_type, CIPHER_TYPE_SSH_KEY);
+    assert!(payload.login.is_none());
+    assert!(payload.ssh_key.is_some());
+    // 环境变量 / 新本地类型：不支持（未建模远端载荷）。
+    item.kind = crate::model::ItemKind::Env(crate::model::EnvData::default());
+    let err = cipher_request_payload(&key, &item, &[], None).unwrap_err();
+    assert!(matches!(err, CoreError::Other(_)), "实际: {err:?}");
+    item.kind = crate::model::ItemKind::GpgKey(crate::model::GpgKeyData::default());
+    let err = cipher_request_payload(&key, &item, &[], None).unwrap_err();
     assert!(matches!(err, CoreError::Other(_)), "实际: {err:?}");
 }
 

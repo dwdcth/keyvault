@@ -452,6 +452,51 @@ fn nonce_mismatch_rejected() {
     assert!(resp["message"].is_null());
 }
 
+/// Wave 10.1 P0-1：内层 JSON 省略 `nonce` 字段 → 放行（部分官方插件版本
+/// 不回填内层 nonce，完整性已由外层 SalsaBox AEAD 校验兜底），正常分派。
+#[test]
+fn inner_nonce_omitted_is_accepted() {
+    let mut rig = TestRig::new(FakeHandler { locked: false });
+    let nonce = random_nonce();
+    // 手工构造不带 nonce 的内层（encrypt_frame 会强制回填，不可用）。
+    let inner = json!({ "action": "get-databasehash" });
+    let inner_json = serde_json::to_string(&inner).unwrap();
+    let ct = rig
+        .client
+        .seal(&rig.server_public_b64, &nonce, inner_json.as_bytes())
+        .unwrap();
+    let frame = json!({
+        "action": "get-databasehash",
+        "nonce": B64.encode(nonce),
+        "clientID": "test-client",
+        "message": B64.encode(ct),
+    })
+    .to_string();
+    let resp = rig.send_raw(&frame);
+    // 正常加密回包（非明文错误帧）。
+    let decrypted = rig.decrypt_response(resp, nonce);
+    assert_eq!(decrypted["success"], "true");
+    assert_eq!(decrypted["hash"], "a1b2c3d4".repeat(8));
+    // 内层 nonce 空串（`InnerMessage::nonce` 缺省形态）同样放行。
+    let inner = json!({ "action": "get-databasehash", "nonce": "" });
+    let inner_json = serde_json::to_string(&inner).unwrap();
+    let nonce2 = random_nonce();
+    let ct = rig
+        .client
+        .seal(&rig.server_public_b64, &nonce2, inner_json.as_bytes())
+        .unwrap();
+    let frame = json!({
+        "action": "get-databasehash",
+        "nonce": B64.encode(nonce2),
+        "clientID": "test-client",
+        "message": B64.encode(ct),
+    })
+    .to_string();
+    let resp = rig.send_raw(&frame);
+    let decrypted = rig.decrypt_response(resp, nonce2);
+    assert_eq!(decrypted["success"], "true");
+}
+
 /// 损坏密文 → 明文错误帧（错误码 2）。
 #[test]
 fn corrupt_ciphertext_returns_error_2() {

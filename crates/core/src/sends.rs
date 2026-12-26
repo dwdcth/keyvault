@@ -32,15 +32,11 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine as _};
 use chrono::{DateTime, Utc};
-use rand::RngExt;
 use serde::Deserialize;
 
-use crate::bitwarden::{BitwardenClient, EncString, UserKey, rsa_public_wrap};
+use crate::bitwarden::{BitwardenClient, EncString, UserKey};
 use crate::error::CoreError;
 use crate::model::{SecretString, SendItem};
-
-/// Send 的条目类型官方数值：`0` = Text Send（Wave 1 仅支持文本）。
-const SEND_TYPE_TEXT: u8 = 0;
 
 // ===== 分享链接 =====
 
@@ -92,9 +88,13 @@ struct SendDto {
     /// 创建时间。
     #[serde(default)]
     creation_date: Option<DateTime<Utc>>,
-    /// 是否停用（→ `SendItem::disabled`）。
+    /// 是否停用（→ `SendItem::disabled`；官方响应名 `disabled`，旧形态
+    /// `deactivated` 作 alias 兼容）。
+    #[serde(default, alias = "deactivated")]
+    disabled: bool,
+    /// 顶层口令密文（Wave10 P0-2 官方位置；旧 `text.password` 回退）。
     #[serde(default)]
-    deactivated: bool,
+    password: Option<String>,
 }
 
 /// Text Send 载荷。
@@ -109,17 +109,6 @@ struct TextDto {
     password: Option<String>,
 }
 
-/// `POST /api/sends` 响应（回读 Send UUID 与访问 ID）。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SendCreateResponse {
-    /// Send UUID。
-    #[allow(dead_code)] // 保留协议字段：删除 / 后续编辑按 UUID 定位
-    id: String,
-    /// 访问 ID（分享链接的 path 段）。
-    access_id: String,
-}
-
 // ===== 云端动作 =====
 
 /// 创建 Text Send 并返回分享链接（签名冻结契约）。
@@ -130,41 +119,9 @@ struct SendCreateResponse {
 /// `deactivated`（取草稿停用位）/ `hideEmail: false`。
 #[allow(clippy::needless_pass_by_ref_mut)] // 契约冻结签名：预留会话缓存写入路径
 pub fn create_remote_send(client: &mut BitwardenClient, draft: &SendItem) -> Result<SendLink, CoreError> {
-    // 会话密钥与基地址（未登录 → 「未登录 Bitwarden 账户」）。
-    let (_, private_key, base_url) = client.send_session()?;
-    // 随机 64B Send key（enc_key || mac_key 布局）→ Send 专用对称密钥。
-    let mut send_key_raw = [u8::default(); 64];
-    rand::rng().fill(&mut send_key_raw);
-    let send_key = UserKey::from_raw_64(&send_key_raw)?;
-
-    // 字段逐项以 Send key 加密（`2.` 形态）；Send key 以用户公钥包装（`4.`）。
-    let name = send_key.encrypt_str(&draft.name)?.to_ciphertext();
-    let notes = optional_encrypt_str(&send_key, &draft.notes)?;
-    let text = send_key.encrypt_str(draft.text.as_str())?.to_ciphertext();
-    let password = draft
-        .password
-        .as_ref()
-        .filter(|pw| !pw.is_empty())
-        .map(|pw| send_key.encrypt_str(pw.as_str()))
-        .transpose()?
-        .map(|enc| enc.to_ciphertext());
-    let key = rsa_public_wrap(&private_key.to_public_key(), &send_key_raw)?.to_ciphertext();
-
-    let payload = serde_json::json!({
-        "type": SEND_TYPE_TEXT,
-        "name": name,
-        "notes": notes,
-        "key": key,
-        "text": { "text": text, "hidden": false, "password": password },
-        "maxAccessCount": draft.max_accesses,
-        "expirationDate": draft.expires_at.map(|at| at.to_rfc3339()),
-        "deactivated": draft.disabled,
-        "hideEmail": false,
-    });
-    let response = client.send_create(&payload)?;
-    let created: SendCreateResponse =
-        serde_json::from_str(&response).map_err(CoreError::from)?;
-    Ok(SendLink { url: share_link(base_url, &created.access_id, &send_key_raw) })
+    // Wave10 审查修复 P0-2：线协议（disabled/deletionDate/顶层 password/
+    // E2EE）已统一在 send_extra::create_remote_send_opts——此处纯委托。
+    crate::bitwarden::send_extra::create_remote_send_opts(client, draft, false)
 }
 
 /// 拉取云端 Sends：`GET /api/sends` → 字段解密（用户密钥形态，见模块文档）。
@@ -174,7 +131,19 @@ pub fn create_remote_send(client: &mut BitwardenClient, draft: &SendItem) -> Res
 pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, CoreError> {
     let (user_key, _, _) = client.send_session()?;
     let response = client.send_list()?;
-    let dtos: Vec<SendDto> = serde_json::from_str(&response).map_err(CoreError::from)?;
+    // P0-2：官方信封 `{"object":"list","data":[...]}`；旧裸数组形态兼容。
+    let value: serde_json::Value = serde_json::from_str(&response).map_err(CoreError::from)?;
+    let array = match value.get("data").and_then(serde_json::Value::as_array) {
+        Some(items) => items.clone(),
+        None => value
+            .as_array()
+            .cloned()
+            .ok_or_else(|| CoreError::Format("GET /api/sends 响应非 list 信封或数组".into()))?,
+    };
+    let dtos: Vec<SendDto> = array
+        .iter()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect();
 
     let mut sends = Vec::with_capacity(dtos.len());
     for dto in dtos {
@@ -188,10 +157,11 @@ pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, Core
             // 名称或正文解密失败 / 缺正文 → 跳过该条。
             continue;
         };
+        // 口令：顶层 `password` 优先（官方位置），回退旧 `text.password`。
         let password = dto
-            .text
-            .as_ref()
-            .and_then(|payload| payload.password.as_deref())
+            .password
+            .as_deref()
+            .or_else(|| dto.text.as_ref().and_then(|payload| payload.password.as_deref()))
             .and_then(|raw| decrypt_field(user_key, raw))
             .map(SecretString::new);
         let notes = dto
@@ -210,7 +180,7 @@ pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, Core
             accessed: dto.access_count.unwrap_or(0),
             expires_at: dto.expiration_date,
             created_at: dto.creation_date.unwrap_or_else(Utc::now),
-            disabled: dto.deactivated,
+            disabled: dto.disabled,
         });
     }
     Ok(sends)
@@ -227,13 +197,6 @@ pub fn delete_remote_send(client: &BitwardenClient, send_id: &str) -> Result<(),
 fn decrypt_field(key: &UserKey, raw: &str) -> Option<String> {
     let enc = EncString::parse(raw).ok()?;
     key.decrypt_str(&enc).ok()
-}
-
-/// 空字符串 → `None`，否则加密为 EncString 协议字符串（`2.` 形态）。
-fn optional_encrypt_str(key: &UserKey, value: &str) -> Result<Option<String>, CoreError> {
-    (!value.is_empty())
-        .then(|| key.encrypt_str(value).map(|enc| enc.to_ciphertext()))
-        .transpose()
 }
 
 #[cfg(test)]
@@ -445,22 +408,26 @@ mod tests {
         let enc_user = |plain: &str| {
             user_key.encrypt_str(plain).expect("服务器侧字段加密失败").to_ciphertext()
         };
-        let list_body = serde_json::json!([
-            {
-                "id": "send-uuid-1",
-                "accessId": "access-abc-1",
-                "name": enc_user("云端分享密钥"),
-                "notes": enc_user("云端附注"),
-                "text": { "text": enc_user("云端正文中文"), "password": enc_user("云端口令") },
-                "maxAccessCount": 3,
-                "accessCount": 7,
-                "expirationDate": "2027-01-01T00:00:00+00:00",
-                "creationDate": "2026-01-01T00:00:00+00:00",
-                "deactivated": false,
-            },
-            // 脏数据：名称密文非法 → 该条被跳过（不毁掉整个列表）。
-            { "id": "send-bad", "name": "2.损坏的密文@@", "text": { "text": "x" } },
-        ])
+        let list_body = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "send-uuid-1",
+                    "accessId": "access-abc-1",
+                    "name": enc_user("云端分享密钥"),
+                    "notes": enc_user("云端附注"),
+                    "text": { "text": enc_user("云端正文中文") },
+                    "password": enc_user("云端口令"),
+                    "maxAccessCount": 3,
+                    "accessCount": 7,
+                    "expirationDate": "2027-01-01T00:00:00+00:00",
+                    "creationDate": "2026-01-01T00:00:00+00:00",
+                    "disabled": false,
+                },
+                // 脏数据：名称密文非法 → 该条被跳过（不毁掉整个列表）。
+                { "id": "send-bad", "name": "2.损坏的密文@@", "text": { "text": "x" } },
+            ],
+        })
         .to_string();
         let created_body = r#"{ "id": "send-uuid-1", "accessId": "access-abc-1" }"#.to_owned();
 
@@ -494,9 +461,10 @@ mod tests {
         assert_eq!(create.bearer.as_deref(), Some("Bearer at-send-1"), "Sends 请求应带会话头");
         let payload: serde_json::Value =
             serde_json::from_str(&create.body).expect("create 载荷解析失败");
-        assert_eq!(payload["type"].as_u64(), Some(u64::from(SEND_TYPE_TEXT)));
+        assert_eq!(payload["type"].as_u64(), Some(0_u64));
         assert_eq!(payload["hideEmail"], serde_json::Value::Bool(false));
-        assert_eq!(payload["deactivated"], serde_json::Value::Bool(false));
+        assert_eq!(payload["disabled"], serde_json::Value::Bool(false));
+        assert!(payload["deletionDate"].as_str().is_some(), "必填 deletionDate 缺失");
         assert_eq!(payload["maxAccessCount"].as_u64(), Some(3));
         assert_eq!(payload["text"]["hidden"], serde_json::Value::Bool(false));
         assert!(payload["expirationDate"].as_str().is_some(), "草稿带期限应上传 RFC3339");
@@ -521,7 +489,7 @@ mod tests {
             draft.text.as_str()
         );
         assert_eq!(
-            dec(payload["text"]["password"].as_str().expect("password 缺失")),
+            dec(payload["password"].as_str().expect("顶层 password 缺失")),
             "send-extra-pw"
         );
         assert_eq!(payload["notes"], serde_json::Value::Null, "空附注应序列化为 null");

@@ -168,6 +168,26 @@ fn get(ctx: &CliCtx, id_or_name: &str, allow_secrets: bool) -> Result<String, Cl
             }
         }
         ItemKind::Login(_) | ItemKind::Note => {}
+        // Wave 10 新类型：主秘密字段 + 备注（完整字段展示随 Track B/C 扩展）。
+        ItemKind::BankAccount(b) => {
+            pairs.push(("银行".into(), b.bank_name.clone()));
+            pairs.push(("账号".into(), secret_or_mask(reveal, &b.account_number)));
+            pairs.push(("有效期".into(), b.expiry.clone()));
+        }
+        ItemKind::DriversLicense(d) => {
+            pairs.push(("持证人".into(), d.full_name.clone()));
+            pairs.push(("驾照号".into(), secret_or_mask(reveal, &d.number)));
+            pairs.push(("有效期至".into(), d.expiry_date.clone()));
+        }
+        ItemKind::Passport(d) => {
+            pairs.push(("持证人".into(), d.full_name.clone()));
+            pairs.push(("护照号".into(), secret_or_mask(reveal, &d.number)));
+            pairs.push(("有效期至".into(), d.expiry_date.clone()));
+        }
+        ItemKind::GpgKey(g) => {
+            pairs.push(("指纹".into(), g.fingerprint.clone()));
+            pairs.push(("算法".into(), g.key_type.clone()));
+        }
     }
     for field in &item.fields {
         let value = if field.hidden && !reveal {

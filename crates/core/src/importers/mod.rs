@@ -1,21 +1,35 @@
 //! 多源迁移导入（Wave 4）：Bitwarden JSON / 1Password CSV / Chrome 密码 CSV /
 //! Firefox 密码 CSV → `Vec<VaultItem>` + `Vec<Folder>`。
 //!
+//! Wave 10 Track D（P1-20）新增 7 家：LastPass CSV、Dashlane CSV/JSON、
+//! Enpass JSON、Keeper CSV/JSON、NordPass CSV、Proton Pass CSV/JSON、
+//! Safari CSV（CSV 家族在 `extra_sources`，JSON 家族在
+//! `extra_sources_json`；格式取证链见各模块文档）。
+//!
 //! 契约见 `lib.rs`「importers」节：条目全部换新 UUID（`Vault::new_uuid()`）、
 //! 时间戳取当前；行级坏数据跳过不报错；整体非 CSV/JSON → `Err(Format)`；
 //! Bitwarden 加密导出 → `Err(Unsupported)`。TOTP 字段兼容 otpauth URI 与裸
-//! Base32 密钥两种形态。内部按源拆子模块（`bitwarden` / `csv_sources`），
-//! 公共 API 统一从本模块导出。
+//! Base32 密钥两种形态。内部按源拆子模块（`bitwarden` / `csv_sources` /
+//! `extra_sources`），公共 API 统一从本模块导出。
 
 mod bitwarden;
 mod csv_sources;
+mod extra_sources;
+mod extra_sources_json;
 
 use chrono::Utc;
 
-use crate::model::{Folder, SecretString, TotpConfig, VaultItem};
+use crate::model::{CustomField, Folder, SecretString, TotpConfig, VaultItem};
 
 pub use bitwarden::import_bitwarden_json;
 pub use csv_sources::{import_1password_csv, import_chrome_csv, import_firefox_csv};
+pub use extra_sources::{
+    import_dashlane, import_dashlane_csv, import_keeper, import_keeper_csv, import_lastpass_csv,
+    import_nordpass_csv, import_protonpass, import_protonpass_csv, import_safari_csv,
+};
+pub use extra_sources_json::{
+    import_dashlane_json, import_enpass_json, import_keeper_json, import_protonpass_json,
+};
 
 /// 一次导入的结果：条目 + 重建的文件夹。
 #[derive(Debug, Clone, Default)]
@@ -51,13 +65,25 @@ pub(crate) fn base_item(account_id: &str) -> VaultItem {
         password_changed_at: None,
         created_at: now,
         updated_at: now,
+    reprompt: false,
+    archived_at: None,
+    password_history: Vec::new(),
+    uri_match_modes: Default::default(),
     }
 }
 
-/// 解析源数据中的 TOTP 字段（失败一律放弃该字段，绝不报错）：
+/// 剥离 UTF-8 BOM（`\u{feff}`；Windows 导出工具常带，serde_json / csv
+/// 均不自动容忍——各导入器入口统一调用，P1-11）。
+pub(crate) fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// 解析源数据中的 TOTP 字段并写入条目（失败一律放弃该字段，绝不报错）：
 /// - `otpauth://` URI → [`crate::totp::parse_otpauth`]；
 /// - 裸 Base32 串（非空且只含 `A-Z2-7`）→ 默认参数配置；
-/// - 空串或其他无法识别的形态 → `None`。
+/// - 空串 → `None`；
+/// - **其他无法识别的形态**（P1-11）→ 原值保留为隐藏自定义字段
+///   `TOTP`（不臆造解析，也不丢用户数据）。
 pub(crate) fn parse_totp_field(raw: &str) -> Option<TotpConfig> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -73,6 +99,21 @@ pub(crate) fn parse_totp_field(raw: &str) -> Option<TotpConfig> {
         });
     }
     None
+}
+
+/// [`parse_totp_field`] 的条目写入形态：解析成功 → `item.totp`；
+/// 非空但无法解析 → 保留为隐藏自定义字段 `TOTP`（P1-11）。
+pub(crate) fn apply_totp(item: &mut VaultItem, raw: &str) {
+    match parse_totp_field(raw) {
+        Some(config) => item.totp = Some(config),
+        None if !raw.trim().is_empty() => item.fields.push(CustomField {
+            label: "TOTP".to_owned(),
+            value: SecretString::new(raw.to_owned()),
+            hidden: true,
+            kind: Default::default(),
+        }),
+        None => {}
+    }
 }
 
 #[cfg(test)]

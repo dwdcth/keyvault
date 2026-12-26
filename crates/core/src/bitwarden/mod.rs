@@ -10,8 +10,15 @@
 //!   Send key）；
 //! - [`client`]：`reqwest` blocking HTTP 客户端（prelogin / token / sync /
 //!   ciphers 写回），2FA 回调；
+//! - [`client_extra`]（Wave 10）：cipher 写回载荷全量编码 + 组织条目守卫、
+//!   2FA 重发邮件、refresh_token 续期、文件夹 CRUD / 回收站、Passkey
+//!   反向编码；
+//! - [`send_extra`]（Wave 10）：Sends 增强——hideEmail / PUT 编辑 /
+//!   removePassword / 文件 Send（v2 + multipart 直传）；
 //! - [`sync`]：拉取解密 → `crate::model::Vault` 合并（`revisionDate` 冲突
 //!   解决 + `ConflictPair` 捕获 + 本地脏标记）与写回推送支撑；
+//! - [`sync_extra`]（Wave 10）：解密侧扩展载荷解码（Card / Identity /
+//!   SshKey / fields / passwordHistory）；
 //! - [`conflict`]：冲突解决三分支（保留本地 / 采用远端 / 保留两者），
 //!   UI 冲突弹窗按钮直调的纯逻辑层。
 //!
@@ -21,13 +28,22 @@
 //! （prelogin → token → sync → 解密 → 创建 / 修改 → 冲突检测），绝不依赖外网。
 
 pub mod client;
+pub mod client_extra;
 pub mod conflict;
+pub mod dto_extra;
 pub mod enc;
 pub mod models;
+pub mod send_extra;
 pub mod sync;
+pub mod sync_extra;
 
 pub use client::{
     BitwardenClient, LoginSecrets, TwoFactorCallback, TwoFactorPrompt, TwoFactorProvider,
+};
+pub use client_extra::encode_fido2_credentials;
+pub use send_extra::{
+    create_remote_file_send, create_remote_send_opts, edit_remote_send,
+    remove_remote_send_password,
 };
 pub use enc::{EncString, MasterKey, UserKey, parse_private_key, rsa_private_decrypt, rsa_public_wrap};
 pub use models::{

@@ -299,11 +299,11 @@ fn watchtower_scan_reports_findings() {
     let v = parse_json(&watchtower_cmd::dispatch(&ctx, &WatchtowerCmd::Scan { json: true }).unwrap());
     assert!(v["score"].as_u64().unwrap() < 100, "含弱密码应 < 100");
     let total = v["total_findings"].as_u64().unwrap();
-    assert!(total >= 3, "弱密码 + 未开2FA + 不安全链接至少 3 项");
+    // Wave 10：MissingTfa 需 2fa.directory 索引数据，无数据零误报（跳过）。
+    assert!(total >= 2, "弱密码 + 不安全链接至少 2 项");
     let by_check = v["by_check"].as_object().unwrap();
     assert_eq!(by_check.len(), 8, "by_check 应覆盖 8 类");
     assert!(by_check["弱密码"].as_u64().unwrap() >= 1);
-    assert!(by_check["未开2FA"].as_u64().unwrap() >= 1);
     assert!(by_check["不安全链接"].as_u64().unwrap() >= 1);
     let findings = v["findings"].as_array().unwrap();
     assert_eq!(findings.len() as u64, total);

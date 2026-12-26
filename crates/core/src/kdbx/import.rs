@@ -1,9 +1,14 @@
 //! KeePass `.kdbx` 只读导入：`keepass 0.18.9` 真实解析 → KeyVault 条目映射。
 //!
-//! 返回 `(账户标签, 条目列表)`：标签取文件名主干（`vault.kdbx` → `vault`）；
-//! 条目的 `account_id` **留空字符串**，由调用方（app 的 `create_account`
-//! Kdbx 分支，见 `crates/app/src/views/modals.rs`）在导入后统一改写为
-//! 本账户 ID——导入器不假设账户身份。
+//! 两层入口：
+//! - [`import_kdbx`]：冻结契约签名（`lib.rs` `### kdbx` 段），返回
+//!   `(账户标签, 条目列表)`，条目 `account_id` 留空、`folder_id` 清空
+//!   （不建文件夹）；
+//! - [`import_kdbx_ex`]：Wave 10 Track D 全量导入——额外支持**密钥文件**、
+//!   **组链 → Folder 层级**（回收站组除外）、**附件迁入 `.kvlt.attachments`**
+//!   （经 [`crate::attachments::upload`] 封存，密钥由调用方从保险库主密码
+//!   派生）、**条目密码历史**（keepass entry history → `password_history`，
+//!   封顶 20），返回 [`KdbxImport`]（条目 + 重建的文件夹）。
 //!
 //! 字段映射：
 //! - `Title` / `UserName` / `Password` / `URL` / `Notes` → [`VaultItem`] 公共字段；
@@ -13,88 +18,231 @@
 //! - 内建字段以外的其余字段 → 自定义字段（受保护字段 `hidden = true`）；
 //! - KeePass entry `tags` → 条目标签；
 //! - `Times.expires == Some(true)` → `expires_at`；
-//! - 回收站组（`Meta.RecycleBinUUID`，含其子组）内的条目 → `deleted = true`；
+//! - 回收站组（`Meta.RecycleBinUUID`，含其子组）内的条目 → `deleted = true`
+//!   （整棵子树不建文件夹）；
 //! - 类型启发：无任何凭证要素（用户名 / 密码 / URL / TOTP 全空）→ `Note`，
 //!   否则 `Login`；
 //! - 条目 ID 重新分配（`Vault::new_uuid`），与本地保险库无碰撞。
-//!
-//! 附件本体不迁移（KeyVault 只存附件元数据，导入阶段无对应来源）。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use keepass::db::{Entry, EntryId, GroupId, GroupRef, Times, fields};
+use keepass::db::{Entry, EntryRef, GroupId, GroupRef, Times, fields};
 use keepass::{Database, DatabaseKey};
 
 use crate::error::CoreError;
 use crate::model::{
-    CustomField, ItemKind, LoginData, SecretString, TotpConfig, Vault, VaultItem,
+    AttachmentMeta, CustomField, Folder, ItemKind, LoginData, PasswordHistoryEntry, SecretString,
+    TotpConfig, Vault, VaultItem, PASSWORD_HISTORY_CAP,
 };
 use crate::totp::parse_otpauth;
 
-/// 导入 `.kdbx` 文件（只读）：`(账户标签 = 文件名主干, 条目列表)`。
+/// 全量导入结果：账户标签 + 条目 + 组链重建的文件夹。
+///
+/// 条目 `account_id` **留空字符串**，由调用方在导入后统一改写为本账户 ID
+/// （同 [`import_kdbx`] 契约）；`items` 的 `folder_id` 指向 `folders` 中的
+/// 新建文件夹（根组条目为 `None`）。
+#[derive(Debug, Clone, Default)]
+pub struct KdbxImport {
+    /// 账户标签（文件名主干）。
+    pub label: String,
+    /// 导入的条目。
+    pub items: Vec<VaultItem>,
+    /// 组链折叠出的文件夹（`parent_id` 层级；回收站组不参与）。
+    pub folders: Vec<Folder>,
+}
+
+/// 附件迁移落点：`.kvlt.attachments` 所属保险库路径 + 封存密钥
+/// （32 字节，与库文件同源自主密码派生，见 `attachments` 模块文档）。
+///
+/// 导入侧不提供（`None`）时附件不迁移（密文无法落盘），条目照常导入。
+pub struct AttachmentSink<'a> {
+    /// 保险库文件路径（附件目录 = `<vault>.kvlt.attachments`）。
+    pub vault_path: &'a Path,
+    /// 附件封存密钥（`crypto::derive_key` 派生）。
+    pub key: &'a [u8; 32],
+}
+
+/// 导入 `.kdbx` 文件（冻结契约签名）：`(账户标签 = 文件名主干, 条目列表)`。
+///
+/// 行为与 Wave 1 完全一致：不建文件夹（条目 `folder_id` 清空）、无密钥文件、
+/// 不迁移附件与密码历史。需要完整迁移能力时用 [`import_kdbx_ex`]。
 ///
 /// - 文件不存在等 IO 错误 → [`CoreError::Io`]；
-/// - keepass 解析失败 / 口令错误 → [`CoreError::Kdbx`]
-///   （底层 `keepass::db::DatabaseOpenError`，含密钥错误与解密失败）；
+/// - keepass 解析失败 / 口令错误 → [`CoreError::Kdbx`]；
 /// - 未提供口令（或口令为空白）时仍以**空密钥**尝试打开——加密库一律会因
-///   空密钥组件失败（`DatabaseOpenError::Key`），同样归入 [`CoreError::Kdbx`]；
-///   `Some("")` 与 `None` 语义一致。
+///   空密钥组件失败（`DatabaseOpenError::Key`），同样归入 [`CoreError::Kdbx`]。
 pub fn import_kdbx(
     path: &Path,
     password: Option<&str>,
 ) -> Result<(String, Vec<VaultItem>), CoreError> {
+    let import = import_kdbx_ex(path, password, None, None)?;
+    // 薄包装：文件夹不返回 → 条目 folder_id 一并清空（不悬空）。
+    let mut items = import.items;
+    for item in &mut items {
+        item.folder_id = None;
+    }
+    Ok((import.label, items))
+}
+
+/// 全量导入（Wave 10 Track D）：密钥文件 + 组链→文件夹 + 附件迁移 + 密码历史。
+///
+/// - `keyfile`：密钥文件路径（`DatabaseKey::with_keyfile`；与口令可同时使用，
+///   打开失败归入 [`CoreError::Kdbx`]，读取密钥文件失败为 [`CoreError::Io`]）；
+/// - `sink`：附件迁移落点（`None` 跳过附件）；单个附件迁移失败（如超过
+///   16 MiB 上限）**跳过该附件不报错**，其余照常；
+/// - 密码历史按 keepass 语义（最新在前）转换为「最旧在前」，封顶
+///   [`PASSWORD_HISTORY_CAP`]，跳过空密码与相邻重复值。
+pub fn import_kdbx_ex(
+    path: &Path,
+    password: Option<&str>,
+    keyfile: Option<&Path>,
+    sink: Option<&AttachmentSink<'_>>,
+) -> Result<KdbxImport, CoreError> {
     let mut file = fs::File::open(path)?;
-    let key = match password {
-        // 空白口令视同未提供。
-        Some(pw) if !pw.trim().is_empty() => DatabaseKey::new().with_password(pw),
-        _ => DatabaseKey::new(),
-    };
+    let key = build_key(password, keyfile)?;
     let database = Database::open(&mut file, key)?;
-    let label = account_label(path);
-    Ok((label, collect_items(&database)))
+    let mut import = collect_import(&database, sink);
+    import.label = account_label(path);
+    Ok(import)
+}
+
+/// 组装数据库密钥：口令（**空串视同未提供；纯空白口令保留**——P1-10：
+/// `is_empty` 判定，不再 `trim()` 后丢弃纯空格口令的语义）+ 可选密钥文件。
+pub(crate) fn build_key(
+    password: Option<&str>,
+    keyfile: Option<&Path>,
+) -> Result<DatabaseKey, CoreError> {
+    let mut key = DatabaseKey::new();
+    if let Some(pw) = password.filter(|pw| !pw.is_empty()) {
+        key = key.with_password(pw);
+    }
+    if let Some(kf) = keyfile {
+        let mut reader = fs::File::open(kf)?;
+        key = key.with_keyfile(&mut reader)?;
+    }
+    Ok(key)
+}
+
+/// 打开数据库并完成全量收集（条目 + 文件夹；`kdbx::sync` 拉取复用）。
+pub(crate) fn collect_import(
+    database: &Database,
+    sink: Option<&AttachmentSink<'_>>,
+) -> KdbxImport {
+    // 两遍：先收组链建文件夹表，再构造条目（EntryRef 不可跨遍暂存）。
+    let mut chains: Vec<Vec<String>> = Vec::new();
+    visit_entries(database, |_entry, _deleted, chain| {
+        if !chain.is_empty() {
+            chains.push(chain.to_vec());
+        }
+    });
+    let folder_ids = folders_from_chains(&chains);
+    let now = Utc::now();
+    let mut items = Vec::new();
+    visit_entries(database, |entry, deleted, chain| {
+        items.push(item_from_entry(&entry, deleted, chain, &folder_ids, sink, now));
+    });
+    KdbxImport {
+        label: String::new(),
+        items,
+        folders: folder_ids.into_values().collect(),
+    }
 }
 
 /// 账户标签 = 文件名主干（`/path/vault.kdbx` → `vault`；
 /// 无主干（如路径以 `..` 结尾）时退回整段路径文本）。
-fn account_label(path: &Path) -> String {
+pub(crate) fn account_label(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// 递归遍历根组收集全部条目；回收站组内条目标记 `deleted`。
-fn collect_items(database: &Database) -> Vec<VaultItem> {
+/// 先序遍历组树（回调式）：本组条目 + 递归子组；进入回收站后整棵子树
+/// 都算 deleted 且链为空。`EntryRef` 的生命周期绑定当前组节点，引用只在
+/// 回调内有效（keepass `entries()` 项自绑定，跨迭代收集不可行——HRTB
+/// `FnMut(EntryRef<'_>, …)` 是标准出路）。
+pub(crate) fn visit_entries<F>(database: &Database, mut f: F)
+where
+    F: FnMut(EntryRef<'_>, bool, &[String]),
+{
     let recycle_bin_id = database.recycle_bin().map(|group| group.id());
-    let mut ids: Vec<(EntryId, bool)> = Vec::new();
-    walk_group(database.root(), recycle_bin_id, false, &mut ids);
-    let now = Utc::now();
-    ids.into_iter()
-        .filter_map(|(id, deleted)| {
-            database.entry(id).map(|entry| to_item(&entry, deleted, now))
-        })
-        .collect()
+    visit_group(database.root(), recycle_bin_id, false, Vec::new(), &mut f);
 }
 
-/// 先序遍历组树：本组条目 + 递归子组（进入回收站后整棵子树都算 deleted）。
-fn walk_group(
+/// 递归主体：`prefix` 为父链（不含本组名）。
+fn visit_group<F>(
     group: GroupRef<'_>,
     recycle_bin_id: Option<GroupId>,
     in_recycle_bin: bool,
-    out: &mut Vec<(EntryId, bool)>,
-) {
+    prefix: Vec<String>,
+    f: &mut F,
+) where
+    F: FnMut(EntryRef<'_>, bool, &[String]),
+{
     let in_recycle_bin = in_recycle_bin || Some(group.id()) == recycle_bin_id;
+    // 本组有效链：回收站内清空；空名组不占链（名字为空的组折叠跳过）。
+    let chain = if in_recycle_bin {
+        Vec::new()
+    } else if group.name.is_empty() {
+        prefix.clone()
+    } else {
+        let mut chain = prefix.clone();
+        chain.push(group.name.clone());
+        chain
+    };
+    let child_chain = chain.clone();
     for entry in group.entries() {
-        out.push((entry.id(), in_recycle_bin));
+        let entry_chain = if in_recycle_bin { &[][..] } else { chain.as_slice() };
+        f(entry, in_recycle_bin, entry_chain);
     }
     for child in group.groups() {
-        walk_group(child, recycle_bin_id, in_recycle_bin, out);
+        visit_group(child, recycle_bin_id, in_recycle_bin, child_chain.clone(), f);
     }
 }
 
+/// 组名链 → 文件夹列表（每条唯一链前缀一个文件夹，`parent_id` 指向父链）。
+///
+/// 返回 `HashMap<Vec<String>, String>`（链 → 新文件夹 ID）供条目折叠引用。
+fn folders_from_chains(chains: &[Vec<String>]) -> HashMap<Vec<String>, Folder> {
+    let mut ids: HashMap<Vec<String>, Folder> = HashMap::new();
+    for chain in chains {
+        // 逐级前缀建文件夹：["工作","子文件夹"] → "工作" + "工作/子文件夹"
+        //（depth 升序保证父先入表，parent_id 可直接查前缀）。
+        for depth in 1..=chain.len() {
+            let prefix = chain[..depth].to_vec();
+            if !ids.contains_key(&prefix) {
+                let parent_id = if depth == 1 {
+                    None
+                } else {
+                    ids.get(&chain[..depth - 1]).map(|f| f.id.clone())
+                };
+                ids.insert(
+                    prefix,
+                    Folder {
+                        id: Vault::new_uuid(),
+                        name: chain[depth - 1].clone(),
+                        parent_id,
+                    },
+                );
+            }
+        }
+    }
+    ids
+}
+
 /// 单个 KeePass 条目 → KeyVault 条目（映射规则见模块文档）。
-fn to_item(entry: &Entry, deleted: bool, fallback_time: DateTime<Utc>) -> VaultItem {
+///
+/// `folder_ids` 来自 [`folders_from_chains`]；`sink` 提供时迁移附件。
+pub(crate) fn item_from_entry(
+    entry: &EntryRef<'_>,
+    deleted: bool,
+    chain: &[String],
+    folder_ids: &HashMap<Vec<String>, Folder>,
+    sink: Option<&AttachmentSink<'_>>,
+    fallback_time: DateTime<Utc>,
+) -> VaultItem {
     let username = entry.get_username().unwrap_or_default().to_owned();
     let password = entry.get_password().unwrap_or_default().to_owned();
     let url = entry
@@ -115,7 +263,7 @@ fn to_item(entry: &Entry, deleted: bool, fallback_time: DateTime<Utc>) -> VaultI
 
     VaultItem {
         id: Vault::new_uuid(),
-        // 调用方（modals.rs create_account）导入后统一改写为本账户 ID。
+        // 调用方（modals.rs create_account / kdbx::sync）导入后统一改写为本账户 ID。
         account_id: String::new(),
         name: entry.get_title().unwrap_or_default().to_owned(),
         username,
@@ -125,11 +273,13 @@ fn to_item(entry: &Entry, deleted: bool, fallback_time: DateTime<Utc>) -> VaultI
         notes,
         tags: entry.tags.clone(),
         fields: custom_fields(entry),
-        // 附件本体不入 KeyVault 库，导入阶段不迁移（仅元数据模型存在）。
-        attachments: Vec::new(),
+        attachments: migrate_attachments(entry, sink),
         kind,
-        // KeePass 组不映射为文件夹（本阶段无组→文件夹导入策略）。
-        folder_id: None,
+        folder_id: if chain.is_empty() {
+            None
+        } else {
+            folder_ids.get(chain).map(|f| f.id.clone())
+        },
         favorite: false,
         deleted,
         deleted_at: None,
@@ -145,6 +295,10 @@ fn to_item(entry: &Entry, deleted: bool, fallback_time: DateTime<Utc>) -> VaultI
             .last_modification
             .map(naive_to_utc)
             .unwrap_or(fallback_time),
+        reprompt: false,
+        archived_at: None,
+        password_history: password_history_of(entry, fallback_time),
+        uri_match_modes: Default::default(),
     }
 }
 
@@ -175,8 +329,91 @@ fn custom_fields(entry: &Entry) -> Vec<CustomField> {
             label: key.clone(),
             value: SecretString::new(value.get().to_string()),
             hidden: value.is_protected(),
+            kind: Default::default(),
         })
         .collect()
+}
+
+/// 条目密码历史：keepass `History`（最新在前）→ 最旧在前 `Vec`，封顶 20，
+/// 跳过空密码与相邻重复值；`changed_at` 取历史版本自身 `last_modification`。
+fn password_history_of(entry: &Entry, fallback_time: DateTime<Utc>) -> Vec<PasswordHistoryEntry> {
+    let Some(history) = entry.history.as_ref() else {
+        return Vec::new();
+    };
+    let mut out: Vec<PasswordHistoryEntry> = Vec::new();
+    for historical in history.get_entries() {
+        let password = historical.get_password().unwrap_or_default();
+        if password.is_empty() {
+            continue;
+        }
+        // 相邻重复（keepass 每次编辑都快照，密码未变的快照会成对出现）
+        // 只保留较新一份；迭代序为最新 → 最旧，`out.last()` 即相邻较新版本。
+        if out.last().is_some_and(|kept| kept.password.as_str() == password) {
+            continue;
+        }
+        out.push(PasswordHistoryEntry {
+            password: SecretString::new(password),
+            changed_at: historical
+                .times
+                .last_modification
+                .map(naive_to_utc)
+                .unwrap_or(fallback_time),
+        });
+        if out.len() >= PASSWORD_HISTORY_CAP {
+            break;
+        }
+    }
+    // 迭代序最新在前 → 反转成最旧在前（与 push_password_history 追加序一致）。
+    out.reverse();
+    out
+}
+
+/// 迁移条目附件：经 [`crate::attachments::upload`] 封入 `.kvlt.attachments`。
+///
+/// 无 sink / 单个附件失败（超上限等）→ 跳过该附件，不中断导入。
+fn migrate_attachments(
+    entry: &EntryRef<'_>,
+    sink: Option<&AttachmentSink<'_>>,
+) -> Vec<AttachmentMeta> {
+    let Some(sink) = sink else {
+        return Vec::new();
+    };
+    let item_id = entry.id().to_string();
+    let mut metas = Vec::new();
+    for (name, attachment) in entry.attachments_named() {
+        // 失败（超 16 MiB 上限等）跳过单个附件。
+        if let Ok(meta) = crate::attachments::upload(
+            sink.vault_path,
+            sink.key,
+            &item_id,
+            name,
+            guess_mime(name),
+            attachment.get(),
+        ) {
+            metas.push(meta);
+        }
+    }
+    metas
+}
+
+/// 按扩展名猜 MIME（仅元数据展示用；未知 → `application/octet-stream`）。
+fn guess_mime(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or_default();
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" => "text/plain",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        _ => "application/octet-stream",
+    }
 }
 
 /// 过期时间：`Times.expires == Some(true)` 时取 `Times.expiry`。
@@ -193,164 +430,5 @@ fn naive_to_utc(time: NaiveDateTime) -> DateTime<Utc> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 构造测试数据库：1 个登录条目（全字段）+ 1 个纯笔记条目 + 回收站组内
-    /// 1 个已删条目（`meta.recyclebin_uuid` 指向该组）。
-    fn fixture_database() -> Database {
-        let mut database = Database::new();
-        let bin_id;
-        {
-            let mut root = database.root_mut();
-            root.add_entry().edit(|entry| {
-                entry.set_unprotected(fields::TITLE, "GitHub");
-                entry.set_unprotected(fields::USERNAME, "octocat");
-                entry.set_protected(fields::PASSWORD, "hunter2");
-                entry.set_unprotected(fields::URL, "https://github.com");
-                entry.set_unprotected(fields::NOTES, "工作账号");
-                entry.set_unprotected(
-                    fields::OTP,
-                    "otpauth://totp/GitHub:octocat?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&algorithm=SHA1&digits=6&period=30",
-                );
-                entry.set_unprotected("自定义字段", "值");
-                entry.tags.push("dev".into());
-            });
-            // 纯笔记条目：只有标题 + 备注（类型启发应判为 Note）。
-            root.add_entry().edit(|entry| {
-                entry.set_unprotected(fields::TITLE, "服务器备忘");
-                entry.set_unprotected(fields::NOTES, "root 只允许密钥登录");
-            });
-            // 回收站组与其中的条目。
-            let mut bin = root.add_group();
-            bin.name = "回收站".into();
-            bin_id = bin.id();
-            bin.add_entry().edit(|entry| {
-                entry.set_unprotected(fields::TITLE, "旧账号");
-                entry.set_unprotected(fields::USERNAME, "old-user");
-            });
-        }
-        // 标记回收站组（保存后随 XML 元数据往返）。
-        database.meta.recyclebin_uuid = Some(bin_id.uuid());
-        database
-    }
-
-    /// 用 keepass 自身（`save_kdbx4` feature）把测试库写成真实 `.kdbx` 文件。
-    fn write_fixture(path: &Path) {
-        // save 只需 &self，无需 mut 绑定。
-        let database = fixture_database();
-        let mut buffer = Vec::new();
-        database
-            .save(
-                &mut buffer,
-                DatabaseKey::new().with_password("主密码"),
-            )
-            .expect("保存测试库失败");
-        fs::write(path, &buffer).expect("写盘失败");
-    }
-
-    #[test]
-    fn roundtrip_real_kdbx_file() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("示例库.kdbx");
-        write_fixture(&path);
-
-        let (label, items) = import_kdbx(&path, Some("主密码")).expect("导入失败");
-        // 账户标签 = 文件名主干。
-        assert_eq!(label, "示例库");
-        assert_eq!(items.len(), 3);
-        assert!(items.iter().all(|item| item.account_id.is_empty()));
-
-        // ---- 登录条目：全字段映射 ----
-        let login = items
-            .iter()
-            .find(|item| item.name == "GitHub")
-            .expect("缺登录条目");
-        assert!(matches!(login.kind, ItemKind::Login(_)));
-        assert_eq!(login.username, "octocat");
-        assert_eq!(login.password.as_str(), "hunter2");
-        assert_eq!(login.urls, ["https://github.com".to_owned()]);
-        assert_eq!(login.notes, "工作账号");
-        assert_eq!(login.tags, ["dev".to_owned()]);
-        let totp = login.totp.as_ref().expect("TOTP 未映射");
-        assert_eq!(totp.secret.as_str(), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
-        assert_eq!(totp.digits, 6);
-        assert_eq!(totp.period, 30);
-        // 自定义字段（内建字段全部跳过）。
-        assert_eq!(login.fields.len(), 1);
-        assert_eq!(login.fields[0].label, "自定义字段");
-        assert_eq!(login.fields[0].value.as_str(), "值");
-        assert!(!login.deleted);
-        assert_eq!(login.folder_id, None);
-        // 时间字段来自 KeePass Times（秒精度，不晚于现在）。
-        assert!(login.created_at <= Utc::now());
-        assert!(login.updated_at <= Utc::now());
-
-        // ---- 纯笔记条目：无凭证要素 → Note ----
-        let note = items
-            .iter()
-            .find(|item| item.name == "服务器备忘")
-            .expect("缺笔记条目");
-        assert!(matches!(note.kind, ItemKind::Note));
-        assert_eq!(note.notes, "root 只允许密钥登录");
-        assert_eq!(note.username, "");
-        assert!(note.totp.is_none());
-
-        // ---- 回收站条目：deleted 标记 ----
-        let trashed = items
-            .iter()
-            .find(|item| item.name == "旧账号")
-            .expect("缺回收站条目");
-        assert!(trashed.deleted);
-        assert_eq!(trashed.username, "old-user");
-    }
-
-    #[test]
-    fn missing_file_is_io_error() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let err =
-            import_kdbx(&dir.path().join("nope.kdbx"), Some("pw")).unwrap_err();
-        assert!(matches!(err, CoreError::Io(_)), "实际: {err:?}");
-    }
-
-    #[test]
-    fn garbage_bytes_is_kdbx_error() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("garbage.kdbx");
-        // 垃圾字节（不是任何合法的 KDB/KDBX 版本签名）→ VersionParse 失败。
-        let garbage = [0xDEu8, 0xAD, 0xBE, 0xEF].repeat(32);
-        fs::write(&path, &garbage).expect("写入失败");
-        let err = import_kdbx(&path, Some("pw")).unwrap_err();
-        assert!(matches!(err, CoreError::Kdbx(_)), "实际: {err:?}");
-    }
-
-    #[test]
-    fn wrong_password_is_kdbx_error() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("vault.kdbx");
-        write_fixture(&path);
-        let err = import_kdbx(&path, Some("错误口令")).unwrap_err();
-        assert!(matches!(err, CoreError::Kdbx(_)), "实际: {err:?}");
-    }
-
-    #[test]
-    fn missing_or_blank_password_is_kdbx_error() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let path = dir.path().join("vault.kdbx");
-        write_fixture(&path);
-        // 未提供口令：空密钥组件错误（DatabaseOpenError::Key）。
-        let err = import_kdbx(&path, None).unwrap_err();
-        assert!(matches!(err, CoreError::Kdbx(_)), "实际: {err:?}");
-        // 空白口令与未提供同语义。
-        let err = import_kdbx(&path, Some("   ")).unwrap_err();
-        assert!(matches!(err, CoreError::Kdbx(_)), "实际: {err:?}");
-    }
-
-    #[test]
-    fn account_label_falls_back_to_full_path() {
-        assert_eq!(account_label(Path::new("/x/vault.kdbx")), "vault");
-        assert_eq!(account_label(Path::new("多段 名.kdbx")), "多段 名");
-        // 无主干（如 `..`）→ 退回整段路径。
-        assert_eq!(account_label(Path::new("..")), "..");
-    }
-}
+#[path = "import_tests.rs"]
+mod tests;

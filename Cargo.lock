@@ -3174,6 +3174,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "png",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3324,7 +3325,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -5848,6 +5848,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb8f66132fd504638c9d9ac637c076e8bf1f2a7f08b5a4391e420cf032f607b0"
 dependencies = [
  "base64ct",
+ "crypto-bigint 0.7.12",
  "ctutils",
  "digest 0.11.3",
  "pem-rfc7468 1.0.0",
@@ -5887,7 +5888,9 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "ed25519-dalek 3.0.0",
  "ml-dsa",
+ "p256 0.14.0",
  "rand_core 0.10.1",
+ "rsa 0.10.0",
  "sec1 0.8.1",
  "sha2 0.11.3",
  "signature 3.0.0",

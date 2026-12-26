@@ -41,6 +41,14 @@ fn demo_cfg() -> AppConfig {
         email_relay: Default::default(),
         daemon: Default::default(),
         lan: Default::default(),
+    watchtower_opts: Default::default(),
+    generator_opts: Default::default(),
+    allow_screenshots: false,
+    lock_after_reboot: false,
+    launch_at_login: false,
+    attachment_max_mb: 16,
+    language: "zh-CN".to_owned(),
+    auto_type_hotkey: "ctrl-alt-t".to_owned(),
     }
 }
 

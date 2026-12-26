@@ -1,6 +1,17 @@
 //! 高级搜索字段限定语法（Wave 4）：`user:` / `site:` / `tag:` / `type:` /
 //! `has:totp` / `is:fav` 等限定词 + 双引号值 + 普通关键词（AND 语义）。
 //!
+//! Wave 10 扩展（Track B P1-8 / P1-3 / P1-4）：
+//! - `-` 否定前缀：`-关键词`、`-user:x`、`-has:totp`（布尔限定取反）；
+//! - `email:` 限定（用户名或 Identity 邮箱子串）；
+//! - `field:` 限定（自定义字段名或值子串）；
+//! - `attachment:` 限定（附件名子串）；
+//! - `is:archived`（归档视图）/ `is:reprompt`（主密码重验条目）。
+//!
+//! Wave 10 Track 3（P1-11）：
+//! - `-type:` / `-kind:` 否定（命中任一否定类型即排除）；
+//! - 矛盾布尔限定（如 `is:archived -is:archived`）→ 恒空集（非后写覆盖）。
+//!
 //! 契约见 `lib.rs`「search_query」节：未知前缀整 token 按普通关键词处理，
 //! 绝不 panic；`search::filter_items` 内部经 [`parse`] + [`matches_item`]
 //! 接线（带 [`QueryContext`] 的名字级 folder/account 匹配由
@@ -10,11 +21,38 @@ use std::collections::BTreeMap;
 
 use crate::model::{ItemKindTag, VaultItem};
 
+/// 否定限定的匹配维度（`-user:x` 等）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegField {
+    /// `-user:` / `-username:`。
+    User,
+    /// `-url:` / `-site:` / `-domain:`。
+    Url,
+    /// `-name:` / `-title:`。
+    Name,
+    /// `-note:`。
+    Note,
+    /// `-tag:`。
+    Tag,
+    /// `-folder:`。
+    Folder,
+    /// `-account:`。
+    Account,
+    /// `-field:`。
+    Field,
+    /// `-email:`。
+    Email,
+    /// `-attachment:`。
+    Attachment,
+}
+
 /// 解析后的结构化查询（全部维度 AND 组合）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedQuery {
     /// 无前缀普通关键词（AND；沿用 `search.rs` 的字段档位语义）。
     pub keywords: Vec<String>,
+    /// 否定关键词（`-git`；任一命中即排除）。
+    pub neg_keywords: Vec<String>,
     /// `user:` / `username:` 限定（用户名子串）。
     pub user: Vec<String>,
     /// `url:` / `site:` / `domain:` 限定（任一 URL 子串）。
@@ -31,16 +69,36 @@ pub struct ParsedQuery {
     pub account: Vec<String>,
     /// `type:` / `kind:` 限定（英文 tag 名或中文标签，可多个）。
     pub kind: Vec<String>,
-    /// `has:totp` 出现 → `Some(true)`。
+    /// `-type:` / `-kind:` 否定限定（P1-11：命中任一否定值即排除，与正向
+    /// 多值 OR 的语义对偶）。
+    pub neg_kind: Vec<String>,
+    /// `email:` 限定（用户名或 Identity 邮箱子串，Wave 10）。
+    pub email: Vec<String>,
+    /// `field:` 限定（自定义字段名或值子串，Wave 10）。
+    pub field: Vec<String>,
+    /// `attachment:` 限定（附件名子串，Wave 10）。
+    pub attachment: Vec<String>,
+    /// 否定子串限定（`-user:x` 等；命中即排除）。
+    pub neg: Vec<(NegField, String)>,
+    /// `has:totp` / `-has:totp` → `Some(true)` / `Some(false)`。
     pub has_totp: Option<bool>,
-    /// `has:attachment` 出现 → `Some(true)`。
+    /// `has:attachment` / `-has:attachment`。
     pub has_attachment: Option<bool>,
-    /// `has:passkey` 出现 → `Some(true)`。
+    /// `has:passkey` / `-has:passkey`。
     pub has_passkey: Option<bool>,
-    /// `is:fav` 出现 → `Some(true)`。
+    /// `is:fav` / `-is:fav`。
     pub is_fav: Option<bool>,
-    /// `is:trash` 出现 → `Some(true)`。
+    /// `is:trash` / `-is:trash`。
     pub is_trash: Option<bool>,
+    /// `is:archived` / `-is:archived`（Wave 10；默认列表已排除归档，
+    /// `Some(true)` 显式只看归档，`Some(false)` 与缺省等价）。
+    pub is_archived: Option<bool>,
+    /// `is:reprompt`（Wave 10：主密码重验条目）。
+    pub is_reprompt: Option<bool>,
+    /// 矛盾布尔限定标记（P1-11）：同一布尔维度先正后负（如
+    /// `is:archived -is:archived`）——解析时置位，匹配恒为空集
+    ///（此前「后写覆盖」会静默丢掉前一个限定，语义误导）。
+    pub contradiction: bool,
 }
 
 /// 名字级匹配上下文（ID → 显示名；缺省空表时 folder:/account: 退化为 ID 子串）。
@@ -114,41 +172,115 @@ fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
     }
 }
 
-/// 单 token 归类：合法前缀 → 对应维度；未知前缀 / 空值 / 未知 has-is 值 →
-/// 整 token（含冒号）原样进 keywords（保持原大小写）。
+/// 单 token 归类：`-` 前缀 + 含 `:` → 否定限定；合法前缀 → 对应维度；
+/// 未知前缀 / 空值 / 未知 has-is 值 → 整 token（含冒号）原样进 keywords。
 fn classify(token: &str, q: &mut ParsedQuery) {
-    let Some(colon) = token.find(':') else {
-        q.keywords.push(token.to_owned());
+    // 否定前缀：`-user:x` / `-git`（裸 `-` 落回普通关键词路径）。
+    if let Some(rest) = token.strip_prefix('-') {
+        if rest.is_empty() {
+            q.keywords.push(token.to_owned());
+        } else if rest.contains(':') {
+            // 未消化（空值 / 未知前缀）→ 保留**原 token**（含 `-`）进 keywords。
+            if !classify_limiter(rest, q, true) {
+                q.keywords.push(token.to_owned());
+            }
+        } else {
+            q.neg_keywords.push(rest.to_owned());
+        }
         return;
+    }
+    if token.contains(':') {
+        if !classify_limiter(token, q, false) {
+            q.keywords.push(token.to_owned());
+        }
+    } else {
+        q.keywords.push(token.to_owned());
+    }
+}
+
+/// 带 `:` 的 token 归类（`negated = true` 表示经 `-` 前缀进入）。
+/// 返回是否已消化；`false` = 空值 / 未知前缀 / 未知 has-is 值（调用方把
+/// 原 token 兜底进 keywords）。
+fn classify_limiter(token: &str, q: &mut ParsedQuery, negated: bool) -> bool {
+    let Some(colon) = token.find(':') else {
+        return false;
     };
     let prefix = token[..colon].to_ascii_lowercase();
     let value = unquote(&token[colon + 1..]);
     if value.is_empty() {
-        // `user:` / `user:""` → 按普通关键词处理。
-        q.keywords.push(token.to_owned());
-        return;
+        // `user:` / `user:""` → 按普通关键词处理（由调用方保留原 token）。
+        return false;
     }
-    match prefix.as_str() {
-        "user" | "username" => q.user.push(value),
-        "url" | "site" | "domain" => q.url.push(value),
-        "name" | "title" => q.name.push(value),
-        "note" => q.note.push(value),
-        "tag" => q.tag.push(value),
-        "folder" => q.folder.push(value),
-        "account" => q.account.push(value),
-        "type" | "kind" => q.kind.push(value),
+    // 子串限定维度：正向入各自 Vec，负向入 `neg`。
+    let dim = match prefix.as_str() {
+        "user" | "username" => Some(NegField::User),
+        "url" | "site" | "domain" => Some(NegField::Url),
+        "name" | "title" => Some(NegField::Name),
+        "note" => Some(NegField::Note),
+        "tag" => Some(NegField::Tag),
+        "folder" => Some(NegField::Folder),
+        "account" => Some(NegField::Account),
+        "field" => Some(NegField::Field),
+        "email" => Some(NegField::Email),
+        "attachment" | "file" => Some(NegField::Attachment),
+        _ => None,
+    };
+    if let Some(dim) = dim {
+        if negated {
+            q.neg.push((dim, value));
+        } else {
+            match dim {
+                NegField::User => q.user.push(value),
+                NegField::Url => q.url.push(value),
+                NegField::Name => q.name.push(value),
+                NegField::Note => q.note.push(value),
+                NegField::Tag => q.tag.push(value),
+                NegField::Folder => q.folder.push(value),
+                NegField::Account => q.account.push(value),
+                NegField::Field => q.field.push(value),
+                NegField::Email => q.email.push(value),
+                NegField::Attachment => q.attachment.push(value),
+            }
+        }
+        return true;
+    }
+    let flag = match prefix.as_str() {
+        "type" | "kind" => {
+            // P1-11：`-type:` / `-kind:` 否定——命中任一否定值即排除。
+            if negated {
+                q.neg_kind.push(value);
+            } else {
+                q.kind.push(value);
+            }
+            return true;
+        }
         "has" => match value.to_ascii_lowercase().as_str() {
-            "totp" => q.has_totp = Some(true),
-            "attachment" => q.has_attachment = Some(true),
-            "passkey" => q.has_passkey = Some(true),
-            _ => q.keywords.push(token.to_owned()),
+            "totp" => Some(&mut q.has_totp),
+            "attachment" => Some(&mut q.has_attachment),
+            "passkey" => Some(&mut q.has_passkey),
+            _ => None,
         },
         "is" => match value.to_ascii_lowercase().as_str() {
-            "fav" | "favorite" => q.is_fav = Some(true),
-            "trash" | "deleted" => q.is_trash = Some(true),
-            _ => q.keywords.push(token.to_owned()),
+            "fav" | "favorite" => Some(&mut q.is_fav),
+            "trash" | "deleted" => Some(&mut q.is_trash),
+            "archived" | "archive" => Some(&mut q.is_archived),
+            "reprompt" => Some(&mut q.is_reprompt),
+            _ => None,
         },
-        _ => q.keywords.push(token.to_owned()),
+        _ => None,
+    };
+    match flag {
+        Some(slot) => {
+            // P1-11：同维度先正后负 = 矛盾限定 → 空集（标记后仍写槽位，
+            // matches_item 开头短路 false）。
+            let desired = !negated;
+            if slot.is_some_and(|prev| prev != desired) {
+                q.contradiction = true;
+            }
+            *slot = Some(desired);
+            true
+        }
+        None => false,
     }
 }
 
@@ -181,22 +313,23 @@ fn unquote(value: &str) -> String {
 /// 条目是否满足整组限定条件（AND；`keywords` 亦参与 AND）。
 ///
 /// 无任何条件 → `true`。全部维度语义见 `lib.rs` 契约（子串不敏感）。
+/// Wave 10：普通关键词与 `field:` 覆盖自定义字段名 / 值，`attachment:`
+/// 覆盖附件名，`email:` 覆盖用户名与 Identity 邮箱；`-` 前缀取反。
 pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bool {
-    // 普通关键词：每个词命中 name / username / 任一 url / notes / 任一 tag。
+    // P1-11：矛盾布尔限定（`is:archived -is:archived` 等）→ 恒空集。
+    if q.contradiction {
+        return false;
+    }
+    // 普通关键词：每个词命中 name / username / 任一 url / notes / 任一 tag /
+    // 自定义字段名或值 / 附件名 / Identity 邮箱（Wave 10 覆盖面）。
     for keyword in &q.keywords {
-        let needle = keyword.to_lowercase();
-        let hit = item.name.to_lowercase().contains(&needle)
-            || item.username.to_lowercase().contains(&needle)
-            || item
-                .urls
-                .iter()
-                .any(|u| u.to_lowercase().contains(&needle))
-            || item.notes.to_lowercase().contains(&needle)
-            || item
-                .tags
-                .iter()
-                .any(|t| t.to_lowercase().contains(&needle));
-        if !hit {
+        if !keyword_hit(item, keyword) {
+            return false;
+        }
+    }
+    // 否定关键词：任一命中即排除。
+    for keyword in &q.neg_keywords {
+        if keyword_hit(item, keyword) {
             return false;
         }
     }
@@ -223,6 +356,21 @@ pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bo
     }
     for v in &q.tag {
         if !item.tags.iter().any(|t| contains_ci(t, v)) {
+            return false;
+        }
+    }
+    for v in &q.field {
+        if !field_hit(item, v) {
+            return false;
+        }
+    }
+    for v in &q.email {
+        if !email_hit(item, v) {
+            return false;
+        }
+    }
+    for v in &q.attachment {
+        if !item.attachments.iter().any(|a| contains_ci(&a.name, v)) {
             return false;
         }
     }
@@ -263,23 +411,132 @@ pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bo
             return false;
         }
     }
-    // has: / is: 布尔限定。
+    // P1-11：-type: / -kind: 否定——条目类型命中任一否定值即排除
+    //（`-type:login -type:note` = 两类都排除）。
+    if !q.neg_kind.is_empty() {
+        let english = kind_english(item.kind_tag());
+        let chinese = item.kind_tag().label().to_lowercase();
+        let excluded = q.neg_kind.iter().any(|v| {
+            let needle = v.to_lowercase();
+            needle == "all" || needle == english || needle == chinese
+        });
+        if excluded {
+            return false;
+        }
+    }
+    // 否定子串限定（-user:x 等）：正向谓词命中即排除。
+    for (dim, v) in &q.neg {
+        let hit = match dim {
+            NegField::User => contains_ci(&item.username, v),
+            NegField::Url => item.urls.iter().any(|u| contains_ci(u, v)),
+            NegField::Name => contains_ci(&item.name, v),
+            NegField::Note => contains_ci(&item.notes, v),
+            NegField::Tag => item.tags.iter().any(|t| contains_ci(t, v)),
+            NegField::Folder => item.folder_id.as_deref().is_some_and(|fid| {
+                contains_ci(fid, v)
+                    || ctx
+                        .folder_names
+                        .get(fid)
+                        .is_some_and(|name| contains_ci(name, v))
+            }),
+            NegField::Account => {
+                contains_ci(&item.account_id, v)
+                    || ctx
+                        .account_labels
+                        .get(&item.account_id)
+                        .is_some_and(|label| contains_ci(label, v))
+            }
+            NegField::Field => field_hit(item, v),
+            NegField::Email => email_hit(item, v),
+            NegField::Attachment => {
+                item.attachments.iter().any(|a| contains_ci(&a.name, v))
+            }
+        };
+        if hit {
+            return false;
+        }
+    }
+    // has: / is: 布尔限定（Some(false) 为取反形态，Wave 10）。
     if q.has_totp == Some(true) && item.totp.is_none() {
+        return false;
+    }
+    if q.has_totp == Some(false) && item.totp.is_some() {
         return false;
     }
     if q.has_attachment == Some(true) && item.attachments.is_empty() {
         return false;
     }
+    if q.has_attachment == Some(false) && !item.attachments.is_empty() {
+        return false;
+    }
     if q.has_passkey == Some(true) && !has_passkey(item, ctx) {
+        return false;
+    }
+    if q.has_passkey == Some(false) && has_passkey(item, ctx) {
         return false;
     }
     if q.is_fav == Some(true) && !item.favorite {
         return false;
     }
+    if q.is_fav == Some(false) && item.favorite {
+        return false;
+    }
     if q.is_trash == Some(true) && !item.deleted {
         return false;
     }
+    if q.is_trash == Some(false) && item.deleted {
+        return false;
+    }
+    if q.is_archived == Some(true) && !item.is_archived() {
+        return false;
+    }
+    if q.is_archived == Some(false) && item.is_archived() {
+        return false;
+    }
+    if q.is_reprompt == Some(true) && !item.reprompt {
+        return false;
+    }
+    if q.is_reprompt == Some(false) && item.reprompt {
+        return false;
+    }
     true
+}
+
+/// 普通关键词命中（子串不敏感；Wave 10 覆盖自定义字段 / 附件名 / 邮箱）。
+fn keyword_hit(item: &VaultItem, keyword: &str) -> bool {
+    let needle = keyword.to_lowercase();
+    item.name.to_lowercase().contains(&needle)
+        || item.username.to_lowercase().contains(&needle)
+        || item.urls.iter().any(|u| u.to_lowercase().contains(&needle))
+        || item.notes.to_lowercase().contains(&needle)
+        || item.tags.iter().any(|t| t.to_lowercase().contains(&needle))
+        || field_hit(item, &needle)
+        || item
+            .attachments
+            .iter()
+            .any(|a| a.name.to_lowercase().contains(&needle))
+        || identity_email(item).is_some_and(|e| e.to_lowercase().contains(&needle))
+}
+
+/// `field:` / `-field:` 谓词：字段名或值子串命中。
+fn field_hit(item: &VaultItem, v: &str) -> bool {
+    item.fields
+        .iter()
+        .any(|f| contains_ci(&f.label, v) || contains_ci(f.value.as_str(), v))
+}
+
+/// `email:` / `-email:` 谓词：用户名或 Identity 邮箱子串命中。
+fn email_hit(item: &VaultItem, v: &str) -> bool {
+    contains_ci(&item.username, v)
+        || identity_email(item).is_some_and(|e| contains_ci(e, v))
+}
+
+/// Identity 条目的邮箱字段（其他类型无）。
+fn identity_email(item: &VaultItem) -> Option<&str> {
+    match &item.kind {
+        crate::model::ItemKind::Identity(data) => Some(data.email.as_str()),
+        _ => None,
+    }
 }
 
 /// 是否含任一限定词（纯关键词查询 → `false`，走 `search.rs` 原排序路径）。
@@ -292,11 +549,20 @@ pub fn has_limiters(q: &ParsedQuery) -> bool {
         && q.folder.is_empty()
         && q.account.is_empty()
         && q.kind.is_empty()
+        && q.neg_kind.is_empty()
+        && q.email.is_empty()
+        && q.field.is_empty()
+        && q.attachment.is_empty()
+        && q.neg.is_empty()
+        && q.neg_keywords.is_empty()
         && q.has_totp.is_none()
         && q.has_attachment.is_none()
         && q.has_passkey.is_none()
         && q.is_fav.is_none()
-        && q.is_trash.is_none())
+        && q.is_trash.is_none()
+        && q.is_archived.is_none()
+        && q.is_reprompt.is_none()
+        && !q.contradiction)
 }
 
 /// 子串不敏感包含。
@@ -314,6 +580,10 @@ fn kind_english(tag: ItemKindTag) -> &'static str {
         ItemKindTag::Note => "note",
         ItemKindTag::SshKey => "ssh",
         ItemKindTag::Env => "env",
+        ItemKindTag::BankAccount => "bank",
+        ItemKindTag::DriversLicense => "license",
+        ItemKindTag::Passport => "passport",
+        ItemKindTag::GpgKey => "gpg",
     }
 }
 
@@ -329,300 +599,13 @@ fn has_passkey(item: &VaultItem, ctx: &QueryContext) -> bool {
     }) || item.fields.iter().any(|f| f.label == "passkey")
 }
 
+// 内联测试整体拆分至独立文件（行数红线；`#[path]` 挂载为
+// `search_query::tests`，`use super::*` 语义不变）。
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{
-        AttachmentMeta, CustomField, ItemKind, LoginData, SecretString, TotpAlgorithm, TotpConfig,
-    };
-    use chrono::Utc;
+#[path = "search_query_tests.rs"]
+mod tests;
 
-    /// 最小登录条目。
-    fn entry(id: &str, name: &str) -> VaultItem {
-        VaultItem {
-            id: id.into(),
-            account_id: "acc-1".into(),
-            name: name.into(),
-            username: format!("user-{id}"),
-            password: SecretString::new("irrelevant"),
-            urls: vec![],
-            totp: None,
-            notes: String::new(),
-            tags: vec![],
-            fields: vec![],
-            attachments: vec![],
-            kind: ItemKind::Login(LoginData::default()),
-            folder_id: None,
-            favorite: false,
-            deleted: false,
-            deleted_at: None,
-            expires_at: None,
-            password_changed_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        }
-    }
-
-    fn totp() -> TotpConfig {
-        TotpConfig {
-            algorithm: TotpAlgorithm::Sha1,
-            digits: 6,
-            period: 30,
-            secret: SecretString::new("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
-            issuer: None,
-            account_name: None,
-        }
-    }
-
-    #[test]
-    fn empty_query_has_no_limiters() {
-        let q = parse("   ");
-        assert!(!has_limiters(&q));
-        assert!(q.keywords.is_empty());
-    }
-
-    #[test]
-    fn has_limiters_detects_each_dimension() {
-        for q in [
-            ParsedQuery {
-                user: vec!["a".into()],
-                ..Default::default()
-            },
-            ParsedQuery {
-                is_trash: Some(true),
-                ..Default::default()
-            },
-        ] {
-            assert!(has_limiters(&q));
-        }
-    }
-
-    #[test]
-    fn parse_prefixes_and_aliases() {
-        let q = parse(
-            "user:alice username:bob url:u1 site:u2 domain:u3 name:n1 title:n2 \
-             note:备忘 tag:dev folder:f1 account:a1 type:login kind:card",
-        );
-        assert_eq!(q.user, ["alice", "bob"]);
-        assert_eq!(q.url, ["u1", "u2", "u3"]);
-        assert_eq!(q.name, ["n1", "n2"]);
-        assert_eq!(q.note, ["备忘"]);
-        assert_eq!(q.tag, ["dev"]);
-        assert_eq!(q.folder, ["f1"]);
-        assert_eq!(q.account, ["a1"]);
-        assert_eq!(q.kind, ["login", "card"]);
-        assert!(q.keywords.is_empty());
-        // 前缀大小写不敏感。
-        let q = parse("USER:x NAME:y Is:fav");
-        assert_eq!(q.user, ["x"]);
-        assert_eq!(q.name, ["y"]);
-        assert_eq!(q.is_fav, Some(true));
-    }
-
-    #[test]
-    fn parse_has_and_is_flags() {
-        let q = parse("has:totp has:attachment has:passkey is:fav is:favorite is:trash is:deleted");
-        assert_eq!(q.has_totp, Some(true));
-        assert_eq!(q.has_attachment, Some(true));
-        assert_eq!(q.has_passkey, Some(true));
-        assert_eq!(q.is_fav, Some(true));
-        assert_eq!(q.is_trash, Some(true));
-        // 同一 flag 重复出现仍为 Some(true)。
-        assert_eq!(parse("is:fav is:fav").is_fav, Some(true));
-    }
-
-    #[test]
-    fn parse_quoted_value_keeps_spaces() {
-        let q = parse("name:\"My Bank\" git");
-        assert_eq!(q.name, ["My Bank"]);
-        assert_eq!(q.keywords, ["git"]);
-        // 引号内含冒号与前缀样文本：值内不再解析前缀。
-        let q = parse("note:\"see user:x and tag:y\"");
-        assert_eq!(q.note, ["see user:x and tag:y"]);
-        // 值内空白不断开（多词引号值）。
-        let q = parse("url:\"https://example.com/a b\"");
-        assert_eq!(q.url, ["https://example.com/a b"]);
-        // 未配对引号取到串尾（保留开引号），不 panic。
-        let q = parse("name:\"unclosed");
-        assert_eq!(q.name, ["\"unclosed"]);
-    }
-
-    #[test]
-    fn parse_unknown_prefix_and_empty_value_fall_back() {
-        // 未知前缀 → 整 token（含冒号、原大小写）进 keywords。
-        let q = parse("foo:Bar git");
-        assert_eq!(q.keywords, ["foo:Bar", "git"]);
-        // 未知 has:/is: 值 → 同样兜底。
-        let q = parse("has:rocket is:maybe");
-        assert_eq!(q.keywords, ["has:rocket", "is:maybe"]);
-        assert_eq!(q.has_totp, None);
-        assert!(!has_limiters(&q));
-        // 前缀有冒号但值为空 → 普通关键词。
-        let q = parse("user: tag:");
-        assert_eq!(q.keywords, ["user:", "tag:"]);
-        // 关键词保持原大小写（调用方统一小写）。
-        let q = parse("GitHub");
-        assert_eq!(q.keywords, ["GitHub"]);
-        // url: 值本身含冒号（首个冒号定前缀）。
-        let q = parse("url:https://example.com");
-        assert_eq!(q.url, ["https://example.com"]);
-    }
-
-    #[test]
-    fn matches_keywords_and_field_limiters() {
-        let mut item = entry("i-1", "GitHub Login");
-        item.username = "alice@example.com".into();
-        item.urls = vec!["https://github.com/work".into()];
-        item.notes = "工作账号".into();
-        item.tags = vec!["dev".into(), "ops".into()];
-        let ctx = QueryContext::default();
-
-        // keywords：子串不敏感，命中任一字段。
-        assert!(matches_item(&parse("git"), &item, &ctx));
-        assert!(matches_item(&parse("Alice 工作"), &item, &ctx));
-        assert!(!matches_item(&parse("git zoom"), &item, &ctx));
-        // user: 子串。
-        assert!(matches_item(&parse("user:alice"), &item, &ctx));
-        assert!(!matches_item(&parse("user:bob"), &item, &ctx));
-        // url: 任一 URL 子串。
-        assert!(matches_item(&parse("site:github"), &item, &ctx));
-        assert!(!matches_item(&parse("site:gitlab"), &item, &ctx));
-        // name: / note: / tag:。
-        assert!(matches_item(&parse("title:hub"), &item, &ctx));
-        assert!(!matches_item(&parse("title:hubz"), &item, &ctx));
-        assert!(matches_item(&parse("note:账号"), &item, &ctx));
-        assert!(matches_item(&parse("tag:op"), &item, &ctx));
-        assert!(!matches_item(&parse("tag:prod"), &item, &ctx));
-        // 多值 AND。
-        assert!(matches_item(&parse("tag:dev tag:ops"), &item, &ctx));
-        assert!(!matches_item(&parse("tag:dev tag:prod"), &item, &ctx));
-    }
-
-    #[test]
-    fn matches_folder_and_account_via_context_names() {
-        let mut item = entry("i-1", "X");
-        item.folder_id = Some("f-1".into());
-        item.account_id = "acc-9".into();
-        let mut ctx = QueryContext::default();
-        ctx.folder_names.insert("f-1".into(), "Banking".into());
-        ctx.account_labels.insert("acc-9".into(), "公司账户".into());
-
-        // ID 子串或名字子串。
-        assert!(matches_item(&parse("folder:f-1"), &item, &ctx));
-        assert!(matches_item(&parse("folder:bank"), &item, &ctx));
-        assert!(matches_item(&parse("folder:BANKING"), &item, &ctx));
-        assert!(!matches_item(&parse("folder:mail"), &item, &ctx));
-        // 空 ctx 时退化为 ID 子串（名字不再命中）。
-        let empty = QueryContext::default();
-        assert!(matches_item(&parse("folder:f-1"), &item, &empty));
-        assert!(!matches_item(&parse("folder:bank"), &item, &empty));
-        // account 同理。
-        assert!(matches_item(&parse("account:acc-9"), &item, &ctx));
-        assert!(matches_item(&parse("account:公司"), &item, &ctx));
-        assert!(!matches_item(&parse("account:私人"), &item, &ctx));
-        // 无 folder_id 的条目不命中任何 folder 限定。
-        let no_folder = entry("i-2", "Y");
-        assert!(!matches_item(&parse("folder:bank"), &no_folder, &ctx));
-    }
-
-    #[test]
-    fn matches_kind_by_english_or_chinese() {
-        let login = entry("i-1", "GitHub");
-        let mut note = entry("i-2", "笔记");
-        note.kind = ItemKind::Note;
-        let ctx = QueryContext::default();
-
-        assert!(matches_item(&parse("type:login"), &login, &ctx));
-        assert!(matches_item(&parse("kind:登录"), &login, &ctx));
-        assert!(!matches_item(&parse("type:card"), &login, &ctx));
-        assert!(matches_item(&parse("type:note"), &note, &ctx));
-        assert!(matches_item(&parse("kind:笔记"), &note, &ctx));
-        // 大小写不敏感；"all" 命中任意类型。
-        assert!(matches_item(&parse("TYPE:LOGIN"), &login, &ctx));
-        assert!(matches_item(&parse("type:all"), &login, &ctx));
-        assert!(matches_item(&parse("type:all"), &note, &ctx));
-        // 未知类型名不命中。
-        assert!(!matches_item(&parse("type:widget"), &login, &ctx));
-        // 多个 type: 以 OR 语义匹配。
-        let mut card = entry("i-3", "Visa");
-        card.kind = ItemKind::Card(crate::model::CardData::default());
-        assert!(matches_item(&parse("type:login type:card"), &login, &ctx));
-        assert!(matches_item(&parse("type:login type:card"), &card, &ctx));
-        assert!(!matches_item(&parse("type:login type:card"), &note, &ctx));
-    }
-
-    #[test]
-    fn matches_has_and_is_flags() {
-        let mut item = entry("i-1", "X");
-        item.totp = Some(totp());
-        item.attachments = vec![AttachmentMeta {
-            id: "att-1".into(),
-            name: "a.png".into(),
-            mime: "image/png".into(),
-            size_bytes: 10,
-        }];
-        item.urls = vec!["PASSKEY://cred-1".into()];
-        item.favorite = true;
-        item.deleted = false;
-        let ctx = QueryContext::default();
-
-        assert!(matches_item(&parse("has:totp"), &item, &ctx));
-        assert!(matches_item(&parse("has:attachment"), &item, &ctx));
-        // passkey:// 前缀不敏感。
-        assert!(matches_item(&parse("has:passkey"), &item, &ctx));
-        assert!(matches_item(&parse("is:fav"), &item, &ctx));
-        assert!(!matches_item(&parse("is:trash"), &item, &ctx));
-
-        // 反例：无 totp / 无附件 / 非收藏。
-        let bare = entry("i-2", "Y");
-        assert!(!matches_item(&parse("has:totp"), &bare, &ctx));
-        assert!(!matches_item(&parse("has:attachment"), &bare, &ctx));
-        assert!(!matches_item(&parse("has:passkey"), &bare, &ctx));
-        assert!(!matches_item(&parse("is:fav"), &bare, &ctx));
-
-        // passkey 的自定义字段锚点（label == "passkey"）。
-        let mut anchored = entry("i-3", "Z");
-        anchored.fields = vec![CustomField {
-            label: "passkey".into(),
-            value: SecretString::new("cred-id"),
-            hidden: true,
-        }];
-        assert!(matches_item(&parse("has:passkey"), &anchored, &ctx));
-
-        // 真实 Passkey RP ID 列表（经 QueryContext 传入，按条目 URL 匹配）。
-        let mut real_pk = entry("i-pk", "PK");
-        real_pk.urls = vec!["https://github.com/login".into()];
-        let pk_ctx = QueryContext {
-            passkey_rp_ids: vec!["github.com".into()],
-            ..QueryContext::default()
-        };
-        assert!(matches_item(&parse("has:passkey"), &real_pk, &pk_ctx));
-        assert!(!matches_item(&parse("has:passkey"), &bare, &pk_ctx));
-
-        // is:trash 命中回收站条目。
-        let mut trash = entry("i-4", "W");
-        trash.deleted = true;
-        assert!(matches_item(&parse("is:trash is:deleted"), &trash, &ctx));
-    }
-
-    #[test]
-    fn matches_mixed_query_and_empty() {
-        let mut item = entry("i-1", "My Bank Account");
-        item.favorite = true;
-        item.urls = vec!["https://mybank.example.com".into()];
-        item.username = "alice".into();
-        item.notes = "git 仓库相关".into();
-        let ctx = QueryContext::default();
-
-        // 混合：引号 name 值 + is:fav + 普通关键词（AND）。
-        assert!(matches_item(&parse("name:\"My Bank\" is:fav git"), &item, &ctx));
-        // 任一条件不满足 → false。
-        assert!(!matches_item(&parse("name:\"My Bank\" is:fav zoom"), &item, &ctx));
-        let mut unfav = item.clone();
-        unfav.favorite = false;
-        assert!(!matches_item(&parse("name:\"My Bank\" is:fav"), &unfav, &ctx));
-        // 空查询 → true。
-        assert!(matches_item(&parse(""), &item, &ctx));
-        assert!(matches_item(&parse("   "), &item, &ctx));
-    }
-}
+// Wave 10 Track 3（P1-11）回归测试：-type: 否定与矛盾布尔空集。
+#[cfg(test)]
+#[path = "search_query_track3_tests.rs"]
+mod track3_tests;

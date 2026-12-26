@@ -1,15 +1,14 @@
 //! Vault 表格批量操作（Wave 4）：多选复选框列 + 悬浮批量操作栏
 //! （移入文件夹 / 标星 / 回收站 / 恢复 / 彻底删除 / 导出 JSON / 全选清空）。
 //!
-//! 集成契约（`vault/mod.rs` 调用，签名不可改）：
+//! 集成契约（`vault/mod.rs` 调用）：
 //! - [`checkbox`]：表格 `.show()` 闭包内的行首复选框（无 `&mut app`，
 //!   状态由调用方快照 / 回写）；
-//! - [`action_bar`]：搜索行与表格之间渲染，选中为空时整体不渲染。
-//!
-//! 选中集合经 `ui.local_mut("vault_bulk_sel", Vec::new, ..)` 局部状态承载
-//! （`Vec<String>` 存条目 ID；不复用 `app.rs` 字段，避免撑爆全局状态）。
-//! Wave 8：
-//! - 每帧把选中集合**单次快照**进 `HashSet`（成员判断 O(1)，修 O(N²)）；
+//! - [`action_bar`]：搜索行与表格之间渲染，选中为空时整体不渲染；
+//!   **选中集合经 `&mut Vec<String>` 参数传入**（P1-7：读写统一发生在
+//!   `vault::render` 外层作用域——宽屏分栏下旧的内层 `ui.local` 槽与
+//!   操作栏不同 parent，勾选失灵）。
+//! - Wave 8 审查修复：每帧把选中集合**单次快照**进 `HashSet`（成员判断 O(1)，修 O(N²)）；
 //! - `MoveToFolder` 直传文件夹 **ID**（此前传名称再查 ID，重名文件夹会
 //!   命中错误的那个）；
 //! - `Purge`（彻底删除，不可恢复）经二次确认弹窗；
@@ -17,9 +16,11 @@
 //!
 //! 铁律：所有表格闭包外延迟收集动作；交互控件包 `ui.key`。
 //!
-//! 状态同步：每帧先按 `app.vault` 清理已不存在的条目 ID；批量变更动作
-//! （移文件夹 / 标星 / 回收站 / 恢复 / 彻底删除）落盘并刷体检，
-//! 回收站 / 删除 / 恢复后清空选中集合，标星 / 移文件夹保留选中。
+//! 状态同步：每帧先按 `app.vault` 清理已不存在的条目 ID（`vault::render`
+//! 读取时执行）；批量变更动作（移文件夹 / 标星 / 回收站 / 恢复 / 彻底
+//! 删除）落盘并刷体检，回收站 / 删除 / 恢复后清空选中集合，标星 / 移
+//! 文件夹保留选中。P0-4：导出 JSON 在选中集合含 `reprompt` 条目时整批
+//! 先过主密码重验门控。
 
 use std::collections::HashSet;
 
@@ -27,6 +28,7 @@ use chrono::Utc;
 use cpui::{IconName, Style, Ui};
 
 use crate::app::KeyVaultApp;
+use crate::views::modals_reprompt::{guard, PendingSecret};
 
 /// 文件夹选择器的占位哨兵值（不匹配任何真实文件夹 ID / 空串）。
 const FOLDER_PROMPT: &str = "\u{0}bulk_folder_prompt";
@@ -66,34 +68,38 @@ enum BulkAction {
     Restore,
     /// 彻底删除（不可恢复；经确认弹窗二次确认后执行）。
     Purge,
+    /// 归档（P1-4：列表默认排除，`is:archived` 可见）。
+    Archive,
+    /// 取消归档。
+    Unarchive,
     /// 导出选中条目为 JSON 并复制到剪贴板。
     ExportJson,
 }
 
 /// 批量操作栏（选中为空 → 不渲染）。
-pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // 每帧先清理不在 `app.vault.items` 中的 ID（条目被删除 / 替换后自动失效）。
-    let existing: HashSet<String> = app
-        .vault
-        .as_ref()
-        .map(|vault| vault.items.iter().map(|item| item.id.clone()).collect())
-        .unwrap_or_default();
-    let mut selected: Vec<String> =
-        ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
-            sel.retain(|id| existing.contains(id.as_str()));
-            sel.clone()
-        });
+///
+/// P1-7：选中集合经 `sel` 参数传入 / 传回（读写都在 `vault::render`
+/// 外层作用域的同一 `ui.local` 槽）。
+pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sel: &mut Vec<String>) {
     // 视觉验收种子（仅测试构建存在；见 `crate::visual_wave5_tests`）：测试侧
     // 注入批量选中集合，令操作栏与复选框选中态可离屏拍摄；drain 一次即
     // 清空，不跨用例 / 不跨帧残留。生产构建（cfg(test) 外）零变化。
     #[cfg(test)]
-    crate::visual_wave5_tests::BULK_SELECTION_SEED.with(|seed| {
-        for id in seed.borrow_mut().drain(..) {
-            if existing.contains(&id) && !selected.contains(&id) {
-                selected.push(id);
+    {
+        let existing: HashSet<String> = app
+            .vault
+            .as_ref()
+            .map(|vault| vault.items.iter().map(|item| item.id.clone()).collect())
+            .unwrap_or_default();
+        crate::visual_wave5_tests::BULK_SELECTION_SEED.with(|seed| {
+            for id in seed.borrow_mut().drain(..) {
+                if existing.contains(&id) && !sel.contains(&id) {
+                    sel.push(id);
+                }
             }
-        }
-    });
+        });
+    }
+    let selected = sel;
     let mut local: BulkLocal =
         ui.local_mut("vault_bulk_local", BulkLocal::default, |s| s.clone());
     if selected.is_empty() {
@@ -142,76 +148,88 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut folder_choice = FOLDER_PROMPT.to_owned();
     let mut pending: Vec<BulkAction> = Vec::new();
 
+    // P1-12：操作栏改 flow 布局（外层卡片容器 + 内层可换行芯片流）——
+    // 1000px 窄窗下单行排列会溢出截断末尾按钮。
     ui.container(
-        Style::row()
+        Style::column()
             .w_fill()
             .p(10)
-            .gap(8)
-            .items_center()
             .bg(bg)
             .border(1, border)
             .rounded(radius),
     )
     .children(|ui| {
-        ui.badge(format!("已选 {count} 项")).primary();
+        ui.flow().gap(8).children(|ui| {
+            ui.badge(format!("已选 {count} 项")).primary();
 
-        ui.key("bulk_select_all", |ui| {
-            if ui.button("全选").small().outline().clicked() {
-                pending.push(BulkAction::SelectAll);
-            }
-        });
-        ui.key("bulk_clear", |ui| {
-            if ui.button("清空").small().ghost().clicked() {
-                pending.push(BulkAction::Clear);
-            }
-        });
-        ui.key("bulk_folder", |ui| {
-            if ui
-                .select(&mut folder_choice, &folder_opts)
-                .w(160)
-                .small()
-                .tooltip("将选中条目移入所选文件夹")
-                .changed()
-            {
-                pending.push(BulkAction::MoveToFolder(folder_choice.clone()));
-            }
-        });
-        ui.key("bulk_star", |ui| {
-            if ui
-                .button(star_label)
-                .small()
-                .outline()
-                .icon(IconName::Star)
-                .clicked()
-            {
-                pending.push(BulkAction::Star(any_unstarred));
-            }
-        });
-        ui.key("bulk_trash", |ui| {
-            if ui.button("移入回收站").small().danger().clicked() {
-                pending.push(BulkAction::Trash);
-            }
-        });
-        ui.key("bulk_restore", |ui| {
-            if ui.button("恢复").small().outline().clicked() {
-                pending.push(BulkAction::Restore);
-            }
-        });
-        ui.key("bulk_purge", |ui| {
-            if ui.button("彻底删除").small().danger().clicked() {
-                pending.push(BulkAction::Purge);
-            }
-        });
-        ui.key("bulk_export", |ui| {
-            if ui
-                .button("导出 JSON")
-                .small()
-                .outline()
-                .icon(IconName::Copy)
-                .clicked()
-            {
-                pending.push(BulkAction::ExportJson);
-            }
+            ui.key("bulk_select_all", |ui| {
+                if ui.button("全选").small().outline().clicked() {
+                    pending.push(BulkAction::SelectAll);
+                }
+            });
+            ui.key("bulk_clear", |ui| {
+                if ui.button("清空").small().ghost().clicked() {
+                    pending.push(BulkAction::Clear);
+                }
+            });
+            ui.key("bulk_folder", |ui| {
+                if ui
+                    .select(&mut folder_choice, &folder_opts)
+                    .w(160)
+                    .small()
+                    .tooltip("将选中条目移入所选文件夹")
+                    .changed()
+                {
+                    pending.push(BulkAction::MoveToFolder(folder_choice.clone()));
+                }
+            });
+            ui.key("bulk_star", |ui| {
+                if ui
+                    .button(star_label)
+                    .small()
+                    .outline()
+                    .icon(IconName::Star)
+                    .clicked()
+                {
+                    pending.push(BulkAction::Star(any_unstarred));
+                }
+            });
+            ui.key("bulk_trash", |ui| {
+                if ui.button("移入回收站").small().danger().clicked() {
+                    pending.push(BulkAction::Trash);
+                }
+            });
+            ui.key("bulk_restore", |ui| {
+                if ui.button("恢复").small().outline().clicked() {
+                    pending.push(BulkAction::Restore);
+                }
+            });
+            ui.key("bulk_archive", |ui| {
+                if ui.button("归档").small().outline().icon(IconName::Archive).clicked() {
+                    pending.push(BulkAction::Archive);
+                }
+            });
+            ui.key("bulk_unarchive", |ui| {
+                if ui.button("取消归档").small().outline().icon(IconName::Undo).clicked() {
+                    pending.push(BulkAction::Unarchive);
+                }
+            });
+            ui.key("bulk_purge", |ui| {
+                if ui.button("彻底删除").small().danger().clicked() {
+                    pending.push(BulkAction::Purge);
+                }
+            });
+            ui.key("bulk_export", |ui| {
+                if ui
+                    .button("导出 JSON")
+                    .small()
+                    .outline()
+                    .icon(IconName::Copy)
+                    .clicked()
+                {
+                    pending.push(BulkAction::ExportJson);
+                }
+            });
         });
     });
 
@@ -274,7 +292,7 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     Some(folder_id.clone())
                 };
                 let mut moved = 0usize;
-                for id in &selected {
+                for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.folder_id = dest.clone();
                         moved += 1;
@@ -292,7 +310,7 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             BulkAction::Star(star) => {
                 let mut changed = 0usize;
-                for id in &selected {
+                for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.favorite = star;
                         changed += 1;
@@ -309,7 +327,7 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             BulkAction::Trash => {
                 let now = Utc::now();
                 let mut moved = 0usize;
-                for id in &selected {
+                for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.deleted = true;
                         item.deleted_at = Some(now);
@@ -323,7 +341,7 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             BulkAction::Restore => {
                 let mut restored = 0usize;
-                for id in &selected {
+                for id in selected.iter() {
                     if let Some(item) = app.item_mut(id) {
                         item.deleted = false;
                         item.deleted_at = None;
@@ -335,27 +353,53 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 app.refresh_watchtower();
                 app.toast_ok("已恢复", format!("{restored} 项已从回收站恢复"));
             }
+            BulkAction::Archive => {
+                let now = Utc::now();
+                let mut moved = 0usize;
+                for id in selected.iter() {
+                    if let Some(item) = app.item_mut(id)
+                        && !item.is_archived()
+                    {
+                        item.archived_at = Some(now);
+                        moved += 1;
+                    }
+                }
+                selected.clear();
+                let _ = app.save_vault();
+                app.refresh_watchtower();
+                app.toast_ok("已归档", format!("{moved} 项已归档（is:archived 可查看）"));
+            }
+            BulkAction::Unarchive => {
+                let mut restored = 0usize;
+                for id in selected.iter() {
+                    if let Some(item) = app.item_mut(id)
+                        && item.is_archived()
+                    {
+                        item.archived_at = None;
+                        restored += 1;
+                    }
+                }
+                let _ = app.save_vault();
+                app.refresh_watchtower();
+                app.toast_ok("已取消归档", format!("{restored} 项已恢复到默认列表"));
+            }
             BulkAction::Purge => {} // 经确认弹窗执行（见下方 purge_confirmed 块）。
             BulkAction::ExportJson => {
-                // Wave 8：切片导出（不再整库克隆后过滤）。
-                let exported = app.vault.as_ref().map(|vault| {
-                    let refs: Vec<&keyvault_core::model::VaultItem> = selected
-                        .iter()
-                        .filter_map(|id| vault.item(id))
-                        .collect();
-                    keyvault_core::export::export_items_json(&refs)
-                });
-                match exported {
-                    Some(Ok(json)) => {
-                        let exported_count = selected.len();
-                        app.copy_secret(&json, "批量导出 JSON");
-                        app.toast_ok(
-                            "批量导出完成",
-                            format!("已复制 {exported_count} 条 JSON 到剪贴板"),
-                        );
+                // P0-4：选中集合含 reprompt 条目 → 整批先过主密码重验门控
+                //（以首个 reprompt 条目为验证目标；验证通过后按快照导出）。
+                match reprompt_anchor(app, selected) {
+                    Some(anchor_id) => {
+                        if guard(
+                            ui,
+                            app,
+                            &anchor_id,
+                            true,
+                            PendingSecret::BulkExportJson(selected.to_vec()),
+                        ) {
+                            export_selected_json(app, selected);
+                        }
                     }
-                    Some(Err(e)) => app.toast_err("导出失败", e.to_string()),
-                    None => app.toast_err("导出失败", "保险库未打开"),
+                    None => export_selected_json(app, selected),
                 }
             }
         }
@@ -380,11 +424,42 @@ pub fn action_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         app.toast_ok("已彻底删除", format!("{purged} 项已永久删除，无法恢复"));
     }
 
-    // 写回选中集合（清理与各动作产生的新选中态落回局部状态）。
-    ui.local_mut("vault_bulk_sel", Vec::new, |sel: &mut Vec<String>| {
-        *sel = selected;
-    });
+    // 写回确认弹窗局部状态（P1-7：选中集合由调用方经参数统一回写）。
     ui.local_mut("vault_bulk_local", BulkLocal::default, |s| *s = local);
+}
+
+/// 批量导出选中条目为 JSON 并复制到剪贴板（P0-4 抽出：操作栏直接路径与
+/// `modals_reprompt::execute` 验证通过后的重放路径共用同一实现）。
+pub(crate) fn export_selected_json(app: &mut KeyVaultApp, selected: &[String]) {
+    // Wave 8：切片导出（不再整库克隆后过滤）。
+    let exported = app.vault.as_ref().map(|vault| {
+        let refs: Vec<&keyvault_core::model::VaultItem> = selected
+            .iter()
+            .filter_map(|id| vault.item(id))
+            .collect();
+        keyvault_core::export::export_items_json(&refs)
+    });
+    match exported {
+        Some(Ok(json)) => {
+            let exported_count = selected.len();
+            app.copy_secret(&json, "批量导出 JSON");
+            app.toast_ok(
+                "批量导出完成",
+                format!("已复制 {exported_count} 条 JSON 到剪贴板"),
+            );
+        }
+        Some(Err(e)) => app.toast_err("导出失败", e.to_string()),
+        None => app.toast_err("导出失败", "保险库未打开"),
+    }
+}
+
+/// 选中集合中首个开启 reprompt 的条目 ID（P0-4：批量导出门控锚点；
+/// `None` = 集合无需门控，可直接导出）。
+fn reprompt_anchor(app: &KeyVaultApp, selected: &[String]) -> Option<String> {
+    selected
+        .iter()
+        .find(|id| app.item(Some(id)).is_some_and(|it| it.reprompt))
+        .cloned()
 }
 
 #[cfg(test)]
@@ -394,5 +469,35 @@ mod tests {
     fn folder_prompt_sentinel_is_unique() {
         assert_ne!(super::FOLDER_PROMPT, "");
         assert!(super::FOLDER_PROMPT.starts_with('\u{0}'));
+    }
+
+    /// P0-4 回归：选中集合含 reprompt 条目时锚定首个此类条目（None = 免门控）。
+    #[test]
+    fn export_reprompt_anchor_picks_first_gated_item() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let ids: Vec<String> = app
+            .vault
+            .as_ref()
+            .expect("演示库")
+            .items
+            .iter()
+            .take(3)
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(
+            super::reprompt_anchor(&app, &ids),
+            None,
+            "默认演示条目未开 reprompt → 免门控"
+        );
+        // 第二个条目开启 reprompt → 锚定它（不是第一个）。
+        app.item_mut(&ids[1]).expect("条目").reprompt = true;
+        assert_eq!(super::reprompt_anchor(&app, &ids), Some(ids[1].clone()));
+        // 选中集合不含该条目 → 免门控。
+        assert_eq!(super::reprompt_anchor(&app, &ids[0..1]), None);
+        // 不存在的 ID 不参与锚定。
+        assert_eq!(
+            super::reprompt_anchor(&app, &[String::from("no-such-id")]),
+            None
+        );
     }
 }

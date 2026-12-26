@@ -40,7 +40,7 @@ pub fn dispatch(cmd: &GenCmd) -> Result<String, CliError> {
             let pair = generator::generate_ed25519_keypair(comment)?;
             Ok(format!(
                 "类型：{}\n指纹：{}\n公钥：{}\n私钥：\n{}",
-                pair.key_type, pair.fingerprint, pair.public_key, pair.private_key
+                pair.key_type, pair.fingerprint, pair.public_key, pair.private_key.as_str()
             ))
         }
     }

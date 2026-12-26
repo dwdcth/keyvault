@@ -6,7 +6,7 @@
 //! 适配与领域语义（熵估算、中文强度标签、别名邮箱、SHA-256 指纹）。
 
 use rand::RngExt;
-use ssh_key::{Algorithm as SshAlgorithm, HashAlg, LineEnding, PrivateKey};
+use ssh_key::{Algorithm as SshAlgorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey};
 
 use crate::error::CoreError;
 
@@ -183,8 +183,9 @@ pub fn generate_pin(length: usize, no_repeats: bool) -> Result<String, CoreError
 pub struct SshKeyPair {
     /// 公钥（OpenSSH 单行格式，含注释）。
     pub public_key: String,
-    /// 私钥（OpenSSH PEM 格式）。
-    pub private_key: String,
+    /// 私钥（OpenSSH PEM 格式；`SecretString` 承载——Drop 擦除，Debug 恒遮蔽，
+    /// 与 `passkeys` / SSH 条目模型的私钥纪律一致）。
+    pub private_key: crate::model::SecretString,
     /// SHA-256 指纹（`SHA256:` 前缀 + Base64 无填充）。
     pub fingerprint: String,
     /// 算法名。
@@ -194,8 +195,39 @@ pub struct SshKeyPair {
 /// 生成 Ed25519 SSH 密钥对（未加密私钥 PEM + 单行公钥 + SHA-256 指纹），
 /// `comment` 拼进私钥与公钥的注释字段。
 pub fn generate_ed25519_keypair(comment: &str) -> Result<SshKeyPair, CoreError> {
+    generate_ssh_keypair("ed25519", comment)
+}
+
+/// 按算法名生成 SSH 密钥对（P2-11 多算法：`ed25519`（默认）/ `ecdsa-p256` /
+/// `rsa-4096`；大小写与常见别名兼容）。
+///
+/// **构建边界**：当前 workspace 仅启用 `ssh-key` 的 `ed25519` feature——
+/// ECDSA / RSA 分支代码无条件编译（枚举变体不受 feature gate），但在未启用
+/// `p256` / `rsa` feature 的构建里 `PrivateKey::random` 会返回算法不支持错误，
+/// 此处映射为带说明的 [`CoreError::Other`]（启用 feature 属主控 Cargo.toml
+/// 决策，见 Track C 报告）。
+pub fn generate_ssh_keypair(algorithm: &str, comment: &str) -> Result<SshKeyPair, CoreError> {
+    let (algo, key_type) = match algorithm.trim().to_ascii_lowercase().as_str() {
+        "" | "ed25519" | "ssh-ed25519" => (SshAlgorithm::Ed25519, "ssh-ed25519"),
+        "ecdsa" | "ecdsa-p256" | "ecdsa-sha2-nistp256" => (
+            SshAlgorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+            "ecdsa-sha2-nistp256",
+        ),
+        "rsa" | "rsa-4096" | "ssh-rsa" => (SshAlgorithm::Rsa { hash: None }, "ssh-rsa"),
+        other => {
+            return Err(CoreError::other(format!(
+                "未知 SSH 算法：{other}（支持 ed25519 / ecdsa-p256 / rsa-4096）"
+            )))
+        }
+    };
     let mut rng = rand::rng();
-    let mut key = PrivateKey::random(&mut rng, SshAlgorithm::Ed25519)?;
+    let mut key = PrivateKey::random(&mut rng, algo).map_err(|e| {
+        CoreError::other(format!(
+            "生成 {key_type} 密钥失败：{e}（ECDSA/RSA 需构建启用 ssh-key 对应 feature）"
+        ))
+    })?;
     if !comment.is_empty() {
         key.set_comment(comment);
     }
@@ -204,15 +236,161 @@ pub fn generate_ed25519_keypair(comment: &str) -> Result<SshKeyPair, CoreError> 
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
     Ok(SshKeyPair {
         public_key,
-        private_key,
+        private_key: crate::model::SecretString::new(private_key),
         fingerprint,
-        key_type: "ssh-ed25519",
+        key_type,
     })
 }
 
 /// 生成别名邮箱：`user+tag@domain`（同一邮箱下可追踪、可整组停用的地址）。
 pub fn alias_email(user: &str, domain: &str, tag: &str) -> String {
     format!("{user}+{tag}@{domain}")
+}
+
+// ============================ P1-15：用户名生成器 ============================
+
+/// 用户名生成方案。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsernameScheme {
+    /// 词组式：EFF 词表随机 `count` 个小写词 + 可选 `digits` 位数字后缀。
+    Words {
+        /// 词数（1..=8）。
+        count: usize,
+        /// 连接分隔符（空串回退 `-`）。
+        sep: String,
+        /// 数字后缀位数（0..=4）。
+        digits: usize,
+    },
+    /// 随机字符：首字符恒为小写字母（兼容账号系统限制），后续从启用字符池抽取。
+    RandomChars {
+        /// 长度（4..=64）。
+        length: usize,
+        /// 含大写字母。
+        upper: bool,
+        /// 含数字。
+        digits: bool,
+    },
+    /// 邮箱前缀模式（P2-7 plus-addressing / catch-all）：
+    /// - `catch_all = false`：`local+tag@domain`（plus-addressing，复用
+    ///   [`alias_email`]）；
+    /// - `catch_all = true`：随机 `词+数字` 前缀 + `@domain`（自有域名 catch-all）。
+    EmailAlias {
+        /// 基础邮箱本地部（plus 模式必填）。
+        local: String,
+        /// 域名（必填）。
+        domain: String,
+        /// 追加标记（plus 模式必填，如 `shop`）。
+        tag: String,
+        /// 是否 catch-all 模式。
+        catch_all: bool,
+    },
+}
+
+/// 按方案生成用户名 / 邮箱别名。
+///
+/// 参数越界（词数 0 / 长度 0 / 必填字段为空等）→ [`CoreError::Other`]，
+/// 与 [`generate_password`] 的校验口径一致。
+pub fn generate_username(scheme: &UsernameScheme) -> Result<String, CoreError> {
+    match scheme {
+        UsernameScheme::Words { count, sep, digits } => {
+            if *count == 0 || *count > 8 {
+                return Err(CoreError::other("用户名词数必须在 1..=8"));
+            }
+            if *digits > 4 {
+                return Err(CoreError::other("数字后缀必须在 0..=4 位"));
+            }
+            let sep = if sep.is_empty() { "-" } else { sep.as_str() };
+            let mut value = generate_passphrase(*count, sep, false);
+            if *digits > 0 {
+                value.push_str(&generate_pin(*digits, false)?);
+            }
+            Ok(value)
+        }
+        UsernameScheme::RandomChars {
+            length,
+            upper,
+            digits,
+        } => {
+            // P2：下界 4（与错误文案一致；此前只拦 0，1-3 位用户名照出）。
+            if *length < 4 || *length > 64 {
+                return Err(CoreError::other("用户名长度必须在 4..=64"));
+            }
+            let mut pool: Vec<char> = Vec::new();
+            for code in b'a'..=b'z' {
+                pool.push(code as char);
+            }
+            if *upper {
+                for code in b'A'..=b'Z' {
+                    pool.push(code as char);
+                }
+            }
+            if *digits {
+                pool.extend(PIN_DIGITS);
+            }
+            let mut rng = rand::rng();
+            // 首字符恒为小写字母（多数账号系统不接受数字 / 大写开头）。
+            let mut value = String::with_capacity(*length);
+            value.push((b'a' + rng.random_range(0..26u8)) as char);
+            for _ in 1..*length {
+                let index = rng.random_range(0..pool.len());
+                value.push(pool[index]);
+            }
+            Ok(value)
+        }
+        UsernameScheme::EmailAlias {
+            local,
+            domain,
+            tag,
+            catch_all,
+        } => {
+            let domain = domain.trim();
+            if domain.is_empty() {
+                return Err(CoreError::other("邮箱前缀模式需要填写域名"));
+            }
+            if *catch_all {
+                // catch-all：随机 词+2位数字 前缀 @ 自有域名。
+                let word = generate_passphrase(1, "", false);
+                let suffix = generate_pin(2, false)?;
+                Ok(format!("{word}{suffix}@{domain}"))
+            } else {
+                let local = local.trim();
+                let tag = tag.trim();
+                if local.is_empty() || tag.is_empty() {
+                    return Err(CoreError::other(
+                        "plus-addressing 需要填写基础邮箱本地部与追加标记",
+                    ));
+                }
+                Ok(alias_email(local, domain, tag))
+            }
+        }
+    }
+}
+
+/// 用户名方案的熵估值（位）：词组式按词表 + 数字后缀；随机字符按字符池；
+/// 邮箱前缀为派生地址（无独立熵，返回 0）。
+pub fn username_entropy_bits(scheme: &UsernameScheme) -> f64 {
+    match scheme {
+        UsernameScheme::Words { count, digits, .. } => {
+            passphrase_entropy_bits(*count) + *digits as f64 * 10.0_f64.log2()
+        }
+        UsernameScheme::RandomChars {
+            length,
+            upper,
+            digits,
+        } => {
+            let mut pool = 26.0_f64;
+            if *upper {
+                pool += 26.0;
+            }
+            if *digits {
+                pool += 10.0;
+            }
+            // 首字符限定小写字母（log2(26)），其余按完整字符池；
+            // P2：越界长度（如 0）不得产出负熵——下限钳 0。
+            (26.0_f64.log2() + (*length as f64 - 1.0) * pool.log2()).max(0.0)
+        }
+        UsernameScheme::EmailAlias { .. } => 0.0,
+    }
 }
 
 /// 按密码熵（位）返回中文强度标签与档位（0-4）：
@@ -434,16 +612,22 @@ mod tests {
             pair.public_key
         );
         assert!(
-            pair.private_key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"),
+            pair.private_key.as_str().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"),
             "私钥应为 OpenSSH PEM 格式"
         );
         assert!(pair.fingerprint.starts_with("SHA256:"), "指纹应有 SHA256: 前缀");
+        // P2：私钥经 SecretString 承载——Debug 输出恒遮蔽。
+        assert!(
+            !format!("{pair:?}").contains("BEGIN OPENSSH PRIVATE KEY"),
+            "Debug 不得泄漏私钥"
+        );
 
         // 私钥可解析回来，且公钥 / 指纹 / 注释一致
-        let parsed = PrivateKey::from_openssh(pair.private_key.as_bytes()).expect("解析失败");
+        let parsed =
+            PrivateKey::from_openssh(pair.private_key.as_str().as_bytes()).expect("解析失败");
         assert_eq!(
             parsed.to_openssh(LineEnding::LF).expect("编码失败").as_str(),
-            pair.private_key
+            pair.private_key.as_str()
         );
         assert_eq!(
             parsed.public_key().to_openssh().expect("编码失败"),
@@ -492,5 +676,126 @@ mod tests {
             "随机混合密码评分应 >= 3"
         );
         assert_eq!(zxcvbn_score(""), 0, "空密码评分恒为 0");
+    }
+
+    // ============================ P1-15：用户名生成器 ============================
+
+    #[test]
+    fn username_words_scheme_shape_and_bounds() {
+        let value = generate_username(&UsernameScheme::Words {
+            count: 2,
+            sep: ".".into(),
+            digits: 2,
+        })
+        .expect("生成失败");
+        // 两词 + 2 位数字后缀。
+        let (words, digits) = value.split_at(value.len() - 2);
+        assert_eq!(words.split('.').count(), 2, "词数: {value}");
+        assert!(digits.bytes().all(|b| b.is_ascii_digit()), "后缀: {value}");
+        assert!(words.chars().all(|c| c.is_lowercase() || c == '.'));
+
+        // 边界：0 词 / 9 词 / 5 位数字后缀报错。
+        assert!(generate_username(&UsernameScheme::Words { count: 0, sep: String::new(), digits: 0 }).is_err());
+        assert!(generate_username(&UsernameScheme::Words { count: 9, sep: String::new(), digits: 0 }).is_err());
+        assert!(generate_username(&UsernameScheme::Words { count: 1, sep: String::new(), digits: 5 }).is_err());
+        // 0 位后缀合法（纯词组）。
+        let word_only = generate_username(&UsernameScheme::Words { count: 1, sep: String::new(), digits: 0 })
+            .expect("生成失败");
+        assert!(word_only.chars().all(|c| c.is_lowercase()));
+    }
+
+    #[test]
+    fn username_random_chars_first_char_letter() {
+        let value = generate_username(&UsernameScheme::RandomChars {
+            length: 12,
+            upper: true,
+            digits: true,
+        })
+        .expect("生成失败");
+        assert_eq!(value.chars().count(), 12);
+        assert!(
+            value.chars().next().expect("非空").is_ascii_lowercase(),
+            "首字符应为小写字母: {value}"
+        );
+        assert!(value.chars().all(|c| c.is_ascii_alphanumeric()));
+        // P2：下界收紧到 4（0-3 位拒绝），上界 64；4 位为下界合法值。
+        let rc = |len| UsernameScheme::RandomChars { length: len, upper: false, digits: false };
+        assert!(generate_username(&rc(3)).is_err(), "3 位必须拒绝");
+        assert_eq!(generate_username(&rc(4)).expect("4 位合法").chars().count(), 4);
+        assert!(generate_username(&rc(65)).is_err());
+    }
+
+    #[test]
+    fn username_email_alias_plus_and_catch_all() {
+        // plus-addressing。
+        let plus = generate_username(&UsernameScheme::EmailAlias {
+            local: "banshan".into(),
+            domain: "example.com".into(),
+            tag: "shop".into(),
+            catch_all: false,
+        })
+        .expect("生成失败");
+        assert_eq!(plus, "banshan+shop@example.com");
+        // catch-all：随机词 + 2 位数字 @ 域名。
+        let catch_all = generate_username(&UsernameScheme::EmailAlias {
+            local: String::new(),
+            domain: "mydomain.test".into(),
+            tag: String::new(),
+            catch_all: true,
+        })
+        .expect("生成失败");
+        let (local, domain) = catch_all.split_once('@').expect("应含 @");
+        assert_eq!(domain, "mydomain.test");
+        let digits_len = local.chars().rev().take(2).filter(|c| c.is_ascii_digit()).count();
+        assert_eq!(digits_len, 2, "末尾 2 位数字: {catch_all}");
+        // 缺必填字段报错。
+        assert!(generate_username(&UsernameScheme::EmailAlias {
+            local: String::new(),
+            domain: String::new(),
+            tag: "x".into(),
+            catch_all: false,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn username_entropy_bounds() {
+        let words = UsernameScheme::Words { count: 3, sep: "-".into(), digits: 0 };
+        assert!((username_entropy_bits(&words) - 3.0 * 7776f64.log2()).abs() < 1e-9);
+        let random = UsernameScheme::RandomChars { length: 10, upper: false, digits: false };
+        // 26 + 9 * log2(26)。
+        assert!((username_entropy_bits(&random) - (26.0f64.log2() + 9.0 * 26.0f64.log2())).abs() < 1e-9);
+        assert_eq!(
+            username_entropy_bits(&UsernameScheme::EmailAlias {
+                local: "a".into(),
+                domain: "b.test".into(),
+                tag: "c".into(),
+                catch_all: false,
+            }),
+            0.0
+        );
+        // P2：越界长度不产出负熵（下限钳 0）。
+        let zero_len = UsernameScheme::RandomChars { length: 0, upper: true, digits: true };
+        assert_eq!(username_entropy_bits(&zero_len), 0.0);
+    }
+
+    // ============================ P2-11：SSH 多算法 ============================
+
+    #[test]
+    fn ssh_algorithm_dispatch_and_unknown() {
+        // Ed25519 在当前构建可用（ed25519 feature 已启用）。
+        let pair = generate_ssh_keypair("ed25519", "t@h").expect("生成失败");
+        assert_eq!(pair.key_type, "ssh-ed25519");
+        // 别名归一。
+        let alias = generate_ssh_keypair("SSH-Ed25519 ", "").expect("生成失败");
+        assert_eq!(alias.key_type, "ssh-ed25519");
+        // 未知算法名报错。
+        let err = generate_ssh_keypair("dsa", "").expect_err("未知算法应报错");
+        assert!(err.to_string().contains("未知 SSH 算法"), "{err}");
+        // ECDSA / RSA：当前构建未启用 feature → 明确错误而非 panic
+        //（启用 feature 后此断言将失效，届时由收口审查更新）。
+        // feature 已启用：三算法都应成功（生成含随机性，仅断言不报错）。
+        assert!(generate_ssh_keypair("ecdsa-p256", "").is_ok());
+        assert!(generate_ssh_keypair("rsa-4096", "").is_ok());
     }
 }

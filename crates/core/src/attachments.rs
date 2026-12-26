@@ -25,6 +25,15 @@ pub const ATTACHMENTS_DIR_NAME: &str = ".kvlt.attachments";
 /// 文本预览大小上限（256 KiB；超限或二进制 → 预览返回 `None`）。
 pub const PREVIEW_MAX_BYTES: u64 = 256 * 1024;
 
+/// 上传大小默认上限（16 MiB；P2-19 防 OOM，app 侧可从
+/// `AppConfig.attachment_max_mb` 读取后经 [`upload_with_limit`] 覆盖）。
+pub const DEFAULT_MAX_ATTACHMENT_MIB: u64 = 16;
+
+/// MiB → 字节数（饱和乘法）。
+pub fn max_attachment_bytes(max_mib: u64) -> u64 {
+    max_mib.saturating_mul(1024 * 1024)
+}
+
 /// 附件存储目录（`<vault>.kvlt.attachments/`）。
 ///
 /// 以 `/x/y/vault.kvlt` 为例：先去扩展名得到基名 `vault`，再在同级父目录
@@ -65,7 +74,10 @@ fn attachment_path(vault_path: &Path, id: &str) -> Result<PathBuf, CoreError> {
 }
 
 /// 写入密文文件（Unix 下以 0600 权限创建，避免先落盘后 chmod 的暴露窗口）。
-fn write_sealed(path: &Path, sealed: &[u8]) -> Result<(), CoreError> {
+///
+/// `pub(crate)`：`store::change_password` 附件重封的 `.tmp` 写入复用同一
+/// 私有写纪律（P0-6）。
+pub(crate) fn write_sealed(path: &Path, sealed: &[u8]) -> Result<(), CoreError> {
     #[cfg(unix)]
     let mut file = {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -91,7 +103,8 @@ fn write_sealed(path: &Path, sealed: &[u8]) -> Result<(), CoreError> {
 /// 上传附件：加密写盘，返回元数据（调用方写入 `VaultItem.attachments`）。
 ///
 /// `item_id` 不参与目录分区（单目录 + 全局唯一 UUID 文件名），仅为调用方
-/// 记录归属提供上下文。
+/// 记录归属提供上下文。**强制默认 16 MiB 上限**（P2-19；超限 →
+/// `Err(Format)`，不读入不落盘）；自定义上限走 [`upload_with_limit`]。
 pub fn upload(
     vault_path: &Path,
     key: &[u8; 32],
@@ -100,6 +113,36 @@ pub fn upload(
     mime: &str,
     data: &[u8],
 ) -> Result<AttachmentMeta, CoreError> {
+    upload_with_limit(
+        vault_path,
+        key,
+        item_id,
+        name,
+        mime,
+        data,
+        max_attachment_bytes(DEFAULT_MAX_ATTACHMENT_MIB),
+    )
+}
+
+/// 带自定义上限的上传（`max_mib` 传 [`DEFAULT_MAX_ATTACHMENT_MIB`] 与
+/// [`upload`] 等价；app 侧从 `cfg.attachment_max_mb` 读入后调用）。
+pub fn upload_with_limit(
+    vault_path: &Path,
+    key: &[u8; 32],
+    item_id: &str,
+    name: &str,
+    mime: &str,
+    data: &[u8],
+    max_bytes: u64,
+) -> Result<AttachmentMeta, CoreError> {
+    if data.len() as u64 > max_bytes {
+        return Err(CoreError::Format(format!(
+            "附件超过大小上限：{} 字节 > {} 字节（上限 {} MiB）",
+            data.len(),
+            max_bytes,
+            max_bytes / (1024 * 1024)
+        )));
+    }
     let _ = item_id;
     let dir = attachments_dir(vault_path);
     std::fs::create_dir_all(&dir)?;
@@ -307,6 +350,33 @@ mod tests {
         // 空文件是合法 UTF-8 且不超限 → Some("")。
         let m_empty = upload(&vault, &key, "i", "empty.txt", "text/plain", b"").expect("上传");
         assert_eq!(read_preview(&vault, &key, &m_empty).expect("预览"), Some(String::new()));
+    }
+
+    #[test]
+    fn upload_enforces_size_limit() {
+        let tmp = tempdir().expect("临时目录");
+        let vault = tmp.path().join("vault.kvlt");
+        let key = test_key();
+        // 自定义 1 MiB 上限：2 MiB 数据拒绝（不落盘）。
+        let big = vec![b'x'; 2 * 1024 * 1024];
+        let err = upload_with_limit(
+            &vault,
+            &key,
+            "i",
+            "big.bin",
+            "application/octet-stream",
+            &big,
+            max_attachment_bytes(1),
+        )
+        .expect_err("超限应拒绝");
+        assert!(matches!(err, CoreError::Format(ref m) if m.contains("上限")), "{err}");
+        assert!(!attachments_dir(&vault).exists(), "超限上传不得落盘");
+        // 恰好在限内成功。
+        let ok = vec![b'y'; 1024 * 1024];
+        let meta =
+            upload_with_limit(&vault, &key, "i", "ok.bin", "a/b", &ok, max_attachment_bytes(1))
+                .expect("限内应成功");
+        assert_eq!(meta.size_bytes, ok.len() as u64);
     }
 
     #[test]

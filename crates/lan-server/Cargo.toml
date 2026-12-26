@@ -24,7 +24,6 @@ uuid = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 # 可选 mDNS 局域网发现（`_keyvault._tcp.local` 广播；默认关闭）。
 mdns-sd = { workspace = true, optional = true }
 

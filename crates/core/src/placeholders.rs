@@ -1,9 +1,12 @@
-//! 安全占位符展开（Wave 4）：`{USERNAME}` / `{PASSWORD}` / `{TOTP}` / `{URL}` /
-//! `{NOTES}` / `{REF:<item_id>:<field>}`，防循环引用（深度上限 [`MAX_DEPTH`]）。
+//! 安全占位符展开：`{USERNAME}` / `{PASSWORD}` / `{TOTP}` / `{URL}` /
+//! `{NOTES}` / `{REF:<item_id>:<field>}`（Wave 4 六键）+ Wave 10 扩展
+//! `{url:host}` / `{url:port}` / `{url:query}` / `{dt:date}` / `{dt:time}` /
+//! `{dt:iso}`，防循环引用（深度上限 [`MAX_DEPTH`]）。
 //!
 //! 契约见 `lib.rs`「placeholders」节：未知占位符原样保留；`{TOTP}` 无配置 →
 //! `Err(Format)`；`{REF}` 目标不存在 → `Err(Format)`；嵌套深度超上限或自引用 →
-//! `Err(Format)`。
+//! `Err(Format)`。`{dt:*}` 族按 UTC 从 `unix_time` 派生；`{url:*}` 族取条目
+//! 首个可解析 URL（无 URL / 子键未知 → 空串 / 原样保留）。
 
 use crate::error::CoreError;
 use crate::model::{Vault, VaultItem};
@@ -60,6 +63,55 @@ fn expand_inner(
             out.push_str(&crate::totp::code(config, unix_time));
         } else if let Some(spec) = name.strip_prefix("REF:") {
             out.push_str(&expand_ref(spec, item, vault, unix_time, depth)?);
+        } else if let Some(spec) = name.strip_prefix("url:") {
+            // Wave 10：{url:host} / {url:port} / {url:query}。
+            // 未知子键原样保留；无 URL / 解析失败 → 空串（与 {URL} 口径一致）。
+            match spec {
+                "host" | "port" | "query" => {
+                    if let Some(url) = item.primary_url().and_then(|u| url::Url::parse(u).ok()) {
+                        match spec {
+                            "host" => out.push_str(url.host_str().unwrap_or("")),
+                            "port" => {
+                                if let Some(port) =
+                                    url.port().or_else(|| url.port_or_known_default())
+                                {
+                                    out.push_str(&port.to_string());
+                                }
+                            }
+                            _ => {
+                                if let Some(query) = url.query() {
+                                    out.push('?');
+                                    out.push_str(query);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                }
+            }
+        } else if let Some(spec) = name.strip_prefix("dt:") {
+            // Wave 10：{dt:date} / {dt:time} / {dt:iso}（UTC，取自 unix_time）。
+            match spec {
+                "date" | "time" | "iso" => {
+                    if let Some(datetime) = chrono::DateTime::from_timestamp(unix_time as i64, 0) {
+                        let utc = datetime.with_timezone(&chrono::Utc);
+                        match spec {
+                            "date" => out.push_str(&utc.format("%Y-%m-%d").to_string()),
+                            "time" => out.push_str(&utc.format("%H:%M:%S").to_string()),
+                            _ => out.push_str(&utc.to_rfc3339()),
+                        }
+                    }
+                }
+                _ => {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                }
+            }
         } else {
             // 未知占位符原样保留（含花括号）。
             out.push('{');
@@ -165,6 +217,10 @@ mod tests {
             password_changed_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        reprompt: false,
+        archived_at: None,
+        password_history: Vec::new(),
+        uri_match_modes: Default::default(),
         }
     }
 
@@ -361,5 +417,53 @@ mod tests {
         );
         // 未配对 '{' 原样收尾。
         assert_eq!(expand("{USERNAME} {", &a, &vault, 0).unwrap(), "alice {");
+    }
+
+    // ============================ Wave 10：url / dt 族 ============================
+
+    #[test]
+    fn url_sub_placeholders() {
+        let mut a = item("a", "alice", "pw", "");
+        a.urls = vec!["https://example.com:8443/app/login?x=1&y=2".to_owned()];
+        let vault = Vault { items: vec![a.clone()], ..Vault::default() };
+        assert_eq!(
+            expand("{url:host}:{url:port}{url:query}", &a, &vault, 0).unwrap(),
+            "example.com:8443?x=1&y=2"
+        );
+        // 无显式端口 → 已知缺省端口；无 query → 空串。
+        let mut b = item("b", "bob", "pw", "");
+        b.urls = vec!["https://plain.example/x".to_owned()];
+        let vault = Vault { items: vec![b.clone()], ..Vault::default() };
+        assert_eq!(
+            expand("[{url:host}][{url:port}][{url:query}]", &b, &vault, 0).unwrap(),
+            "[plain.example][443][]"
+        );
+        // 无 URL → 全空。
+        let c = item("c", "carol", "pw", "");
+        let vault = Vault { items: vec![c.clone()], ..Vault::default() };
+        assert_eq!(
+            expand("[{url:host}][{url:port}][{url:query}]", &c, &vault, 0).unwrap(),
+            "[][][]"
+        );
+        // 未知子键原样保留。
+        assert_eq!(
+            expand("{url:scheme}", &b, &vault, 0).unwrap(),
+            "{url:scheme}"
+        );
+    }
+
+    #[test]
+    fn dt_placeholders_from_unix_time() {
+        let a = item("a", "alice", "pw", "");
+        let vault = Vault { items: vec![a.clone()], ..Vault::default() };
+        // t = 1_700_000_000（2023-11-14 22:13:20 UTC）。
+        assert_eq!(expand("{dt:date}", &a, &vault, 1_700_000_000).unwrap(), "2023-11-14");
+        assert_eq!(expand("{dt:time}", &a, &vault, 1_700_000_000).unwrap(), "22:13:20");
+        let iso = expand("{dt:iso}", &a, &vault, 1_700_000_000).unwrap();
+        assert!(iso.starts_with("2023-11-14T22:13:20"), "{iso}");
+        // t = 0（Unix 纪元）。
+        assert_eq!(expand("{dt:date} {dt:time}", &a, &vault, 0).unwrap(), "1970-01-01 00:00:00");
+        // 未知子键原样保留。
+        assert_eq!(expand("{dt:year}", &a, &vault, 0).unwrap(), "{dt:year}");
     }
 }

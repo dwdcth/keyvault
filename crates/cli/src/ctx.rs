@@ -103,6 +103,10 @@ pub fn kind_key(tag: ItemKindTag) -> &'static str {
         ItemKindTag::Note => "note",
         ItemKindTag::SshKey => "ssh_key",
         ItemKindTag::Env => "env",
+        ItemKindTag::BankAccount => "bank_account",
+        ItemKindTag::DriversLicense => "drivers_license",
+        ItemKindTag::Passport => "passport",
+        ItemKindTag::GpgKey => "gpg_key",
     }
 }
 

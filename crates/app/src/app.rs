@@ -44,27 +44,27 @@ pub enum Tab {
 }
 
 impl Tab {
-    /// 导航项标签（侧边栏 & 页头用）。
-    pub const fn label(self) -> &'static str {
+    /// 导航项标签（侧边栏 & 页头用；Wave 10 i18n——经 `tr()` 按当前语言翻译）。
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Vault => "密码库",
-            Self::Generator => "生成器",
-            Self::Watchtower => "安全体检",
-            Self::Sends => "安全发送",
-            Self::Accounts => "账户",
-            Self::Settings => "设置",
+            Self::Vault => crate::i18n::tr("密码库"),
+            Self::Generator => crate::i18n::tr("生成器"),
+            Self::Watchtower => crate::i18n::tr("安全体检"),
+            Self::Sends => crate::i18n::tr("安全发送"),
+            Self::Accounts => crate::i18n::tr("账户"),
+            Self::Settings => crate::i18n::tr("设置"),
         }
     }
 
-    /// 页头副标题。
-    pub const fn subtitle(self) -> &'static str {
+    /// 页头副标题（Wave 10 i18n 同上）。
+    pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Vault => "统一密码库 · 跨账户合并视图",
-            Self::Generator => "密码 · 助记词 · PIN · SSH 密钥",
-            Self::Watchtower => "8 项安全风险体检",
-            Self::Sends => "加密临时分享草稿",
-            Self::Accounts => "本地 · Bitwarden · KeePass",
-            Self::Settings => "外观 · 安全 · 热键 · 工具 · 浏览器 · 备份",
+            Self::Vault => crate::i18n::tr("统一密码库 · 跨账户合并视图"),
+            Self::Generator => crate::i18n::tr("密码 · 助记词 · PIN · SSH 密钥"),
+            Self::Watchtower => crate::i18n::tr("14 项安全风险体检"),
+            Self::Sends => crate::i18n::tr("加密临时分享草稿"),
+            Self::Accounts => crate::i18n::tr("本地 · Bitwarden · KeePass"),
+            Self::Settings => crate::i18n::tr("外观 · 安全 · 热键 · 工具 · 浏览器 · 备份"),
         }
     }
 }
@@ -258,6 +258,7 @@ pub struct KeyVaultApp {
     pub hotkey_show: Option<cpui::Shortcut>,
     /// 已注册的快速搜索热键。
     pub hotkey_search: Option<cpui::Shortcut>,
+    pub hotkey_autotype: Option<cpui::Shortcut>, // Wave 10 P1-26：Auto-Type 直达热键。
     /// 热键是否已绑定过一次（`update` 内懒绑定守卫）。
     pub hotkey_bound: bool,
     /// 通知句柄。
@@ -400,6 +401,7 @@ impl KeyVaultApp {
             shortcuts: None,
             hotkey_show: None,
             hotkey_search: None,
+            hotkey_autotype: None,
             hotkey_bound: false,
             notifications: None,
             notify_tried: false,
@@ -579,12 +581,13 @@ impl KeyVaultApp {
             let opts = WatchtowerOptions {
                 weak_score_max: self.wt_weak_score_max,
                 expiring_days: self.wt_expiring_days,
-                // 离线前缀模式（`compromised_prefixes`）保留字段，当前恒空。
+                // 离线前缀模式保留字段（当前恒空）；在线 HIBP 命中集由 worker 回写。
                 compromised_prefixes: Default::default(),
-                // 在线 HIBP k-Anonymity 命中的条目 ID 集（`hibp` worker 回写）。
                 compromised_items: self.wt_hibp_items.clone(),
             };
-            self.wt_report = Some(watchtower::scan(&vault.items, &opts));
+            let extras = crate::views::watchtower::extras_from_cfg(
+                &self.cfg.watchtower_opts, crate::views::watchtower::normalized_rp_ids(vault));
+            self.wt_report = Some(watchtower::scan_with(&vault.items, &opts, &extras));
         }
     }
 
@@ -616,10 +619,9 @@ impl KeyVaultApp {
     /// 重绑全局热键（Wayland Portal）。
     pub fn rebind_hotkeys(&mut self) {
         if let Some(shortcuts) = &self.shortcuts {
-            if let Some(prev) = self.hotkey_show.take() {
-                shortcuts.unregister(prev);
-            }
-            if let Some(prev) = self.hotkey_search.take() {
+            for prev in [self.hotkey_show.take(), self.hotkey_search.take(), self.hotkey_autotype.take()]
+                .into_iter().flatten()
+            {
                 shortcuts.unregister(prev);
             }
             if let Some(show) = platform::parse_shortcut(&self.cfg.hotkeys.show_app)
@@ -629,6 +631,11 @@ impl KeyVaultApp {
             if let Some(search) = platform::parse_shortcut(&self.cfg.hotkeys.quick_search)
                 && shortcuts.register(search, "快速搜索条目").is_ok() {
                     self.hotkey_search = Some(search);
+                }
+            // Wave 10 P1-26：Auto-Type 直达热键（cfg.auto_type_hotkey）。
+            if let Some(autotype) = platform::parse_shortcut(&self.cfg.auto_type_hotkey)
+                && shortcuts.register(autotype, "Auto-Type 直达搜索").is_ok() {
+                    self.hotkey_autotype = Some(autotype);
                 }
         }
     }
@@ -736,12 +743,7 @@ impl KeyVaultApp {
         self.modal_edit_open = true;
     }
 
-    /// 弹窗内提交编辑草稿（modals.rs 调用）。
-    ///
-    /// Wave 8 P0-2：更新走 [`EditDraft::merge_into`] 合并语义——`fields` /
-    /// `attachments` / `folder_id` / `expires_at` / `password_changed_at` /
-    /// 次要 URLs / 既有 `TotpConfig` 参数等不在草稿中的数据**原样保留**
-    /// （此前的 `*item = to_item(...)` 全量覆盖是丢字段根因）。
+    /// 提交编辑草稿（更新走 [`EditDraft::merge_into`] 合并语义，保留草稿外字段）。
     pub fn commit_edit(&mut self) -> Result<(), CoreError> {
         let editing_id = self.edit_draft.editing_id.clone();
         let now = chrono::Utc::now();
@@ -755,8 +757,6 @@ impl KeyVaultApp {
                     EditDraft::merge_into(&self.edit_draft, item, now);
                     item.updated_at = now;
                 }
-                // Wave 1：编辑过的条目打本地脏标记（无 Bitwarden 映射时为
-                // 天然 no-op；有映射 → 下次同步推送覆盖远端）。
                 keyvault_core::bitwarden::sync::mark_dirty(vault, &id);
             }
             None => {

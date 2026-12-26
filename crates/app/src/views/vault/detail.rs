@@ -8,10 +8,11 @@
 //! 共用 `app.vault_reveal_pw` 显隐开关；操作包括复制、编辑、收藏、
 //! 恢复（回收站）、移入回收站与彻底删除（经 `modal_confirm_delete`）。
 
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Style, Tone, Ui};
 
 use crate::app::KeyVaultApp;
 use crate::theme::card_style;
+use crate::views::modals_reprompt::{guard, PendingSecret};
 
 use super::detail_fields::{
     KindView, LABEL_W, build, copy_expanding, custom_fields, expiry_row, kind_fields,
@@ -29,6 +30,8 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         app.vault_selected = None;
         return;
     };
+    // P0-4：行内显隐收敛——切换选中条目时清上一条目的行显隐状态。
+    crate::views::modals_reprompt::focus_item(&id);
 
     let t = ui.theme();
     let card = card_style(&t);
@@ -46,17 +49,24 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if !d.url.is_empty() {
             url_row(app, ui, &d);
         }
-        // 次要 URL（Wave 8：次要 `urls` 一并展示，可复制）。
-        for (idx, u) in d.urls.iter().enumerate() {
+        // 次要 URL（Wave 8：次要 `urls` 一并展示，可复制；Wave 10 P1-1：
+        // 非默认匹配模式以徽章标注）。
+        for (idx, (u, mode)) in d.urls.iter().enumerate() {
             let url = u.clone();
+            let mode = *mode;
             ui.key(("sec_url", idx, u.as_str()), |ui| {
                 labeled_copy_row(app, ui, &d, if idx == 0 { "其他网址" } else { "" }, &url, "网址");
+                if let Some(label) = mode_label(mode) {
+                    ui.badge(label).tone(Tone::Neutral);
+                }
             });
         }
         // 类型化字段（按 kind 只读展示）。
         kind_fields(app, ui, &d);
         // 自定义字段。
         custom_fields(app, ui, &d);
+        // 密码历史（P1-2）。
+        password_history(app, ui, &d);
         // 标签 / 文件夹 / 账户 / 时间元信息 / 备注。
         tags_row(ui, &d);
         plain_row(ui, "文件夹", &d.folder);
@@ -69,6 +79,8 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         notes_row(ui, &d);
         // 附件区块（Wave 3：上传 / 下载 / 删除 / 预览，独立文件实现）。
+        // Wave 10 Track E：Auto-Type 序列模板行。
+        crate::autotype_ui::render_detail_row(app, ui, &id);
         super::attachments::render(app, ui);
         // Passkeys 区块（Wave 7：与本条目 URL 域名匹配的 WebAuthn 凭据；
         // Wave 8 起次要 URLs 同样参与匹配）。
@@ -86,6 +98,12 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
         let t = ui.theme();
         let muted_fg = t.muted_foreground;
         ui.badge(d.tag.label()).primary();
+        if d.reprompt {
+            ui.badge("主密码重验").warning();
+        }
+        if d.archived {
+            ui.badge("已归档").warning();
+        }
         ui.heading(&d.name).w_fill().truncate();
         // 收藏星（Wave 8）：激活态强调色、未收藏弱化色；整星容器可点切换。
         let star_color = if d.favorite { t.accent } else { muted_fg };
@@ -137,7 +155,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text("密码").text_sm().muted().w(LABEL_W);
         ui.text(&shown).text_sm().mono().truncate().w_fill();
-        // 显隐切换。
+        // 显隐切换（P1-3：reprompt 条目先验证主密码）。
         if ui
             .button("")
             .ghost()
@@ -150,6 +168,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 "显示明文"
             })
             .clicked()
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::Reveal)
         {
             app.vault_reveal_pw = !app.vault_reveal_pw;
         }
@@ -162,6 +181,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .icon(IconName::Copy)
             .tooltip("复制密码")
             .clicked()
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyPassword)
         {
             copy_expanding(app, &d.password, "密码", &d.id);
         }
@@ -173,6 +193,9 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .icon(IconName::Edit)
             .tooltip("编辑条目")
             .clicked()
+            // P0-4：编辑器内可见明文（密码 / 私钥 / TOTP），reprompt 条目
+            // 打开编辑同样先过门控（宽限期内直接放行）。
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::EditItem)
         {
             app.open_edit(Some(&d.id));
         }
@@ -224,7 +247,91 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
         {
             app.modal_confirm_delete = Some(d.id.clone());
         }
+        // 归档 / 取消归档（P1-4：与回收站互斥——回收站条目不显示）。
+        if !d.deleted {
+            let (icon, tip) = if d.archived {
+                (IconName::Undo, "取消归档")
+            } else {
+                (IconName::Archive, "归档（列表默认隐藏）")
+            };
+            if ui
+                .button("")
+                .ghost()
+                .small()
+                .icon_only()
+                .icon(icon)
+                .tooltip(tip)
+                .clicked()
+            {
+                let mut toggled = false;
+                if let Some(it) = app.item_mut(&d.id) {
+                    let now = chrono::Utc::now();
+                    it.archived_at = if it.is_archived() { None } else { Some(now) };
+                    // KDBX 同步 / 修订可见性：归档也是一次内容变更。
+                    it.updated_at = now;
+                    toggled = true;
+                }
+                if toggled
+                    && let Err(e) = app.save_vault()
+                {
+                    app.toast_err("保存失败", e.to_string());
+                }
+            }
+        }
     });
+}
+
+/// 密码历史区（P1-2）：倒序列出旧密码（遮蔽 + 相对时间 + 一键复制；
+/// 复制经 reprompt 守卫）。
+fn password_history(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
+    if d.password_history.is_empty() {
+        return;
+    }
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        let history_color = ui.theme().muted_foreground;
+        ui.icon(IconName::History).size(14).text_color(history_color);
+        ui.text(format!("密码历史（{} 条，封顶 20）", d.password_history.len()))
+            .text_sm()
+            .font_semibold();
+    });
+    for (idx, (when, pw)) in d.password_history.iter().enumerate() {
+        let shown = if app.vault_reveal_pw {
+            pw.clone()
+        } else {
+            super::detail_fields::mask_secret(pw)
+        };
+        ui.key(("pw_hist", idx), |ui| {
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.text("历史").text_sm().muted().w(LABEL_W);
+                ui.text(&shown).text_sm().mono().truncate().w_fill();
+                ui.text(when.as_str()).text_sm().muted();
+                if ui
+                    .button("")
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .icon(IconName::Copy)
+                    .tooltip("复制该历史密码")
+                    .clicked()
+                    && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyHistory(idx))
+                {
+                    app.copy_secret(pw, "历史密码");
+                }
+            });
+        });
+    }
+}
+
+/// 逐 URL 匹配模式徽章文本（默认域名不显示）。
+fn mode_label(mode: Option<u8>) -> Option<&'static str> {
+    match mode {
+        Some(1) => Some("主机"),
+        Some(2) => Some("前缀"),
+        Some(3) => Some("完全"),
+        Some(4) => Some("正则"),
+        Some(5) => Some("从不"),
+        _ => None,
+    }
 }
 
 /// 动态验证码行：当前码 + 进度条 + 剩余秒 + 复制。
@@ -251,6 +358,7 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .icon(IconName::Copy)
             .tooltip("复制验证码")
             .clicked()
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyTotp)
         {
             app.copy_secret(&code, "动态验证码");
         }
@@ -288,7 +396,10 @@ fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
 }
 
 /// 外部打开 URL：URL Overrides 改写（未命中用原 URL）→ 安全校验 → 拉起浏览器。
-fn open_url(app: &mut KeyVaultApp, url: &str) {
+///
+/// Wave 10 Track E：`pub(crate)` 供 `quick_search.rs`（P2-22 打开网址）与
+/// `settings_desktop.rs`（更新检查下载页）复用同一安全路径。
+pub(crate) fn open_url(app: &mut KeyVaultApp, url: &str) {
     let target = keyvault_core::url_match::resolve_override(&app.cfg.url_rules.url_overrides, url)
         .unwrap_or_else(|| url.to_owned());
     if !is_safe_external_url(&target) {
