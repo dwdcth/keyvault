@@ -528,9 +528,9 @@ fn render_card(
             }
         });
 
-        // 同步方向切换行（仅 Bitwarden / KeePass 同步账户展示）。
+        // 角色 / 同步方向行：固定最小行高，确保本地主库与 Bitwarden / KeePass 卡片底边严格对齐。
         if card.kind != CardKind::Local {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.row().w_fill().min_h(32).gap(6).items_center().children(|ui| {
                 ui.text("方向").text_sm().muted();
                 let ro_btn = ui.button("单向（只读）").small();
                 let ro_hit = if card.sync_mode == SyncMode::ReadOnly {
@@ -550,6 +550,11 @@ fn render_card(
                 if bi_hit && card.sync_mode != SyncMode::Bidirectional {
                     *switch_mode = Some(SyncMode::Bidirectional);
                 }
+            });
+        } else {
+            ui.row().w_fill().min_h(32).gap(6).items_center().children(|ui| {
+                ui.text("角色").text_sm().muted();
+                ui.badge("全库主库 · 实时保存").tone(Tone::Neutral);
             });
         }
 
