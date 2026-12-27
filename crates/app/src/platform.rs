@@ -412,6 +412,96 @@ pub fn notify(notifications: &cpui_notify::Notifications, title: &str, body: &st
         Notification::new(title).body(body),
     );
 }
+
+/// 若可执行文件位于 `<Name>.app/Contents/MacOS/<bin>` 内，返回外层 `.app` 路径。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_app_bundle_for(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name() != Some(std::ffi::OsStr::new("MacOS")) {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name() != Some(std::ffi::OsStr::new("Contents")) {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    (bundle_dir.extension() == Some(std::ffi::OsStr::new("app")))
+        .then(|| bundle_dir.to_path_buf())
+}
+
+/// 强制将应用前置激活（macOS 14+/15+ 协作式激活策略下绕过 `NSApp.activate`
+/// 被后台策略忽略的问题；其余平台为 no-op，已由 `focus_window_with_token` 处理）。
+pub fn activate_app_foreground() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+
+        static LAST_OPEN_SECS: AtomicU64 = AtomicU64::new(0);
+
+        // SAFETY: 在主线程调用公开 AppKit 方法（`App::update` 恒在主事件循环执行）。
+        let already_active = unsafe {
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if ns_app.is_null() {
+                return;
+            }
+            let active: Bool = msg_send![ns_app, isActive];
+            if active.as_bool() {
+                true
+            } else {
+                // 恢复常规激活策略（防托盘/隐藏后降级），解除 Cmd+H 隐藏态，
+                // 并与 KeePassXC `AppKitImpl.mm:114` 一致传入 AllWindows | IgnoringOtherApps。
+                let _: Bool = msg_send![ns_app, setActivationPolicy: 0_isize];
+                let _: () = msg_send![ns_app, unhide: std::ptr::null::<AnyObject>()];
+                let running: *mut AnyObject =
+                    msg_send![class!(NSRunningApplication), currentApplication];
+                if !running.is_null() {
+                    let _: Bool = msg_send![running, activateWithOptions: 3_usize];
+                }
+                let _: () = msg_send![ns_app, activateIgnoringOtherApps: Bool::YES];
+                false
+            }
+        };
+        if already_active {
+            return;
+        }
+        // macOS 14+ 对后台进程 `activateIgnoringOtherApps:` 可能静默忽略；
+        // 经 LaunchServices (`/usr/bin/open -a <bundle>`) 节流兜底前置。
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = LAST_OPEN_SECS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 2 {
+            return;
+        }
+        let bundle = std::env::current_exe().ok().and_then(|exe| {
+            macos_app_bundle_for(&exe)
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    std::fs::canonicalize(&exe)
+                        .ok()
+                        .and_then(|canon| macos_app_bundle_for(&canon))
+                        .filter(|p| p.exists())
+                })
+        });
+        if let Some(bundle_path) = bundle {
+            LAST_OPEN_SECS.store(now, Ordering::Relaxed);
+            let _ = Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg(bundle_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +572,23 @@ mod tests {
                 "家目录 .cargo/bin 应在搜索列表"
             );
         }
+    }
+
+    #[test]
+    fn macos_app_bundle_for_detects_bundle_layout() {
+        assert_eq!(
+            macos_app_bundle_for(Path::new(
+                "/Applications/KeyVault.app/Contents/MacOS/keyvault-app"
+            )),
+            Some(PathBuf::from("/Applications/KeyVault.app"))
+        );
+        assert_eq!(
+            macos_app_bundle_for(Path::new("/usr/local/bin/keyvault-app")),
+            None
+        );
+        assert_eq!(
+            macos_app_bundle_for(Path::new("/tmp/Contents/MacOS/keyvault-app")),
+            None
+        );
     }
 }

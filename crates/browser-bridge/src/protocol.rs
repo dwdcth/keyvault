@@ -46,6 +46,27 @@ pub struct Envelope {
     /// `change-public-keys` 明文阶段的客户端临时公钥（base64 32 字节）。
     #[serde(rename = "publicKey", default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// 锁定时是否请求桌面端唤起解锁界面（官方 `keepassxc-browser` 在外层明文包传 `"triggerUnlock": "true"`）。
+    #[serde(rename = "triggerUnlock", default, skip_serializing_if = "Option::is_none")]
+    pub trigger_unlock: Option<serde_json::Value>,
+    /// 客户端请求追踪 ID（存在时响应外层原样回显）。
+    #[serde(rename = "requestID", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl Envelope {
+    /// 外层包是否请求在锁定时唤起解锁界面（兼容 `"true"` 字符串与 `true` 布尔）。
+    pub fn trigger_unlock_requested(&self) -> bool {
+        is_trigger_unlock_true(self.trigger_unlock.as_ref())
+    }
+}
+
+fn is_trigger_unlock_true(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// 加密内层消息（统一宽松模型：请求与响应共用，未出现的字段缺省跳过）。
@@ -153,11 +174,7 @@ pub struct InnerMessage {
 impl InnerMessage {
     /// 是否请求在锁定时唤起解锁界面（兼容 `"true"` 字符串与 `true` 布尔）。
     pub fn trigger_unlock_requested(&self) -> bool {
-        match self.trigger_unlock.as_ref() {
-            Some(serde_json::Value::Bool(true)) => true,
-            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
-            _ => false,
-        }
+        is_trigger_unlock_true(self.trigger_unlock.as_ref())
     }
 }
 

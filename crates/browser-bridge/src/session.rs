@@ -112,15 +112,20 @@ impl BrowserSession {
         }
 
         // 分派；响应内外层 nonce 均为请求 nonce + 1（进位传播）。
+        // 官方 keepassxc-browser 将 `triggerUnlock` 放在外层明文 Envelope，
+        // 同时兼容旧/第三方客户端放在加密内层 InnerMessage。
+        let trigger_unlock =
+            envelope.trigger_unlock_requested() || inner.trigger_unlock_requested();
         let nonce_incr = increment_nonce(&nonce24);
         let nonce_incr_b64 = B64.encode(nonce_incr);
-        let resp_inner = match dispatch(&envelope.action, &inner, &nonce_incr_b64, handler) {
-            Some(r) => r,
-            // 未知 action → 明文错误帧。
-            None => {
-                return error_frame(&envelope.action, "unknown action", ERR_INVALID_ACTION);
-            }
-        };
+        let resp_inner =
+            match dispatch(&envelope.action, &inner, trigger_unlock, &nonce_incr_b64, handler) {
+                Some(r) => r,
+                // 未知 action → 明文错误帧。
+                None => {
+                    return error_frame(&envelope.action, "unknown action", ERR_INVALID_ACTION);
+                }
+            };
 
         // 序列化内层 → 加密 → 装外层包。
         let inner_json = match serde_json::to_string(&resp_inner) {
@@ -140,6 +145,8 @@ impl BrowserSession {
             message: Some(B64.encode(sealed)),
             client_id: None,
             public_key: None,
+            trigger_unlock: None,
+            request_id: envelope.request_id.clone(),
         };
         serde_json::to_string(&response)
             .unwrap_or_else(|_| error_frame(&envelope.action, "decrypt failed", ERR_DECRYPT_FAILED))
@@ -194,14 +201,14 @@ impl Default for BrowserSession {
 /// 检查是否已解锁；若锁定且允许唤起解锁，调用 `handler.trigger_unlock()`
 /// 并在返回 `true` 后二次确认 `!handler.locked()`。
 fn ensure_unlocked(
-    inner: &InnerMessage,
+    trigger_unlock: bool,
     handler: &dyn SessionHandler,
     always_trigger: bool,
 ) -> bool {
     if !handler.locked() {
         return true;
     }
-    if always_trigger || inner.trigger_unlock_requested() {
+    if always_trigger || trigger_unlock {
         return handler.trigger_unlock() && !handler.locked();
     }
     false
@@ -213,6 +220,7 @@ fn ensure_unlocked(
 fn dispatch(
     action: &str,
     inner: &InnerMessage,
+    trigger_unlock: bool,
     nonce_incr_b64: &str,
     handler: &dyn SessionHandler,
 ) -> Option<InnerMessage> {
@@ -226,7 +234,7 @@ fn dispatch(
     match action {
         // 数据库稳定标识；未解锁 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "get-databasehash" => {
-            if !ensure_unlocked(inner, handler, false) {
+            if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             resp.hash = Some(handler.database_hash());
@@ -238,7 +246,7 @@ fn dispatch(
         // 解锁失败则按 KeePassXC 约定返回 success:"false"（而非错误码 1）。
         "test-associate" => {
             if handler.locked()
-                && inner.trigger_unlock_requested()
+                && trigger_unlock
                 && !(handler.trigger_unlock() && !handler.locked())
             {
                 resp.hash = Some(handler.database_hash());
@@ -255,7 +263,7 @@ fn dispatch(
         // 配对：idKey（永久识别公钥）+ key（会话公钥）→ 桌面端审批；
         // 锁定时主动触发唤醒等待解锁，成功即续跑审批，否则返回错误码 1。
         "associate" => {
-            if !ensure_unlocked(inner, handler, true) {
+            if !ensure_unlocked(trigger_unlock, handler, true) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let id_key = inner.id_key.clone().unwrap_or_default();
@@ -276,7 +284,7 @@ fn dispatch(
         // 按页面 URL 匹配凭据；keys 中至少一组已配对，否则错误响应；
         // 锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "get-logins" => {
-            if !ensure_unlocked(inner, handler, false) {
+            if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let keys: &[AssociatedKey] = inner.keys.as_deref().unwrap_or(&[]);
@@ -297,7 +305,7 @@ fn dispatch(
 
         // 按条目 UUID 取当前 TOTP；锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "get-totp" => {
-            if !ensure_unlocked(inner, handler, false) {
+            if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             match handler.get_totp(inner.uuid.as_deref().unwrap_or_default()) {
@@ -320,7 +328,7 @@ fn dispatch(
 
         // 创建（uuid == None）/ 更新登录条目；锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "set-login" => {
-            if !ensure_unlocked(inner, handler, false) {
+            if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let request = SetLoginRequest {
@@ -346,7 +354,7 @@ fn dispatch(
         // Passkey 注册（Wave 3；Wave 8 官方 2.7.10 线形态）：锁定时仅在显式携带
         // triggerUnlock 时唤起解锁，避免未配对或恶意调用触发弹窗风暴。
         "passkeys-register" => {
-            if !ensure_unlocked(inner, handler, false) {
+            if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let req = crate::passkeys::payload_from_message(inner);
@@ -365,7 +373,7 @@ fn dispatch(
 
         // Passkey 认证断言（同上，仅在显式携带 triggerUnlock 时唤起解锁）。
         "passkeys-get" => {
-            if !ensure_unlocked(inner, handler, false) {
+            if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let req = crate::passkeys::payload_from_message(inner);

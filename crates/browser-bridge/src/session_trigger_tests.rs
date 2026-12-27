@@ -210,3 +210,75 @@ fn trigger_unlock_wakes_and_continues_on_supported_actions() {
     assert_eq!(r["id"], "keyvault-browser-9");
     assert_eq!(rig.handler.calls(), 1);
 }
+
+/// 复刻官方 `keepassxc-browser/background/client.js:236-249`：
+/// `triggerUnlock` 与 `requestID` 位于**外层明文 Envelope**，加密内层不含 `triggerUnlock`。
+#[test]
+fn outer_envelope_trigger_unlock_and_request_id() {
+    fn send_with_outer(
+        rig: &mut TestRig<UnlockableHandler>,
+        action: &str,
+        inner_payload: Value,
+        outer_trigger: Value,
+        request_id: Option<&str>,
+    ) -> (Value, Value) {
+        let nonce = random_nonce();
+        let inner_json = serde_json::to_string(&inner_payload).unwrap();
+        let ct = rig
+            .client
+            .seal(&rig.server_public_b64, &nonce, inner_json.as_bytes())
+            .unwrap();
+        let mut outer = json!({
+            "action": action,
+            "nonce": B64.encode(nonce),
+            "clientID": "test-client",
+            "message": B64.encode(ct),
+            "triggerUnlock": outer_trigger,
+        });
+        if let Some(id) = request_id {
+            outer["requestID"] = json!(id);
+        }
+        let resp_outer = rig.send_raw(&outer.to_string());
+        let resp_inner = rig.decrypt_response(resp_outer.clone(), nonce);
+        (resp_outer, resp_inner)
+    }
+
+    // 外层 "true" + 内层无 triggerUnlock → 唤起解锁、续跑返回 hash，且外层回显 requestID。
+    let mut rig = TestRig::new(UnlockableHandler::new(true, true));
+    let (outer, inner) = send_with_outer(
+        &mut rig,
+        "get-databasehash",
+        json!({ "action": "get-databasehash", "connectedKeys": [] }),
+        json!("true"),
+        Some("req-42"),
+    );
+    assert_eq!(outer["requestID"], "req-42");
+    assert_eq!(inner["success"], "true");
+    assert_eq!(inner["hash"], "a1b2c3d4".repeat(8));
+    assert_eq!(rig.handler.calls(), 1);
+
+    // 外层 "false" → 不得唤起解锁。
+    let mut rig = TestRig::new(UnlockableHandler::new(true, true));
+    let (_outer, inner) = send_with_outer(
+        &mut rig,
+        "get-databasehash",
+        json!({ "action": "get-databasehash", "connectedKeys": [] }),
+        json!("false"),
+        None,
+    );
+    assert_eq!(inner["errorCode"], ERR_DATABASE_NOT_OPEN);
+    assert_eq!(rig.handler.calls(), 0);
+
+    // 外层 JSON 布尔 true → 同样唤起解锁并续跑。
+    let mut rig = TestRig::new(UnlockableHandler::new(true, true));
+    let (_outer, inner) = send_with_outer(
+        &mut rig,
+        "get-databasehash",
+        json!({ "action": "get-databasehash", "connectedKeys": [] }),
+        json!(true),
+        None,
+    );
+    assert_eq!(inner["success"], "true");
+    assert_eq!(inner["hash"], "a1b2c3d4".repeat(8));
+    assert_eq!(rig.handler.calls(), 1);
+}

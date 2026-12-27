@@ -766,6 +766,7 @@ impl App for KeyVaultApp {
             let token = self.reopen_main_token.take();
             app.open_window(Window::MAIN, self.main_window_options());
             app.focus_window_with_token(Window::MAIN, token.as_deref());
+            platform::activate_app_foreground();
         }
         let quit_now = self.should_quit
             || app.windows().is_empty() && (!self.set_close_tray || self.tray.is_none());
