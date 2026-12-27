@@ -481,46 +481,68 @@ fn checks_settings_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut flags = check_flags(&app.cfg.watchtower_opts);
     let mut skip_pin = app.cfg.watchtower_opts.skip_pin_passwords;
     let ignored_count = app.cfg.watchtower_opts.ignored_item_ids.len();
+    let enabled_count = flags.iter().filter(|(_, on)| *on).count();
+    let total_flags = flags.len();
+    let mut expanded = ui.local_mut("wt_checks_expanded", || false, |v| *v);
     let mut want_clear_ignored = false;
 
     ui.container(card).children(|ui| {
-        ui.heading("检查项设置");
-        ui.flow().gap(8).children(|ui| {
-            for (index, entry) in flags.iter_mut().enumerate() {
-                let check = entry.0;
-                ui.key(("wt_check", index), |ui| {
-                    // PasskeyAvailable 无独立开关：草稿不落回即恒显示开启。
-                    let mut draft = entry.1;
-                    if ui.checkbox(&mut draft, check.label()).changed()
-                        && check != Check::PasskeyAvailable
-                    {
-                        entry.1 = draft;
-                    }
-                });
-            }
-        });
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            // 值经 &mut 直接改草稿，退出卡片后统一 diff 写回。
-            ui.checkbox(&mut skip_pin, "弱密码豁免纯数字 PIN（≤12 位）");
-            if ignored_count > 0 {
-                ui.text(format_args!("忽略名单：{ignored_count} 条"))
-                    .text_sm()
-                    .muted();
-                if ui
-                    .button("清空忽略名单")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Trash)
-                    .clicked()
-                {
-                    want_clear_ignored = true;
+        ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.heading("检查项设置");
+                ui.badge(format!("已启用 {enabled_count}/{total_flags}")).tone(Tone::Neutral);
+                if ignored_count > 0 {
+                    ui.badge(format!("忽略 {ignored_count} 条")).warning();
                 }
+            });
+            if ui
+                .button(if expanded { "收起" } else { "展开设置" })
+                .ghost()
+                .small()
+                .clicked()
+            {
+                expanded = !expanded;
             }
         });
-        ui.text("「可用 Passkey」随目录数据自动启停；忽略名单经下钻表每行「忽略」按钮维护。")
-            .text_sm()
-            .muted();
+        if expanded {
+            ui.flow().gap(8).children(|ui| {
+                for (index, entry) in flags.iter_mut().enumerate() {
+                    let check = entry.0;
+                    ui.key(("wt_check", index), |ui| {
+                        // PasskeyAvailable 无独立开关：草稿不落回即恒显示开启。
+                        let mut draft = entry.1;
+                        if ui.checkbox(&mut draft, check.label()).changed()
+                            && check != Check::PasskeyAvailable
+                        {
+                            entry.1 = draft;
+                        }
+                    });
+                }
+            });
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                // 值经 &mut 直接改草稿，退出卡片后统一 diff 写回。
+                ui.checkbox(&mut skip_pin, "弱密码豁免纯数字 PIN（≤12 位）");
+                if ignored_count > 0 {
+                    ui.text(format_args!("忽略名单：{ignored_count} 条"))
+                        .text_sm()
+                        .muted();
+                    if ui
+                        .button("清空忽略名单")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Trash)
+                        .clicked()
+                    {
+                        want_clear_ignored = true;
+                    }
+                }
+            });
+            ui.text("「可用 Passkey」随目录数据自动启停；忽略名单经下钻表每行「忽略」按钮维护。")
+                .text_sm()
+                .muted();
+        }
     });
+    ui.local_mut("wt_checks_expanded", || false, |v| *v = expanded);
 
     // ===== diff 写回：任一变化 → cfg 持久化 + 重扫 =====
     let original = check_flags(&app.cfg.watchtower_opts);

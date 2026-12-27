@@ -5,7 +5,7 @@
 //! 与安全占位符展开复制。编排与动作（头行 / 密码行 / TOTP / 外部打开）
 //! 仍在 `detail.rs`。
 
-use cpui::{IconName, Style, Tone, Ui};
+use cpui::{IconName, Style, Ui};
 
 use keyvault_core::model::{ItemKind, ItemKindTag, TotpConfig};
 
@@ -196,8 +196,12 @@ pub(super) fn custom_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailVi
     }
 }
 
-/// 标签徽章行。
-pub(super) fn tags_row(ui: &mut Ui<'_>, d: &DetailView) {
+/// 标签徽章行（支持点击按该标签快速筛选）。
+pub(super) fn tags_row(
+    ui: &mut Ui<'_>,
+    d: &DetailView,
+    jump: &mut Option<super::detail::DetailJump>,
+) {
     if d.tags.is_empty() {
         return;
     }
@@ -206,7 +210,15 @@ pub(super) fn tags_row(ui: &mut Ui<'_>, d: &DetailView) {
         ui.flow().gap(4).children(|ui| {
             for tag in &d.tags {
                 ui.key(tag, |ui| {
-                    ui.badge(tag.as_str()).tone(Tone::Neutral);
+                    if ui
+                        .button(tag.as_str())
+                        .outline()
+                        .small()
+                        .tooltip("按此标签筛选")
+                        .clicked()
+                    {
+                        *jump = Some(super::detail::DetailJump::Tag(tag.clone()));
+                    }
                 });
             }
         });
@@ -237,9 +249,19 @@ pub(super) fn labeled_copy_row(
     copy_label: &str,
 ) {
     let gate_placeholder = d.reprompt && value.contains('{');
+    let mut want_copy = false;
+    let tip = format!("点击复制{copy_label}");
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text(label).text_sm().muted().w(LABEL_W);
-        ui.text(value).text_sm().mono().truncate().w_fill();
+        let (_, resp) = ui
+            .container(Style::row().w_fill().px(4).py(1).rounded(4))
+            .children_with_response(|ui| {
+                ui.text(value).text_sm().mono().truncate().w_fill();
+            });
+        ui.tooltip(&resp, &tip);
+        if resp.clicked() {
+            want_copy = true;
+        }
         if ui
             .button("")
             .ghost()
@@ -248,21 +270,25 @@ pub(super) fn labeled_copy_row(
             .icon(IconName::Copy)
             .tooltip(format!("复制{copy_label}"))
             .clicked()
-            && (!gate_placeholder
-                || guard(
-                    ui,
-                    app,
-                    &d.id,
-                    true,
-                    PendingSecret::CopyField {
-                        label: copy_label.to_owned(),
-                        value: value.to_owned(),
-                    },
-                ))
         {
-            copy_expanding(app, value, copy_label, &d.id);
+            want_copy = true;
         }
     });
+    if want_copy
+        && (!gate_placeholder
+            || guard(
+                ui,
+                app,
+                &d.id,
+                true,
+                PendingSecret::CopyField {
+                    label: copy_label.to_owned(),
+                    value: value.to_owned(),
+                },
+            ))
+    {
+        copy_expanding(app, value, copy_label, &d.id);
+    }
 }
 
 /// 「label + 遮蔽值 + 显隐切换 + 复制」机密行（值含 `{` 时复制先展开安全
@@ -451,8 +477,12 @@ pub(super) struct DetailView {
     pub(super) passkey_urls: Vec<String>,
     /// 标签。
     pub(super) tags: Vec<String>,
+    /// 文件夹 ID（点击筛选用；`None` = 未分组）。
+    pub(super) folder_id: Option<String>,
     /// 文件夹名（无则「未分组」）。
     pub(super) folder: String,
+    /// 账户 ID（点击筛选用）。
+    pub(super) account_id: String,
     /// 账户显示名（Wave 8）。
     pub(super) account_label: String,
     /// 更新时间相对展示（Wave 8）。
@@ -644,12 +674,14 @@ pub(super) fn build(app: &KeyVaultApp, id: &str) -> Option<DetailView> {
             .collect(),
         passkey_urls: item.urls.clone(),
         tags: item.tags.clone(),
+        folder_id: item.folder_id.clone(),
         folder: app
             .vault
             .as_ref()
             .and_then(|v| v.folder_name(item.folder_id.as_deref()))
             .map(str::to_owned)
             .unwrap_or_else(|| "未分组".to_owned()),
+        account_id: item.account_id.clone(),
         account_label: app
             .vault
             .as_ref()

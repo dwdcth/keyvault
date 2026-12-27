@@ -5,7 +5,7 @@
 //! `ui.local` 作用域：本文件函数由 `vault::render` 在同一层级调用，key
 //! `vault_filter_local` 的读写层级与拆分前完全一致。
 
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Style, Tone, Ui};
 use keyvault_core::model::ItemKindTag;
 use keyvault_core::watchtower::Check;
 
@@ -14,6 +14,174 @@ use crate::views::modals_folders;
 use crate::views::modals_presets;
 
 use super::{VaultFilters, VaultStamp, KINDS};
+
+/// 跨视图「查看此账户条目」一次性筛选队列（由账户页入队，在 `vault::render` 顶层消费）。
+static PENDING_ACCOUNT_FILTER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 入队一条待应用的账户筛选 ID。
+pub(crate) fn queue_account_filter(account_id: String) {
+    *PENDING_ACCOUNT_FILTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(account_id);
+}
+
+/// 消费待应用的账户筛选 ID（仅 `vault::render` 最外层调用）。
+pub(super) fn take_account_filter() -> Option<String> {
+    PENDING_ACCOUNT_FILTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// 顶部 KPI 卡片点击动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KpiClick {
+    /// 重置全部过滤条件，查看全部条目。
+    All,
+    /// 切换「仅看收藏」。
+    Favorites,
+    /// 切换回收站视图。
+    Trash,
+    /// 切换「弱密码」体检过滤。
+    Weak,
+}
+
+/// 渲染 4 张可点击 KPI 卡片，激活筛选态带对应色描边。
+pub(super) fn render_kpi_strip(
+    app: &KeyVaultApp,
+    ui: &mut Ui<'_>,
+    total: &str,
+    favorites: &str,
+    trash: &str,
+    weak: &str,
+    wt_filter: &str,
+) -> Option<KpiClick> {
+    let mut clicked = None;
+    let all_active = !app.vault_favorites_only
+        && !app.vault_show_trash
+        && app.vault_filter_kind == ItemKindTag::All
+        && app.vault_folder.is_none()
+        && wt_filter.is_empty();
+    let weak_active = !app.vault_show_trash && wt_filter == "weak";
+    ui.row().w_fill().gap(12).children(|ui| {
+        if kpi_btn(ui, IconName::ShieldCheck, "条目总数", total, "全部类型 · 跨账户", Tone::Accent, all_active, "点击查看全部条目") {
+            clicked = Some(KpiClick::All);
+        }
+        if kpi_btn(ui, IconName::Star, "收藏", favorites, "常用快速访问", Tone::Warning, app.vault_favorites_only && !app.vault_show_trash, "点击切换收藏过滤") {
+            clicked = Some(KpiClick::Favorites);
+        }
+        if kpi_btn(ui, IconName::Trash, "回收站", trash, "可恢复 / 可彻底删除", Tone::Neutral, app.vault_show_trash, "点击切换回收站") {
+            clicked = Some(KpiClick::Trash);
+        }
+        if kpi_btn(ui, IconName::Warning, "弱密码", weak, "zxcvbn 检出", Tone::Danger, weak_active, "点击筛选弱密码") {
+            clicked = Some(KpiClick::Weak);
+        }
+    });
+    clicked
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kpi_btn(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    label: &str,
+    value: &str,
+    sub: &str,
+    tone: Tone,
+    active: bool,
+    tip: &str,
+) -> bool {
+    let t = ui.theme();
+    let color = match tone {
+        Tone::Accent => t.accent,
+        Tone::Warning => t.warning,
+        Tone::Danger => t.danger,
+        Tone::Success => t.success,
+        _ => t.muted_foreground,
+    };
+    let border = if active { color.alpha(0.55) } else { t.border };
+    let (surface, radius_lg) = (t.surface, t.radius_lg);
+    let (_, resp) = ui
+        .container(
+            Style::column()
+                .w_fill()
+                .p(14)
+                .gap(6)
+                .bg(surface)
+                .border(1, border)
+                .rounded(radius_lg),
+        )
+        .children_with_response(|ui| {
+            ui.row().w_fill().items_center().justify_between().children(|ui| {
+                ui.text(label).text_sm().muted();
+                ui.container(
+                    Style::row()
+                        .w(28)
+                        .h(28)
+                        .items_center()
+                        .justify_center()
+                        .bg(color.alpha(0.12))
+                        .rounded(8),
+                )
+                .children(|ui| {
+                    ui.icon(icon).size(15).text_color(color);
+                });
+            });
+            ui.text(value).text_size(20).font_bold().mono();
+            ui.text(sub).text_sm().muted().truncate();
+        });
+    ui.tooltip(&resp, tip);
+    resp.clicked()
+}
+
+/// 应用 KPI 卡片点击产生的筛选切换（必须在 `vault::render` 顶层调用）。
+pub(super) fn apply_kpi_click(
+    app: &mut KeyVaultApp,
+    pickers: &mut VaultFilters,
+    click: KpiClick,
+    weak_count_zero: bool,
+) {
+    match click {
+        KpiClick::All => {
+            app.vault_filter_kind = ItemKindTag::All;
+            app.vault_favorites_only = false;
+            app.vault_show_trash = false;
+            app.vault_folder = None;
+            app.vault_search.clear();
+            pickers.tag.clear();
+            pickers.account.clear();
+            pickers.passkey_only = false;
+            pickers.totp_only = false;
+            pickers.wt_filter.clear();
+        }
+        KpiClick::Favorites => {
+            app.vault_show_trash = false;
+            app.vault_favorites_only = !app.vault_favorites_only;
+        }
+        KpiClick::Trash => {
+            app.vault_show_trash = !app.vault_show_trash;
+            if app.vault_show_trash {
+                app.vault_favorites_only = false;
+            }
+        }
+        KpiClick::Weak => {
+            if weak_count_zero {
+                app.push_toast(
+                    crate::toast_state::ToastTone::Info,
+                    "密码状态良好",
+                    "当前未检出弱密码",
+                );
+            } else {
+                app.vault_show_trash = false;
+                if pickers.wt_filter == "weak" {
+                    pickers.wt_filter.clear();
+                } else {
+                    pickers.wt_filter = "weak".to_owned();
+                }
+            }
+        }
+    }
+}
 
 /// 体检维度下拉（key ↔ `Check`）。
 const WT_FILTERS: [(&str, Check, &str); 8] = [
@@ -132,13 +300,13 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 pending_archived = true;
             }
         });
-        // 「回收站」chip：选中 danger、未选中 ghost。
+        // 「回收站」chip：选中 danger、未选中 outline（与全部胶囊保持一致描边）。
         let trash_on = app.vault_show_trash;
         ui.key("chip_trash", |ui| {
             let chip = if trash_on {
                 ui.button("回收站").small().danger()
             } else {
-                ui.button("回收站").small().ghost()
+                ui.button("回收站").small().outline()
             };
             if chip.clicked() {
                 pending_trash = true;
@@ -474,4 +642,38 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = local);
     ui.local_mut("vault_search_focused", || false, |v| *v = search_focused);
     search_focused
+}
+
+#[cfg(test)]
+mod kpi_tests {
+    use super::*;
+
+    #[test]
+    fn kpi_clicks_and_account_filter_queue_work() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let mut filters = VaultFilters::default();
+
+        apply_kpi_click(&mut app, &mut filters, KpiClick::Favorites, false);
+        assert!(app.vault_favorites_only && !app.vault_show_trash);
+
+        apply_kpi_click(&mut app, &mut filters, KpiClick::Trash, false);
+        assert!(app.vault_show_trash && !app.vault_favorites_only);
+
+        apply_kpi_click(&mut app, &mut filters, KpiClick::Weak, false);
+        assert!(!app.vault_show_trash && filters.wt_filter == "weak");
+        apply_kpi_click(&mut app, &mut filters, KpiClick::Weak, false);
+        assert!(filters.wt_filter.is_empty());
+
+        app.vault_search = "gh".to_owned();
+        app.vault_folder = Some("f1".to_owned());
+        filters.tag = "dev".to_owned();
+        filters.account = "a1".to_owned();
+        apply_kpi_click(&mut app, &mut filters, KpiClick::All, false);
+        assert!(app.vault_search.is_empty() && app.vault_folder.is_none());
+        assert!(filters.tag.is_empty() && filters.account.is_empty());
+
+        queue_account_filter("acct-1".to_owned());
+        assert_eq!(take_account_filter().as_deref(), Some("acct-1"));
+        assert!(take_account_filter().is_none());
+    }
 }

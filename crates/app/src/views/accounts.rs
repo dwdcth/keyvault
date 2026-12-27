@@ -7,7 +7,7 @@
 //! 登录与推送 worker）移居 `accounts_sync.rs`；下方 `pub use` 再导出
 //! 维持 `bw_auto_sync.rs` / `app_run.rs` / `modals_sync.rs` 的既有路径。
 
-use cpui::{Color, IconName, Style, Ui};
+use cpui::{Color, IconName, Style, Tone, Ui};
 use keyvault_core::model::{Account, AccountKind};
 
 use crate::app::KeyVaultApp;
@@ -44,12 +44,14 @@ struct AccountCard {
     color_seed: u32,
     /// 是否锁定。
     locked: bool,
+    /// 名下未删除条目数。
+    item_count: usize,
     /// 上次同步展示文案。
     last_sync: String,
 }
 
 /// 从领域对象构造渲染快照。
-fn into_card(account: &Account) -> AccountCard {
+fn into_card(account: &Account, item_count: usize) -> AccountCard {
     let (kind, server_domain) = match &account.kind {
         AccountKind::Local => (CardKind::Local, None),
         AccountKind::Bitwarden { server_url, .. } => {
@@ -65,6 +67,7 @@ fn into_card(account: &Account) -> AccountCard {
         server_domain,
         color_seed: account.color_seed,
         locked: account.locked,
+        item_count,
         last_sync: account
             .last_sync_at
             .map(fmt_rel_time)
@@ -128,7 +131,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let cards: Vec<AccountCard> = app
         .vault
         .as_ref()
-        .map(|v| v.accounts.iter().map(into_card).collect())
+        .map(|v| {
+            let mut counts = std::collections::HashMap::<&str, usize>::new();
+            for item in &v.items {
+                if !item.deleted {
+                    *counts.entry(item.account_id.as_str()).or_insert(0) += 1;
+                }
+            }
+            v.accounts
+                .iter()
+                .map(|a| into_card(a, counts.get(a.id.as_str()).copied().unwrap_or(0)))
+                .collect()
+        })
         .unwrap_or_default();
 
     if cards.is_empty() {
@@ -142,6 +156,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 
     let mut pending_edit: Vec<String> = Vec::new();
+    let mut pending_view: Option<String> = None;
     let mut pending_sync: Vec<(String, CardKind)> = Vec::new();
     let mut pending_push: Vec<(String, CardKind)> = Vec::new();
     let mut pending_auth_req: Vec<String> = Vec::new();
@@ -151,6 +166,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     ui.grid(300).gap(16).children(|ui| {
         for card in &cards {
+            let mut view = false;
             let mut edit = false;
             let mut sync = false;
             let mut push = false;
@@ -162,6 +178,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 render_card(
                     card,
                     ui,
+                    &mut view,
                     &mut edit,
                     &mut sync,
                     &mut push,
@@ -171,6 +188,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     &mut export_kdbx,
                 );
             });
+            if view {
+                pending_view = Some(card.id.clone());
+            }
             if edit {
                 pending_edit.push(card.id.clone());
             }
@@ -196,6 +216,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
 
     // ===== 循环外统一派发（此处才可变借用保险库）=====
+    if let Some(id) = pending_view {
+        super::vault::queue_account_filter(id);
+        app.tab = crate::app::Tab::Vault;
+    }
     if let Some(vault) = app.vault.as_ref() {
         for id in pending_edit {
             if let Some(account) = vault.accounts.iter().find(|a| a.id == id) {
@@ -369,6 +393,7 @@ pub fn render_delete_confirm(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn render_card(
     card: &AccountCard,
     ui: &mut Ui<'_>,
+    view: &mut bool,
     edit: &mut bool,
     sync: &mut bool,
     push: &mut bool,
@@ -391,6 +416,7 @@ fn render_card(
             )
             .children(|_| {});
             ui.text(&card.label).font_semibold().truncate();
+            ui.badge(format!("{} 条", card.item_count)).tone(Tone::Neutral);
             if card.locked {
                 ui.badge("已锁定").warning();
             }
@@ -408,6 +434,17 @@ fn render_card(
         ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
             ui.text(&card.last_sync).text_sm().muted().truncate();
             ui.row().gap(2).items_center().children(|ui| {
+                if ui
+                    .button("")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .icon_only()
+                    .tooltip("在密码库中查看此账户条目")
+                    .clicked()
+                {
+                    *view = true;
+                }
                 if ui
                     .button("")
                     .ghost()

@@ -9,8 +9,10 @@ use crate::views::keyboard::{key_hint, shift_key_hint};
 
 /// 快捷键速查弹窗（每帧无条件声明）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let mut close_clicked = false;
     ui.dialog("hotkey_help").title("快捷键速查").children(|ui| {
-        section_title(ui, "全局系统热键");
+        ui.scroll().w_fill().h(440.0).gap(8).children(|ui| {
+            section_title(ui, "全局系统热键");
         let show_disp = platform::shortcut_display(&app.cfg.hotkeys.show_app);
         let search_disp = platform::shortcut_display(&app.cfg.hotkeys.quick_search);
         let autotype_disp = platform::shortcut_display(&app.cfg.auto_type_hotkey);
@@ -51,6 +53,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         cheat_row(ui, "↑ / ↓ 或 j / k", "上下选中条目（支持自动跨页）");
         cheat_row(ui, "[ / ] · PgUp / PgDn", "切换上一页 / 下一页");
         cheat_row(ui, &kh_e, "编辑当前选中条目");
+        cheat_row(ui, "双击条目行", "直接编辑该条目");
         cheat_row(ui, &sh_c, "复制密码（开启重验时会先验证）");
         cheat_row(ui, &sh_u, "复制用户名");
         cheat_row(ui, &sh_t, "复制动态验证码（TOTP）");
@@ -73,11 +76,23 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         cheat_row(ui, &qs_o, "打开条目网址");
         cheat_row(ui, &qs_e, "编辑条目");
         cheat_row(ui, "Esc", "关闭面板");
+        });
 
-        ui.text("Wayland Portal 系统热键需安装 desktop 文件并完成授权。")
-            .text_sm()
-            .muted();
+        ui.separator();
+        ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
+            ui.text("Wayland Portal 系统热键需安装 desktop 文件并完成授权。")
+                .text_sm()
+                .muted()
+                .truncate()
+                .w_fill();
+            if ui.button("关闭").outline().small().clicked() {
+                close_clicked = true;
+            }
+        });
     });
+    if close_clicked {
+        ui.close_dialog("hotkey_help");
+    }
 }
 
 fn section_title(ui: &mut Ui<'_>, title: &str) {

@@ -455,35 +455,41 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     let mut submit = false;
     if use_pin {
-        ui.column().gap(4).w_fill().children(|ui| {
-            let rem = crate::pin_unlock::remaining_attempts(&app.vault_path)
-                .unwrap_or(crate::pin_unlock::MAX_FAILED_ATTEMPTS);
-            ui.text(format!("PIN 码（剩余 {rem} 次容错）")).text_sm().muted();
-            let input = ui
-                .text_input(&mut pin_ui.3)
-                .password()
-                .revealable()
-                .placeholder("输入 4–12 位 PIN 码")
-                .w_fill()
-                .response();
-            if input.changed() {
-                app.lock_error = None;
-            }
-            submit |= input.submitted();
+        ui.key(("lock_input", true), |ui| {
+            ui.column().gap(4).w_fill().children(|ui| {
+                let rem = crate::pin_unlock::remaining_attempts(&app.vault_path)
+                    .unwrap_or(crate::pin_unlock::MAX_FAILED_ATTEMPTS);
+                ui.text(format!("PIN 码（剩余 {rem} 次容错）")).text_sm().muted();
+                let input = ui
+                    .text_input(&mut pin_ui.3)
+                    .password()
+                    .revealable()
+                    .autofocus()
+                    .placeholder("输入 4–12 位 PIN 码")
+                    .w_fill()
+                    .response();
+                if input.changed() {
+                    app.lock_error = None;
+                }
+                submit |= input.submitted();
+            });
         });
     } else {
-        ui.column().gap(4).w_fill().children(|ui| {
-            ui.text("主密码").text_sm().muted();
-            let input = ui
-                .text_input(&mut app.lock_password)
-                .password()
-                .revealable()
-                .w_fill()
-                .response();
-            if input.changed() {
-                app.lock_error = None;
-            }
-            submit |= input.submitted();
+        ui.key(("lock_input", false), |ui| {
+            ui.column().gap(4).w_fill().children(|ui| {
+                ui.text("主密码").text_sm().muted();
+                let input = ui
+                    .text_input(&mut app.lock_password)
+                    .password()
+                    .revealable()
+                    .autofocus()
+                    .w_fill()
+                    .response();
+                if input.changed() {
+                    app.lock_error = None;
+                }
+                submit |= input.submitted();
+            });
         });
     }
 
@@ -552,6 +558,18 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     {
         submit = true;
     }
+    if submit && btn_empty && app.cfg.biometric_unlock && !crate::biometric::is_busy()
+        && let Some(bus) = app.bus.clone()
+    {
+        app.lock_error = None;
+        crate::biometric::start_verify(
+            &bus,
+            crate::biometric::BioPurpose::Unlock,
+            app.vault_path.clone(),
+            app.lock_epoch,
+            "解锁 KeyVault 本地密码库",
+        );
+    }
     if submit && !btn_empty {
         if use_pin {
             match crate::pin_unlock::try_unlock(app, &pin_val) {
@@ -615,6 +633,7 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .outline()
             .w_fill()
             .icon(IconName::ShieldCheck)
+            .tooltip("回车（空输入）也可直接触发")
             .disabled(busy)
             .clicked()
             && let Some(bus) = app.bus.clone()

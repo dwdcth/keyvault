@@ -20,8 +20,22 @@ use super::detail_fields::{
 };
 use super::kind_icon;
 
+/// 详情面板内可点击的筛选跳转动作（在 `vault::render` 顶层写回 `vault_filter_local`）。
+pub(super) enum DetailJump {
+    /// 按标签筛选。
+    Tag(String),
+    /// 按文件夹 ID 筛选。
+    Folder(String),
+    /// 按账户 ID 筛选。
+    Account(String),
+}
+
 /// 详情面板渲染（`app.vault_selected` 为 `Some` 时由 `vault::render` 调用）。
-pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+pub(super) fn render(
+    app: &mut KeyVaultApp,
+    ui: &mut Ui<'_>,
+    jump: &mut Option<DetailJump>,
+) {
     let Some(id) = app.vault_selected.clone() else {
         return;
     };
@@ -67,11 +81,23 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         custom_fields(app, ui, &d);
         // 密码历史（P1-2）。
         password_history(app, ui, &d);
-        // 标签 / 文件夹 / 账户 / 时间元信息 / 备注。
-        tags_row(ui, &d);
-        plain_row(ui, "文件夹", &d.folder);
+        // 标签 / 文件夹 / 账户（均支持点击快捷筛选）/ 时间元信息 / 备注。
+        tags_row(ui, &d, jump);
+        if let Some(fid) = &d.folder_id {
+            clickable_meta_row(ui, "文件夹", &d.folder, "筛选此文件夹", || {
+                *jump = Some(DetailJump::Folder(fid.clone()));
+            });
+        } else {
+            plain_row(ui, "文件夹", &d.folder);
+        }
         if !d.account_label.is_empty() {
-            plain_row(ui, "账户", &d.account_label);
+            if !d.account_id.is_empty() {
+                clickable_meta_row(ui, "账户", &d.account_label, "筛选此账户", || {
+                    *jump = Some(DetailJump::Account(d.account_id.clone()));
+                });
+            } else {
+                plain_row(ui, "账户", &d.account_label);
+            }
         }
         plain_row(ui, "更新时间", &d.updated_disp);
         if let Some((disp, expired)) = &d.expires_disp {
@@ -354,7 +380,40 @@ fn mode_label(mode: Option<u8>) -> Option<&'static str> {
     }
 }
 
-/// 动态验证码行：当前码 + 进度条 + 剩余秒 + 复制。
+fn clickable_meta_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &str,
+    tip: &str,
+    on_click: impl FnOnce(),
+) {
+    let accent = ui.theme().accent;
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.text(label).text_sm().muted().w(LABEL_W);
+        let (_, resp) = ui
+            .container(Style::row().px(4).py(1).rounded(4))
+            .children_with_response(|ui| {
+                ui.text(value).text_sm().text_color(accent).truncate();
+            });
+        ui.tooltip(&resp, tip);
+        if resp.clicked() {
+            on_click();
+        }
+    });
+}
+
+/// 格式化动态验证码展示（6 位拆为 `123 456`，8 位拆为 `1234 5678`；复制仍用原串）。
+fn format_totp_display(code: &str) -> String {
+    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {}", &code[..3], &code[3..])
+    } else if code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
+
+/// 动态验证码行：分段高亮码（点击即复制）+ 进度条 + 剩余秒（≤5s 警示色）+ 复制按钮。
 ///
 /// 每秒重绘由 `app_run` 的 `request_repaint_after(1s)` 驱动。
 fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
@@ -363,13 +422,30 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     };
     let now: u64 = chrono::Utc::now().timestamp().max(0) as u64;
     let code = keyvault_core::totp::code(cfg, now);
+    let display_code = format_totp_display(&code);
     let remaining = keyvault_core::totp::remaining_secs(cfg, now);
     let period = cfg.period.max(1) as f64;
+    let rem_color = if remaining <= 5 {
+        ui.theme().danger
+    } else {
+        ui.theme().muted_foreground
+    };
+    let mut want_copy = false;
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text("动态验证码").text_sm().muted().w(LABEL_W);
-        ui.text(&code).text_size(22).font_bold().mono().w_fill();
+        let (_, resp) = ui
+            .container(Style::row().w_fill().px(4).py(1).rounded(4))
+            .children_with_response(|ui| {
+                ui.text(&display_code).text_size(22).font_bold().mono();
+            });
+        ui.tooltip(&resp, "点击复制验证码");
+        if resp.clicked() {
+            want_copy = true;
+        }
         ui.progress((remaining as f64 / period).min(1.0)).w(64);
-        ui.text(format!("剩余 {remaining} 秒")).text_sm().muted();
+        ui.text(format!("剩余 {remaining} 秒"))
+            .text_sm()
+            .text_color(rem_color);
         if ui
             .button("")
             .ghost()
@@ -378,18 +454,35 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .icon(IconName::Copy)
             .tooltip("复制验证码")
             .clicked()
-            && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyTotp)
         {
-            app.copy_secret(&code, "动态验证码");
+            want_copy = true;
         }
     });
+    if want_copy && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyTotp) {
+        app.copy_secret(&code, "动态验证码");
+    }
 }
 
-/// 网址行：复制 + 「打开」（URL Overrides 改写 → 安全校验 → 默认浏览器）。
+/// 网址行：点击网址直接打开 + 复制 + 浏览器按钮（URL Overrides 改写 → 安全校验 → 默认浏览器）。
 fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
+    let mut want_open = false;
+    let accent = ui.theme().accent;
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text("网址").text_sm().muted().w(LABEL_W);
-        ui.text(&d.url).text_sm().mono().truncate().w_fill();
+        let (_, resp) = ui
+            .container(Style::row().w_fill().px(4).py(1).rounded(4))
+            .children_with_response(|ui| {
+                ui.text(&d.url)
+                    .text_sm()
+                    .mono()
+                    .text_color(accent)
+                    .truncate()
+                    .w_fill();
+            });
+        ui.tooltip(&resp, "点击在浏览器中打开");
+        if resp.clicked() {
+            want_open = true;
+        }
         if ui
             .button("")
             .ghost()
@@ -410,9 +503,12 @@ fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .tooltip("在默认浏览器中打开")
             .clicked()
         {
-            open_url(app, &d.url);
+            want_open = true;
         }
     });
+    if want_open {
+        open_url(app, &d.url);
+    }
 }
 
 /// 外部打开 URL：URL Overrides 改写（未命中用原 URL）→ 安全校验 → 拉起浏览器。
@@ -487,4 +583,17 @@ pub(crate) fn spawn_browser_default(_url: &str) -> std::io::Result<()> {
         std::io::ErrorKind::Other,
         "当前平台未实现外部打开",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_totp_display;
+
+    #[test]
+    fn format_totp_display_groups_6_and_8_digit_codes() {
+        assert_eq!(format_totp_display("123456"), "123 456");
+        assert_eq!(format_totp_display("12345678"), "1234 5678");
+        assert_eq!(format_totp_display("12345"), "12345");
+        assert_eq!(format_totp_display("12ab56"), "12ab56");
+    }
 }

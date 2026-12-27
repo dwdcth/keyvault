@@ -287,6 +287,7 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 let mut toggle_dark: Option<bool> = None;
                 let mut quick_lock = false;
+                let mut clear_clip_now = false;
                 let mut clipboard_left = 0_u64;
                 if let Some(deadline) = app.clipboard_deadline {
                     clipboard_left = deadline
@@ -304,16 +305,26 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
                 divider_h(ui, border);
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.icon(IconName::Clipboard).size(12);
-                        if clipboard_left > 0 {
-                            ui.text(format!("剪贴板 {clipboard_left} 秒后清空"))
-                                .text_size(11)
-                                .muted();
-                        } else {
-                            ui.text("剪贴板干净").text_size(11).muted();
+                    if clipboard_left > 0 {
+                        let warn_color = ui.theme().warning;
+                        let (_, resp) = ui
+                            .container(Style::row().gap(6).items_center().px(4).py(2).rounded(4).bg(warn_color.alpha(0.10)))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Clipboard).size(12).text_color(warn_color);
+                                ui.text(format!("剪贴板 {clipboard_left} 秒后清空"))
+                                    .text_size(11)
+                                    .text_color(warn_color);
+                            });
+                        ui.tooltip(&resp, "点击立即清空剪贴板");
+                        if resp.clicked() {
+                            clear_clip_now = true;
                         }
-                    });
+                    } else {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.icon(IconName::Clipboard).size(12);
+                            ui.text("剪贴板干净").text_size(11).muted();
+                        });
+                    }
                     ui.row().gap(4).items_center().children(|ui| {
                         // 明暗切换。
                         let dark_next = app.set_theme != keyvault_core::config::ThemeMode::Dark;
@@ -360,6 +371,14 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 if quick_lock {
                     app.lock_now();
+                }
+                if clear_clip_now {
+                    app.clear_clipboard_now();
+                    app.push_toast(
+                        crate::toast_state::ToastTone::Info,
+                        "剪贴板已清空",
+                        "已手动清除剪贴板内容",
+                    );
                 }
             });
         });

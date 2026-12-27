@@ -81,6 +81,10 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         "新建条目"
     };
     ui.dialog("edit_item").title(title).children(|ui| {
+        let mut submitted = false;
+        let mut cancel = false;
+        let mut save = false;
+        ui.scroll().w_fill().h(460.0).gap(10).children(|ui| {
         // 类型切换：P1-11 视觉修复——10 类 `ui.segmented` 单行排放，在
         // 512px 弹窗宽度内溢出裁切末尾的「GPG」；改为可换行 flow 芯片条
         //（选中 primary / 未选 outline，同「添加账户」三枚胶囊的既有形态）。
@@ -171,7 +175,6 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let show_username =
             matches!(tag, ItemKindTag::Login | ItemKindTag::SshKey | ItemKindTag::Env);
         let show_secret = matches!(tag, ItemKindTag::Login);
-        let mut submitted = false;
         field(ui, "名称", |ui| {
             submitted |= ui
                 .text_input(&mut app.edit_draft.name)
@@ -252,15 +255,20 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         // 自定义字段可重复行（P0-3）。
         super::modals_fields::render_field_rows(app, ui, &mut submitted);
+        });
 
-        // 底部按钮：取消 / 保存（支持 Cmd/Ctrl+S 快捷保存）。
+        // 底部固定操作栏（滚出可视区外，始终可见取消 / 保存；支持 Cmd/Ctrl+S）。
+        ui.separator();
         let save_shortcut = ui.shortcut_pressed(cpui::Shortcut::command('s'));
         let save_tip = format!("保存条目（{}）", super::keyboard::key_hint("S"));
-        let mut cancel = false;
-        let mut save = false;
-        ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            cancel = ui.button("取消").outline().small().clicked();
-            save = ui.button("保存").primary().small().tooltip(&save_tip).clicked();
+        ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
+            ui.text(format!("{} 保存 · Esc 取消", super::keyboard::key_hint("S")))
+                .text_sm()
+                .muted();
+            ui.row().gap(8).children(|ui| {
+                cancel = ui.button("取消").outline().small().clicked();
+                save = ui.button("保存").primary().small().tooltip(&save_tip).clicked();
+            });
         });
 
         // 先 match app 存结果，再决定是否关弹窗（避免借用交叉）。

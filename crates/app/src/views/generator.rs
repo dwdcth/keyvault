@@ -14,7 +14,7 @@
 //! `save_cfg`。用户名选项不在冻结的 `GeneratorOpts` 形状内，经会话内存
 //! 静态槽 [`USERNAME_OPTS`] 承载（单窗口应用，无跨进程共享问题）。
 
-use cpui::{IconName, Tone, Ui};
+use cpui::{IconName, Style, Tone, Ui};
 
 use crate::app::KeyVaultApp;
 use crate::generator_state::{GenHistoryEntry, GenTab, username_opts};
@@ -186,12 +186,25 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let card = card_style(&t);
     ui.container(card).children(|ui| {
         // 标题行 + 右侧按钮组。
+        let mut save_as_entry = false;
+        let mut copy_result_click = false;
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.heading("生成结果").w_fill();
             match app.gen_tab {
                 GenTab::Password | GenTab::Passphrase | GenTab::Pin | GenTab::Username => {
                     // 复制（快照到本地再派发，避免 receiver/参数双重借用）。
                     let value = app.gen_result.clone();
+                    if ui
+                        .button("存为新条目")
+                        .outline()
+                        .small()
+                        .icon(IconName::Plus)
+                        .tooltip("带入此结果新建密码库条目")
+                        .disabled(value.is_empty())
+                        .clicked()
+                    {
+                        save_as_entry = true;
+                    }
                     if ui
                         .button("")
                         .outline()
@@ -223,11 +236,37 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             GenTab::Password | GenTab::Passphrase | GenTab::Pin | GenTab::Username => {
                 let value = app.gen_result.clone();
                 let entropy_line = fmt_entropy(entropy_bits(app));
-                ui.text(&value).mono().text_size(16).w_fill().line_clamp(3);
+                let (box_bg, box_rad) = (t.muted, t.radius);
+                let (_, resp) = ui
+                    .container(Style::row().w_fill().px(12).py(10).bg(box_bg).rounded(box_rad))
+                    .children_with_response(|ui| {
+                        ui.text(&value).mono().text_size(16).w_fill().line_clamp(3);
+                    });
+                ui.tooltip(&resp, "点击复制结果");
+                if resp.clicked() && !value.is_empty() {
+                    copy_result_click = true;
+                }
                 ui.text(&entropy_line).text_sm().muted();
             }
             GenTab::SshKey => ssh_result(app, ui),
             GenTab::EmailRelay => {}
+        }
+        if copy_result_click {
+            let value = app.gen_result.clone();
+            app.copy_secret(&value, "生成结果");
+        }
+        if save_as_entry {
+            let value = app.gen_result.clone();
+            let tab = app.gen_tab;
+            app.open_edit(None);
+            app.edit_draft.kind_tag = keyvault_core::model::ItemKindTag::Login;
+            if tab == GenTab::Username {
+                app.edit_draft.username = value;
+            } else {
+                app.edit_draft.password = value.clone();
+                app.edit_draft.password_confirm = value;
+            }
+            app.tab = crate::app::Tab::Vault;
         }
     });
 }
@@ -631,7 +670,16 @@ fn history_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 ui.key(("gen_history", idx, ts), |ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.badge(tab_label).tone(Tone::Neutral);
-                        ui.text(&value).mono().text_sm().truncate().w_fill();
+                        let (_, resp) = ui
+                            .container(Style::row().w_fill().px(4).py(2).rounded(4))
+                            .children_with_response(|ui| {
+                                ui.text(&value).mono().text_sm().truncate().w_fill();
+                            });
+                        ui.tooltip(&resp, "点击复制");
+                        if resp.clicked() {
+                            let label = format!("{tab_label} 生成结果");
+                            pending_copy = Some((value.clone(), label));
+                        }
                         ui.text(&rel).text_sm().muted();
                         if ui
                             .button("")

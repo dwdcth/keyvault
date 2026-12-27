@@ -7,13 +7,13 @@
 //!   [`RowView`]，行点击收集到 `pending_select`，退出闭包后统一派发；
 //! - 循环内交互控件包 `ui.key(稳定 ID, ...)`。
 
-use cpui::{Align, IconName, Style, TableColumn, Tone, Ui};
+use cpui::{Align, IconName, Style, TableColumn, Ui};
 
 use keyvault_core::model::{ItemKindTag, Vault, VaultItem};
 use keyvault_core::watchtower::Check;
 
 use crate::app::{KeyVaultApp, Tab};
-use crate::theme::{empty_state, fmt_rel_time, stat_card};
+use crate::theme::{empty_state, fmt_rel_time};
 
 mod attachments;
 mod bulk;
@@ -34,6 +34,7 @@ mod vault_toolbar;
 pub(crate) use attachments::clear_preview;
 pub(crate) use row_actions::open_duplicate;
 pub(crate) use rows_cache::clear_rows_cache;
+pub(crate) use vault_toolbar::queue_account_filter;
 use pagination::PageState;
 use row_actions::RowAction;
 use rows_cache::{RowView, RowsCacheKey};
@@ -107,8 +108,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     let kpis = kpi_snapshot(vault, app.wt_report.as_ref());
     // 标签 / 账户下拉与分页状态（均在 render 最外层 local_mut 承载，宽窄屏共享同槽）。
-    let pickers: VaultFilters =
+    let mut pickers: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    // 消费跨视图（账户页）跳转的账户筛选请求，同层写回。
+    if let Some(acct_id) = vault_toolbar::take_account_filter() {
+        pickers.account = acct_id;
+        app.vault_show_trash = false;
+        app.vault_favorites_only = false;
+        app.vault_filter_kind = ItemKindTag::All;
+        let snapshot = pickers.clone();
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = snapshot);
+    }
     let mut page_state: PageState =
         ui.local_mut("vault_page_state", PageState::default, |s| s.clone());
     let fav_enabled = app.cfg.display.favicon_enabled;
@@ -259,41 +269,21 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let page_ids: Vec<&str> = page_rows.iter().map(|r| r.id.as_str()).collect();
     let all_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
 
-    // ===== KPI 指标条 =====
-    ui.row().w_fill().gap(12).children(|ui| {
-        stat_card(
-            ui,
-            IconName::ShieldCheck,
-            "条目总数",
-            &kpis.total,
-            "全部类型 · 跨账户",
-            Tone::Accent,
-        );
-        stat_card(
-            ui,
-            IconName::Star,
-            "收藏",
-            &kpis.favorites,
-            "常用快速访问",
-            Tone::Warning,
-        );
-        stat_card(
-            ui,
-            IconName::Trash,
-            "回收站",
-            &kpis.trash,
-            "可恢复 / 可彻底删除",
-            Tone::Neutral,
-        );
-        stat_card(
-            ui,
-            IconName::Warning,
-            "弱密码",
-            &kpis.weak,
-            "zxcvbn 检出",
-            Tone::Danger,
-        );
-    });
+    // ===== 可点击 KPI 指标条 =====
+    let weak_zero = kpis.weak == "0";
+    if let Some(click) = vault_toolbar::render_kpi_strip(
+        app,
+        ui,
+        &kpis.total,
+        &kpis.favorites,
+        &kpis.trash,
+        &kpis.weak,
+        &pickers.wt_filter,
+    ) {
+        vault_toolbar::apply_kpi_click(app, &mut pickers, click, weak_zero);
+        let snapshot = pickers.clone();
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = snapshot);
+    }
 
     // ===== 同步冲突提示横幅（队列非空时展示） =====
     let conflict_n = app.sync_conflicts.queue.len();
@@ -332,6 +322,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 
     let mut jump_focused = false;
+    let mut detail_jump: Option<detail::DetailJump> = None;
     if rows.is_empty() {
         if show_trash {
             empty_state(
@@ -383,14 +374,24 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 item_table(app, ui, page_rows, row_h, true, &mut bulk_sel);
                 jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
             });
-            ui.column().w(430).children(|ui| detail::render(app, ui));
+            ui.column().w(430).children(|ui| detail::render(app, ui, &mut detail_jump));
         });
     } else {
         item_table(app, ui, page_rows, row_h, false, &mut bulk_sel);
         jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
         if app.vault_selected.is_some() {
-            detail::render(app, ui);
+            detail::render(app, ui, &mut detail_jump);
         }
+    }
+    if let Some(jump) = detail_jump {
+        app.vault_show_trash = false;
+        match jump {
+            detail::DetailJump::Tag(tag) => pickers.tag = tag,
+            detail::DetailJump::Folder(fid) => app.vault_folder = Some(fid),
+            detail::DetailJump::Account(aid) => pickers.account = aid,
+        }
+        let snapshot = pickers.clone();
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = snapshot);
     }
     vault_keys::handle(app, ui, &all_ids, &mut page_state, &mut bulk_sel, search_focused || jump_focused);
     ui.local_mut("vault_bulk_sel", Vec::new, |s| *s = bulk_sel);
@@ -459,7 +460,14 @@ fn item_table(
                     let txt = ui.text(r.name.as_str()).text_sm().truncate().w_fill();
                     if is_selected { let _ = txt.font_semibold(); }
                 });
-                if resp.clicked() { pending_action = Some(RowAction::Select(r.id.clone())); }
+                if resp.double_clicked() {
+                    pending_action = Some(RowAction::Edit {
+                        id: r.id.clone(),
+                        reprompt: r.reprompt,
+                    });
+                } else if resp.clicked() {
+                    pending_action = Some(RowAction::Select(r.id.clone()));
+                }
             });
         });
         if !split_open {
