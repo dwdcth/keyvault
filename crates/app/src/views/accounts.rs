@@ -8,7 +8,7 @@
 //! 维持 `bw_auto_sync.rs` / `app_run.rs` / `modals_sync.rs` 的既有路径。
 
 use cpui::{Color, IconName, Style, Tone, Ui};
-use keyvault_core::model::{Account, AccountKind};
+use keyvault_core::model::{Account, AccountKind, SyncMode};
 
 use crate::app::KeyVaultApp;
 use crate::theme::{card_style, empty_state, fmt_rel_time};
@@ -44,12 +44,16 @@ struct AccountCard {
     color_seed: u32,
     /// 是否锁定。
     locked: bool,
-    /// 是否为默认归属账户（新建 / 浏览器保存 / 生成器保存 / 导入）。
-    is_default: bool,
-    /// 是否允许迁移条目（名下有未删除条目且存在其他账户）。
-    can_migrate: bool,
-    /// 名下未删除条目数。
-    item_count: usize,
+    /// 同步方向（单向只读 / 双向全库同步；Local 忽略）。
+    sync_mode: SyncMode,
+    /// 本账户名下未删除原始条目数。
+    origin_count: usize,
+    /// Bitwarden 双向同步模式下，全库未删除条目中已映射至该账户的数量。
+    synced_count: usize,
+    /// 本软件全部未删除条目总数。
+    total_alive: usize,
+    /// 账户总数（单账户时不允许删除最后一个本地主库）。
+    can_delete: bool,
     /// 上次同步展示文案。
     last_sync: String,
 }
@@ -57,9 +61,11 @@ struct AccountCard {
 /// 从领域对象构造渲染快照。
 fn into_card(
     account: &Account,
-    item_count: usize,
-    is_default: bool,
-    can_migrate: bool,
+    sync_mode: SyncMode,
+    origin_count: usize,
+    synced_count: usize,
+    total_alive: usize,
+    can_delete: bool,
 ) -> AccountCard {
     let (kind, server_domain) = match &account.kind {
         AccountKind::Local => (CardKind::Local, None),
@@ -76,9 +82,11 @@ fn into_card(
         server_domain,
         color_seed: account.color_seed,
         locked: account.locked,
-        is_default,
-        can_migrate,
-        item_count,
+        sync_mode,
+        origin_count,
+        synced_count,
+        total_alive,
+        can_delete,
         last_sync: account
             .last_sync_at
             .map(fmt_rel_time)
@@ -143,17 +151,23 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     *counts.entry(item.account_id.as_str()).or_insert(0) += 1;
                 }
             }
-            let total = counts.values().sum();
-            let default_id = v.default_account().map(|a| a.id.as_str());
-            let multi_accounts = v.accounts.len() > 1;
+            let total: usize = counts.values().sum();
+            let can_delete = v.accounts.len() > 1;
             let list = v
                 .accounts
                 .iter()
                 .map(|a| {
-                    let item_count = counts.get(a.id.as_str()).copied().unwrap_or(0);
-                    let is_default = default_id == Some(a.id.as_str());
-                    let can_migrate = item_count > 0 && multi_accounts;
-                    into_card(a, item_count, is_default, can_migrate)
+                    let origin_count = counts.get(a.id.as_str()).copied().unwrap_or(0);
+                    let sync_mode = v.sync_mode(&a.id);
+                    let synced_count = if matches!(a.kind, AccountKind::Bitwarden { .. }) {
+                        v.items
+                            .iter()
+                            .filter(|i| !i.deleted && v.item_mapping(&a.id, &i.id).is_some())
+                            .count()
+                    } else {
+                        total
+                    };
+                    into_card(a, sync_mode, origin_count, synced_count, total, can_delete)
                 })
                 .collect();
             (list, total)
@@ -161,8 +175,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .unwrap_or_default();
 
     ui.alert(format!(
-        "当前全部账户合计 {total_alive} 条（未删除，各账户独立存储）。点星标可将账户设为默认归属，\
-         有条目且存在其他账户时可一键迁移；本地账户条目不会自动推送到 Bitwarden。"
+        "本软件共 {total_alive} 条密码（未删除）。每个同步账户可设为「单向（只读）」仅拉取，\
+         或「双向同步」将本软件全部密码同步至该账户。"
     ))
     .primary();
 
@@ -177,9 +191,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 
     let mut pending_edit: Vec<String> = Vec::new();
-    let mut pending_view: Option<String> = None;
-    let mut pending_default: Option<String> = None;
-    let mut pending_migrate: Option<String> = None;
+    let mut pending_view: Option<(String, CardKind)> = None;
+    let mut pending_mode: Option<(String, SyncMode)> = None;
     let mut pending_sync: Vec<(String, CardKind)> = Vec::new();
     let mut pending_push: Vec<(String, CardKind)> = Vec::new();
     let mut pending_auth_req: Vec<String> = Vec::new();
@@ -190,8 +203,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.grid(340).gap(16).children(|ui| {
         for card in &cards {
             let mut view = false;
-            let mut set_default = false;
-            let mut migrate = false;
+            let mut switch_mode: Option<SyncMode> = None;
             let mut edit = false;
             let mut sync = false;
             let mut push = false;
@@ -204,8 +216,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     card,
                     ui,
                     &mut view,
-                    &mut set_default,
-                    &mut migrate,
+                    &mut switch_mode,
                     &mut edit,
                     &mut sync,
                     &mut push,
@@ -216,13 +227,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 );
             });
             if view {
-                pending_view = Some(card.id.clone());
+                pending_view = Some((card.id.clone(), card.kind));
             }
-            if set_default {
-                pending_default = Some(card.id.clone());
-            }
-            if migrate {
-                pending_migrate = Some(card.id.clone());
+            if let Some(mode) = switch_mode {
+                pending_mode = Some((card.id.clone(), mode));
             }
             if edit {
                 pending_edit.push(card.id.clone());
@@ -249,54 +257,40 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
 
     // ===== 循环外统一派发（此处才可变借用保险库）=====
-    if let Some(id) = pending_view {
-        super::vault::queue_account_filter(id);
+    if let Some((id, kind)) = pending_view {
+        if kind != CardKind::Local {
+            super::vault::queue_account_filter(id);
+        }
         app.tab = crate::app::Tab::Vault;
     }
-    if let Some(id) = pending_default {
-        let label = app.vault.as_mut().and_then(|v| {
-            let label = v.accounts.iter().find(|a| a.id == id)?.label.clone();
-            v.sync_state.default_account_id = Some(id);
-            Some(label)
+    if let Some((id, mode)) = pending_mode {
+        let info = app.vault.as_mut().and_then(|v| {
+            let acc = v.accounts.iter().find(|a| a.id == id)?;
+            let label = acc.label.clone();
+            let is_bw = matches!(acc.kind, AccountKind::Bitwarden { .. });
+            v.set_sync_mode(&id, mode);
+            Some((label, is_bw, v.alive_count()))
         });
-        if let Some(label) = label {
+        if let Some((label, is_bw, total)) = info {
             if let Err(e) = app.save_vault() {
                 app.toast_err("保存失败", e.to_string());
+            } else if mode == SyncMode::Bidirectional {
+                let pushed = is_bw && super::accounts_sync::start_auto_push_if_ready(app, &id);
+                app.toast_ok(
+                    "已设为双向同步",
+                    if pushed {
+                        format!("正在将本软件全部 {total} 条密码同步到「{label}」")
+                    } else {
+                        format!("下次同步 / 推送将把本软件全部 {total} 条密码同步到「{label}」")
+                    },
+                );
             } else {
                 app.toast_ok(
-                    "已设为默认账户",
-                    format!("新建、浏览器保存与导入将默认归属「{label}」"),
+                    "已设为单向（只读）",
+                    format!("仅从「{label}」拉取到本软件，不向该账户推送或写回"),
                 );
             }
         }
-    }
-    if let Some(from_id) = pending_migrate
-        && let Some(vault) = app.vault.as_ref()
-        && let Some(from) = vault.accounts.iter().find(|a| a.id == from_id)
-    {
-        let count = vault
-            .items
-            .iter()
-            .filter(|i| !i.deleted && i.account_id == from_id)
-            .count();
-        let targets: Vec<super::accounts_migrate::MigrateTarget> = vault
-            .accounts
-            .iter()
-            .filter(|a| a.id != from_id)
-            .map(|a| super::accounts_migrate::MigrateTarget {
-                id: a.id.clone(),
-                label: a.label.clone(),
-                is_bitwarden: matches!(a.kind, AccountKind::Bitwarden { .. }),
-                locked: a.locked,
-            })
-            .collect();
-        super::accounts_migrate::request_migrate(
-            &from_id,
-            &from.label,
-            matches!(from.kind, AccountKind::Bitwarden { .. }),
-            count,
-            targets,
-        );
     }
     if let Some(vault) = app.vault.as_ref() {
         for id in pending_edit {
@@ -383,9 +377,8 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
             .mappings
             .retain(|item_id, _| !removed.iter().any(|item| &item.id == item_id));
         vault.sync_state.account_prefs.remove(id);
-        if vault.sync_state.default_account_id.as_deref() == Some(id) {
-            vault.sync_state.default_account_id = None;
-        }
+        vault.sync_state.account_sync_modes.remove(id);
+        vault.sync_state.account_mappings.remove(id);
         vault.items.retain(|item| item.account_id != id);
         vault.accounts.retain(|a| a.id != id);
     }
@@ -475,8 +468,7 @@ fn render_card(
     card: &AccountCard,
     ui: &mut Ui<'_>,
     view: &mut bool,
-    set_default: &mut bool,
-    migrate: &mut bool,
+    switch_mode: &mut Option<SyncMode>,
     edit: &mut bool,
     sync: &mut bool,
     push: &mut bool,
@@ -507,10 +499,17 @@ fn render_card(
                     ui.text(&card.label).font_semibold().truncate();
                 });
                 ui.row().gap(6).items_center().children(|ui| {
-                    if card.is_default {
-                        ui.badge("默认").primary();
-                    }
-                    ui.badge(format!("{} 条", card.item_count)).tone(Tone::Neutral);
+                    let count_text = match (card.kind, card.sync_mode) {
+                        (CardKind::Local, _) => format!("全库 {} 条", card.total_alive),
+                        (CardKind::Bitwarden, SyncMode::Bidirectional)
+                            if card.synced_count < card.total_alive =>
+                        {
+                            format!("{}/{} 条", card.synced_count, card.total_alive)
+                        }
+                        (_, SyncMode::Bidirectional) => format!("{} 条", card.total_alive),
+                        (_, SyncMode::ReadOnly) => format!("{} 条", card.origin_count),
+                    };
+                    ui.badge(count_text).tone(Tone::Neutral);
                     if card.locked {
                         ui.badge("已锁定").warning();
                     }
@@ -519,54 +518,60 @@ fn render_card(
 
         // 类型行：类型名 + 同步语义说明 / Bitwarden 服务器域名（等宽字体）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(card.type_label).text_sm().muted();
             if card.kind == CardKind::Local {
-                ui.text("仅本地 · 不同步云端").text_sm().muted().truncate();
-            } else if let Some(domain) = &card.server_domain {
-                ui.text(domain).text_sm().mono().truncate();
+                ui.text("本机加密主库（.kvlt）· 汇总全部密码").text_sm().muted().truncate();
+            } else {
+                ui.text(card.type_label).text_sm().muted();
+                if let Some(domain) = &card.server_domain {
+                    ui.text(domain).text_sm().mono().truncate();
+                }
             }
         });
+
+        // 同步方向切换行（仅 Bitwarden / KeePass 同步账户展示）。
+        if card.kind != CardKind::Local {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text("方向").text_sm().muted();
+                let ro_btn = ui.button("单向（只读）").small();
+                let ro_hit = if card.sync_mode == SyncMode::ReadOnly {
+                    ro_btn.primary().clicked()
+                } else {
+                    ro_btn.outline().clicked()
+                };
+                if ro_hit && card.sync_mode != SyncMode::ReadOnly {
+                    *switch_mode = Some(SyncMode::ReadOnly);
+                }
+                let bi_btn = ui.button("双向同步").small();
+                let bi_hit = if card.sync_mode == SyncMode::Bidirectional {
+                    bi_btn.primary().clicked()
+                } else {
+                    bi_btn.outline().clicked()
+                };
+                if bi_hit && card.sync_mode != SyncMode::Bidirectional {
+                    *switch_mode = Some(SyncMode::Bidirectional);
+                }
+            });
+        }
 
         // 底行：上次同步时间 + 操作按钮组。
         ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
             ui.text(&card.last_sync).text_sm().muted().truncate();
             ui.row().gap(2).items_center().children(|ui| {
+                let view_tip = if card.kind == CardKind::Local {
+                    "在密码库中查看全部条目"
+                } else {
+                    "在密码库中查看此账户条目"
+                };
                 if ui
                     .button("")
                     .ghost()
                     .small()
                     .icon(IconName::FolderOpen)
                     .icon_only()
-                    .tooltip("在密码库中查看此账户条目")
+                    .tooltip(view_tip)
                     .clicked()
                 {
                     *view = true;
-                }
-                let star_tip = if card.is_default {
-                    "当前默认归属账户（新建/浏览器保存/导入）"
-                } else {
-                    "设为默认归属账户（新建/浏览器保存/导入）"
-                };
-                let star_btn = ui.button("").small().icon(IconName::Star).icon_only().tooltip(star_tip);
-                let star_clicked = if card.is_default {
-                    star_btn.primary().clicked()
-                } else {
-                    star_btn.ghost().clicked()
-                };
-                if star_clicked && !card.is_default {
-                    *set_default = true;
-                }
-                if card.can_migrate
-                    && ui
-                        .button("")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowRight)
-                        .icon_only()
-                        .tooltip("迁移此账户条目到其他账户")
-                        .clicked()
-                {
-                    *migrate = true;
                 }
                 if ui
                     .button("")
@@ -579,31 +584,44 @@ fn render_card(
                 {
                     *edit = true;
                 }
-                let sync_tip = match card.kind {
-                    CardKind::Local => "本地账户实时保存",
-                    CardKind::Bitwarden => "从 Bitwarden 云端拉取同步",
-                    CardKind::Kdbx => "同步 KeePass 文件（拉取外部变更并写回）",
-                };
-                if ui
-                    .button("")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Refresh)
-                    .icon_only()
-                    .tooltip(sync_tip)
-                    .clicked()
-                {
-                    *sync = true;
+                if card.kind != CardKind::Local {
+                    let sync_tip = match (card.kind, card.sync_mode) {
+                        (CardKind::Bitwarden, SyncMode::Bidirectional) => {
+                            "拉取并双向同步全部密码到 Bitwarden"
+                        }
+                        (CardKind::Bitwarden, SyncMode::ReadOnly) => {
+                            "从 Bitwarden 单向拉取（只读）"
+                        }
+                        (CardKind::Kdbx, SyncMode::Bidirectional) => {
+                            "拉取并双向写回全部密码到 KeePass 文件"
+                        }
+                        (CardKind::Kdbx, SyncMode::ReadOnly) => {
+                            "从 KeePass 文件单向拉取（只读）"
+                        }
+                        (CardKind::Local, _) => "",
+                    };
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Refresh)
+                        .icon_only()
+                        .tooltip(sync_tip)
+                        .clicked()
+                    {
+                        *sync = true;
+                    }
                 }
-                // 推送按钮只在 Bitwarden 卡（无会话时点击走口令弹窗）。
+                // 推送按钮仅在 Bitwarden 双向同步模式展示。
                 if card.kind == CardKind::Bitwarden
+                    && card.sync_mode == SyncMode::Bidirectional
                     && ui
                         .button("")
                         .ghost()
                         .small()
                         .icon_only()
                         .icon(IconName::Upload)
-                        .tooltip("推送本地修改到 Bitwarden")
+                        .tooltip("立即推送全部待同步密码到 Bitwarden")
                         .clicked()
                 {
                     *push = true;
@@ -649,14 +667,15 @@ fn render_card(
                 {
                     *lock = true;
                 }
-                if ui
-                    .button("")
-                    .danger()
-                    .small()
-                    .icon(IconName::Trash)
-                    .icon_only()
-                    .tooltip("删除账户及其条目")
-                    .clicked()
+                if card.can_delete
+                    && ui
+                        .button("")
+                        .danger()
+                        .small()
+                        .icon(IconName::Trash)
+                        .icon_only()
+                        .tooltip("删除账户及其条目")
+                        .clicked()
                 {
                     *delete = true;
                 }

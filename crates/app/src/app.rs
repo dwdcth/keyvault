@@ -734,7 +734,7 @@ impl KeyVaultApp {
         let account_id = self
             .vault
             .as_ref()
-            .and_then(|v| v.default_account())
+            .and_then(|v| v.primary_account())
             .map(|a| a.id.clone())
             .unwrap_or_default();
         let draft = match item_id.and_then(|id| self.item(Some(id))) {

@@ -493,7 +493,7 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
         .filter(|(_, item)| item.account_id == account_id)
         .map(|(idx, item)| (item.id.as_str(), idx))
         .collect();
-    let by_cipher: HashMap<String, (String, CipherMapping)> = vault
+    let mut by_cipher: HashMap<String, (String, CipherMapping)> = vault
         .sync_state
         .mappings
         .iter()
@@ -502,6 +502,14 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
             (mapping.cipher_id.clone(), (local_id.clone(), mapping.clone()))
         })
         .collect();
+    if let Some(acc_map) = vault.sync_state.account_mappings.get(account_id) {
+        for (local_id, mapping) in acc_map {
+            by_cipher.insert(
+                mapping.cipher_id.clone(),
+                (local_id.clone(), mapping.clone()),
+            );
+        }
+    }
     let mut item_index: HashMap<String, usize> = vault
         .items
         .iter()
@@ -518,16 +526,18 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
             // 新增：沿用解密层分配的新 UUID；account_id 换成本地账户。
             let mut item = remote_item.clone();
             item.account_id = account_id.to_owned();
-            vault.sync_state.mappings.insert(
-                item.id.clone(),
+            let new_id = item.id.clone();
+            item_index.insert(new_id.clone(), vault.items.len());
+            vault.items.push(item);
+            vault.set_item_mapping(
+                account_id,
+                &new_id,
                 CipherMapping {
                     cipher_id: remote_map.cipher_id.clone(),
                     revision_date: remote_map.revision_date,
                     dirty: false,
                 },
             );
-            item_index.insert(item.id.clone(), vault.items.len());
-            vault.items.push(item);
             report.added += 1;
             continue;
         };
@@ -557,10 +567,12 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
                     .or(item.deleted_at)
                     .or_else(|| Some(Utc::now()));
             }
-            if let Some(mapping) = vault.sync_state.mappings.get_mut(local_id.as_str()) {
-                mapping.revision_date = remote_map.revision_date;
-                mapping.dirty = false;
-            }
+            let updated_map = CipherMapping {
+                cipher_id: mapping.cipher_id.clone(),
+                revision_date: remote_map.revision_date,
+                dirty: false,
+            };
+            vault.set_item_mapping(account_id, &local_id, updated_map);
             report.trashed += 1;
         } else if mapping.dirty {
             if remote_map.revision_date > mapping.revision_date {
@@ -591,10 +603,12 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
                     vault.items.push(resurrected);
                 }
             }
-            if let Some(mapping) = vault.sync_state.mappings.get_mut(local_id.as_str()) {
-                mapping.revision_date = remote_map.revision_date;
-                mapping.dirty = false;
-            }
+            let updated_map = CipherMapping {
+                cipher_id: mapping.cipher_id.clone(),
+                revision_date: remote_map.revision_date,
+                dirty: false,
+            };
+            vault.set_item_mapping(account_id, &local_id, updated_map);
             report.updated += 1;
         } else {
             // 远端未变且本地非脏 → 不变。
@@ -682,10 +696,15 @@ pub(super) fn overwrite_fields(local: &mut VaultItem, remote: &VaultItem) {
 
 // ===== 脏标记与映射维护（本地编辑 / 写回后调用） =====
 
-/// 本地脏标记：条目在本地被修改但尚未推送（本地编辑保存时调用）。
+/// 本地脏标记：条目在本地被修改但尚未推送（同时标记旧映射与全部账户级映射）。
 pub fn mark_dirty(vault: &mut Vault, item_id: &str) {
     if let Some(mapping) = vault.sync_state.mappings.get_mut(item_id) {
         mapping.dirty = true;
+    }
+    for map in vault.sync_state.account_mappings.values_mut() {
+        if let Some(mapping) = map.get_mut(item_id) {
+            mapping.dirty = true;
+        }
     }
 }
 
@@ -704,6 +723,25 @@ pub fn dirty_items(vault: &Vault, account_id: &str) -> Vec<VaultItem> {
         })
         .cloned()
         .collect()
+}
+
+/// 建立或推进指定账户的条目映射（写回成功后调用：`dirty = false`）。
+pub fn set_mapping_for(
+    vault: &mut Vault,
+    account_id: &str,
+    item_id: &str,
+    cipher_id: &str,
+    revision_date: DateTime<Utc>,
+) {
+    vault.set_item_mapping(
+        account_id,
+        item_id,
+        CipherMapping {
+            cipher_id: cipher_id.to_owned(),
+            revision_date,
+            dirty: false,
+        },
+    );
 }
 
 /// 建立或推进映射（写回成功后调用：`dirty = false`）。

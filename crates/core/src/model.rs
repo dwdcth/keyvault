@@ -376,6 +376,27 @@ const fn default_sync_interval_mins() -> u32 {
     15
 }
 
+/// 账户同步方向模式（每个同步账户独立配置）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// 单向（只读）：仅从该账户拉取到本软件，不向该账户推送或写回。
+    #[default]
+    ReadOnly,
+    /// 双向同步：拉取到本软件，并将本软件全部未删除密码同步到该账户。
+    Bidirectional,
+}
+
+impl SyncMode {
+    /// 中文显示名。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "单向（只读）",
+            Self::Bidirectional => "双向同步",
+        }
+    }
+}
+
 /// 单个 Bitwarden 账户的同步偏好（随保险库加密落盘，绝不写明文配置）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncAccountPrefs {
@@ -514,9 +535,13 @@ pub struct SyncState {
     /// WebDAV / 同步文件夹端到端加密同步配置与 3-way 基线（旧库缺省为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_sync: Option<RemoteSyncConfig>,
-    /// 默认归属账户 ID（新建条目 / 浏览器保存 / 生成器保存 / 导入；缺省回退首个账户）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_account_id: Option<String>,
+    /// 账户 ID → 同步方向模式（单向只读 / 双向全库同步）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_sync_modes: std::collections::BTreeMap<String, SyncMode>,
+    /// 账户 ID →（本地条目 ID → cipher 映射），支持多个双向同步账户独立映射。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_mappings:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, CipherMapping>>,
 }
 
 /// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。
@@ -565,15 +590,62 @@ impl Vault {
         self.accounts.first()
     }
 
-    /// 默认归属账户（新建条目 / 浏览器保存 / 生成器保存 / 导入）。
-    ///
-    /// 若已显式设置且账户仍存在则优先返回，否则回退首个账户（兼容旧库）。
-    pub fn default_account(&self) -> Option<&Account> {
+    /// 读取指定账户的同步方向模式（旧库无显式配置时，若开启了 `bidirectional`
+    /// 自动同步则视为 `Bidirectional`，否则默认安全的 `ReadOnly`）。
+    pub fn sync_mode(&self, account_id: &str) -> SyncMode {
+        if let Some(&mode) = self.sync_state.account_sync_modes.get(account_id) {
+            return mode;
+        }
+        if self
+            .sync_state
+            .account_prefs
+            .get(account_id)
+            .is_some_and(|p| p.bidirectional)
+        {
+            SyncMode::Bidirectional
+        } else {
+            SyncMode::ReadOnly
+        }
+    }
+
+    /// 设置指定账户的同步方向模式（联动更新 `account_prefs.bidirectional`）。
+    pub fn set_sync_mode(&mut self, account_id: &str, mode: SyncMode) {
         self.sync_state
-            .default_account_id
-            .as_deref()
-            .and_then(|id| self.accounts.iter().find(|a| a.id == id))
-            .or_else(|| self.accounts.first())
+            .account_sync_modes
+            .insert(account_id.to_owned(), mode);
+        if let Some(prefs) = self.sync_state.account_prefs.get_mut(account_id) {
+            prefs.bidirectional = mode == SyncMode::Bidirectional && prefs.auto_sync;
+        }
+    }
+
+    /// 查询某条目在指定 Bitwarden 账户下的同步映射（优先 `account_mappings`，
+    /// 兼容旧库单账户 `mappings`）。
+    pub fn item_mapping(&self, account_id: &str, item_id: &str) -> Option<&CipherMapping> {
+        if let Some(mapping) = self
+            .sync_state
+            .account_mappings
+            .get(account_id)
+            .and_then(|map| map.get(item_id))
+        {
+            return Some(mapping);
+        }
+        self.sync_state
+            .mappings
+            .get(item_id)
+            .filter(|_| self.item(item_id).is_some_and(|it| it.account_id == account_id))
+    }
+
+    /// 写入某条目在指定 Bitwarden 账户下的同步映射（同时维护旧库单账户兼容位）。
+    pub fn set_item_mapping(&mut self, account_id: &str, item_id: &str, mapping: CipherMapping) {
+        let same_origin = self.item(item_id).is_some_and(|it| it.account_id == account_id);
+        self.sync_state
+            .account_mappings
+            .entry(account_id.to_owned())
+            .or_default()
+            .insert(item_id.to_owned(), mapping.clone());
+        if same_origin {
+            self.sync_state.mappings.insert(item_id.to_owned(), mapping);
+        }
     }
 
     /// 存活条目数（非回收站）。

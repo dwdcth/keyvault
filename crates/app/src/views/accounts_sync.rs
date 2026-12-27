@@ -10,8 +10,8 @@
 
 use std::collections::HashSet;
 
-use keyvault_core::bitwarden::{BitwardenClient, dirty_items};
-use keyvault_core::model::{Vault, VaultItem};
+use keyvault_core::bitwarden::BitwardenClient;
+use keyvault_core::model::{SyncMode, Vault, VaultItem};
 
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::bus::{AppMsg, SyncOutcome, UiBus};
@@ -39,58 +39,54 @@ pub(crate) fn matches_passkey(
 
 /// 收集某 Bitwarden 账户待推送的安全条目批（手动与双向自动推送共用）。
 ///
-/// 跳过 `item.deleted`、`skip_item_ids`、关联 Passkey 的登录条目，以及
-/// 未映射的本地专属类型（`Env` / 银行账户 / 驾照 / 护照 / GPG——Wave 10
-/// 起 Card / Identity / SshKey 已建模远端载荷，解除跳过）。
+/// - `ReadOnly`（单向只读）：始终返回空批次，绝不向远端推送；
+/// - `Bidirectional`（双向同步）：遍历**本软件全部未删除条目**（含其他账户与本地条目），
+///   按该账户独立的映射（`vault.item_mapping`）拆分脏条目更新与未映射条目新增。
+///   跳过关联 Passkey 的登录条目以及未映射远端载荷的本地专属类型。
 pub fn collect_push_batch(
     vault: &Vault,
     account_id: &str,
     skip_item_ids: &HashSet<String>,
 ) -> (Vec<(VaultItem, String)>, Vec<VaultItem>, usize, usize) {
+    if vault.sync_mode(account_id) == SyncMode::ReadOnly {
+        return (Vec::new(), Vec::new(), 0, 0);
+    }
     let mut skipped_unsupported = 0_usize;
     let mut skipped_passkey = 0_usize;
     let mut dirty = Vec::new();
-    for item in dirty_items(vault, account_id) {
+    let mut unmapped = Vec::new();
+    for item in &vault.items {
         if item.deleted || skip_item_ids.contains(&item.id) {
             continue;
         }
-        if matches_passkey(&item, &vault.passkeys) {
-            skipped_passkey += 1;
-            continue;
+        match vault.item_mapping(account_id, &item.id) {
+            Some(mapping) if mapping.dirty => {
+                if matches_passkey(item, &vault.passkeys) {
+                    skipped_passkey += 1;
+                    continue;
+                }
+                dirty.push((item.clone(), mapping.cipher_id.clone()));
+            }
+            Some(_) => {}
+            None => {
+                if matches!(
+                    item.kind,
+                    keyvault_core::model::ItemKind::Env(_)
+                        | keyvault_core::model::ItemKind::BankAccount(_)
+                        | keyvault_core::model::ItemKind::DriversLicense(_)
+                        | keyvault_core::model::ItemKind::Passport(_)
+                        | keyvault_core::model::ItemKind::GpgKey(_)
+                ) {
+                    skipped_unsupported += 1;
+                    continue;
+                }
+                if matches_passkey(item, &vault.passkeys) {
+                    skipped_passkey += 1;
+                    continue;
+                }
+                unmapped.push(item.clone());
+            }
         }
-        let cipher_id = vault
-            .sync_state
-            .mappings
-            .get(&item.id)
-            .map(|mapping| mapping.cipher_id.clone())
-            .unwrap_or_default();
-        dirty.push((item, cipher_id));
-    }
-    let mut unmapped = Vec::new();
-    for item in &vault.items {
-        if item.account_id != account_id
-            || item.deleted
-            || skip_item_ids.contains(&item.id)
-            || vault.sync_state.mappings.contains_key(&item.id)
-        {
-            continue;
-        }
-        if matches!(
-            item.kind,
-            keyvault_core::model::ItemKind::Env(_)
-                | keyvault_core::model::ItemKind::BankAccount(_)
-                | keyvault_core::model::ItemKind::DriversLicense(_)
-                | keyvault_core::model::ItemKind::Passport(_)
-                | keyvault_core::model::ItemKind::GpgKey(_)
-        ) {
-            skipped_unsupported += 1;
-            continue;
-        }
-        if matches_passkey(item, &vault.passkeys) {
-            skipped_passkey += 1;
-            continue;
-        }
-        unmapped.push(item.clone());
     }
     (dirty, unmapped, skipped_unsupported, skipped_passkey)
 }
@@ -116,7 +112,7 @@ fn push_skip_warning(skipped_unsupported: usize, skipped_passkey: usize) -> Opti
     Some(format!("推送跳过 {}", reasons.join("、")))
 }
 
-/// 若会话匹配且空闲，为指定 Bitwarden 账户发起无冲突后台推送。
+/// 若会话匹配且空闲、账户处于「双向同步」，为指定 Bitwarden 账户发起无冲突后台推送。
 ///
 /// 跳过 `app.sync_conflicts.queue` 中的全部冲突条目；启动成功返回 `true`。
 pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool {
@@ -133,6 +129,9 @@ pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool
     ) else {
         return false;
     };
+    if vault.sync_mode(account_id) != SyncMode::Bidirectional {
+        return false;
+    }
     let skip_ids: HashSet<String> = app
         .sync_conflicts
         .queue
@@ -145,7 +144,7 @@ pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool
     }
     crate::bw_auto_sync::clear_push_due(account_id);
     app.sync_busy = true;
-    start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
+    start_push_worker(&bus, app.lock_epoch, account_id.to_owned(), client, dirty, unmapped);
     true
 }
 
@@ -196,6 +195,14 @@ pub(super) fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKin
             app.push_toast(ToastTone::Info, "云端操作进行中", "请等待当前同步 / 推送完成后再试");
             continue;
         }
+        if app.vault.as_ref().is_some_and(|v| v.sync_mode(&id) == SyncMode::ReadOnly) {
+            app.push_toast(
+                ToastTone::Info,
+                "当前为单向（只读）",
+                "请先在账户卡片切换为「双向同步」，再推送全库密码到 Bitwarden",
+            );
+            continue;
+        }
         let session_ready =
             app.bw_session.is_some() && app.bw_session_account.as_deref() == Some(id.as_str());
         if !session_ready {
@@ -239,7 +246,7 @@ pub(super) fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKin
         }
         crate::bw_auto_sync::clear_push_due(&id);
         app.sync_busy = true;
-        start_push_worker(&bus, app.lock_epoch, client, dirty, unmapped);
+        start_push_worker(&bus, app.lock_epoch, id, client, dirty, unmapped);
     }
 }
 
@@ -295,13 +302,14 @@ fn sync_worker_body(server_url: &str, email: &str, password: &str) -> Result<Syn
 fn start_push_worker(
     bus: &UiBus,
     epoch: u64,
+    account_id: String,
     client: BitwardenClient,
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
 ) {
     bus.spawn(move |bus| {
         let result = push_worker_body(&client, dirty, unmapped);
-        bus.send(AppMsg::BitwardenPushDone { epoch, result });
+        bus.send(AppMsg::BitwardenPushDone { epoch, account_id, result });
     });
 }
 
@@ -387,6 +395,7 @@ mod tests {
             password_history: Vec::new(),
             uri_match_modes: Default::default(),
         };
+        vault.set_sync_mode("acc", SyncMode::Bidirectional);
         vault.items.push(mk(ItemKind::SshKey(Default::default()), "ssh"));
         vault.items.push(mk(ItemKind::Card(Default::default()), "card"));
         vault.items.push(mk(ItemKind::Identity(Default::default()), "id"));
@@ -415,5 +424,15 @@ mod tests {
         assert!(!text.contains("支付卡"), "旧文案误导：{text}");
         assert!(!text.contains("身份"), "旧文案误导：{text}");
         assert!(text.contains("环境变量"), "应列出环境变量：{text}");
+
+        // 跨账户条目在 Bidirectional 模式下同样被收集；ReadOnly 模式不收集任何条目。
+        let mut other_item = mk(ItemKind::Login(Default::default()), "local-extra");
+        other_item.account_id = "local-acc".to_owned();
+        vault.items.push(other_item);
+        let (_, unmapped_bi, _, _) = collect_push_batch(&vault, "acc", &Default::default());
+        assert!(unmapped_bi.iter().any(|i| i.id == "local-extra"), "双向应推送全部未删除条目");
+        vault.set_sync_mode("acc", SyncMode::ReadOnly);
+        let (d_ro, u_ro, _, _) = collect_push_batch(&vault, "acc", &Default::default());
+        assert!(d_ro.is_empty() && u_ro.is_empty(), "单向只读不得推送");
     }
 }

@@ -20,9 +20,9 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
         .as_mut()
         .ok_or_else(|| "保险库未解锁".to_owned())?;
     let account_id = vault
-        .default_account()
+        .primary_account()
         .map(|a| a.id.clone())
-        .ok_or_else(|| "缺少可用账户".to_owned())?;
+        .ok_or_else(|| "缺少本地账户".to_owned())?;
     let now = chrono::Utc::now();
     match &req.uuid {
         Some(uuid) => {

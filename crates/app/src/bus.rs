@@ -71,6 +71,8 @@ pub enum AppMsg {
     BitwardenPushDone {
         /// 派发时的锁定纪元（不匹配则忽略）。
         epoch: u64,
+        /// 推送目标账户 ID（用于写入 `account_mappings`）。
+        account_id: String,
         /// 推送确认对或部分失败结果。
         result: Result<PushAcks, (PushAcks, String)>,
     },

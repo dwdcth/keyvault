@@ -18,4 +18,4 @@ pub mod sync;
 
 pub use export::{export_kdbx, export_kdbx_ex, write_back_kdbx, write_back_kdbx_ex};
 pub use import::{import_kdbx, import_kdbx_ex, AttachmentSink, KdbxImport};
-pub use sync::{sync_kdbx_account, KdbxSyncOutcome, KdbxSyncState};
+pub use sync::{sync_kdbx_account, sync_kdbx_account_with_mode, KdbxSyncOutcome, KdbxSyncState};

@@ -713,7 +713,7 @@ fn save_ssh_as_item(app: &mut KeyVaultApp, public_key: &str, private_key: &str, 
     let account_id = app
         .vault
         .as_ref()
-        .and_then(|vault| vault.default_account())
+        .and_then(|vault| vault.primary_account())
         .map(|account| account.id.clone())
         .unwrap_or_default();
     let comment = app.gen_ssh_comment.trim().to_owned();

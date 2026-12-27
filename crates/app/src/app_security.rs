@@ -116,7 +116,6 @@ impl KeyVaultApp {
         crate::views::settings_pass_import::clear_on_lock();
         crate::views::settings_crypto::clear_on_lock();
         crate::views::modals_account_edit::clear_on_lock();
-        crate::views::accounts_migrate::clear_on_lock();
         crate::views::modals_auth_request::clear_on_lock();
         crate::favicons::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();

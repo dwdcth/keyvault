@@ -408,7 +408,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let account_id = app
             .vault
             .as_ref()
-            .and_then(|vault| vault.default_account())
+            .and_then(|vault| vault.primary_account())
             .map(|account| account.id.clone())
             .unwrap_or_default();
         app.edit_draft = EditDraft::blank_with(account_id, ItemKindTag::Login);

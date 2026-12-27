@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use cpui::{App, AppControl, Appearance, TextScale, Ui, Window};
 use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
-use keyvault_core::bitwarden::{apply_sync, set_mapping};
+use keyvault_core::bitwarden::apply_sync;
 use keyvault_core::config::ThemeMode;
 
 use crate::app::KeyVaultApp;
@@ -485,19 +485,10 @@ impl App for KeyVaultApp {
                                 } else {
                                     self.toast_ok("Bitwarden 同步完成", summary);
                                 }
-                                let bidir_ready = self.bw_session_account.as_deref()
-                                    == Some(account_id.as_str())
-                                    && self.vault.as_ref().is_some_and(|v| {
-                                        v.sync_state
-                                            .account_prefs
-                                            .get(&account_id)
-                                            .is_some_and(|p| p.auto_sync && p.bidirectional)
-                                    });
+                                let bidir_ready = self.bw_session_account.as_deref() == Some(account_id.as_str())
+                                    && self.vault.as_ref().is_some_and(|v| v.sync_mode(&account_id) == keyvault_core::model::SyncMode::Bidirectional);
                                 if bidir_ready {
-                                    crate::views::accounts::start_auto_push_if_ready(
-                                        self,
-                                        &account_id,
-                                    );
+                                    crate::views::accounts::start_auto_push_if_ready(self, &account_id);
                                 }
                             }
                         }
@@ -524,7 +515,7 @@ impl App for KeyVaultApp {
                 // ===== 推送写回完成：映射推进（cipher UUID 确认）+ 落盘 =====
                 // Wave 8：`Err` 携带**已确认的部分 ack**——逐条推送中途失败时，
                 // 成功过的条目映射照样持久化（重推幂等，丢弃会映射漂移）。
-                AppMsg::BitwardenPushDone { epoch, result } => {
+                AppMsg::BitwardenPushDone { epoch, account_id, result } => {
                     if epoch == self.lock_epoch {
                         self.sync_busy = false;
                     }
@@ -538,7 +529,7 @@ impl App for KeyVaultApp {
                     let count = acks.len();
                     if let Some(vault) = self.vault.as_mut() {
                         for (item_id, cipher_id) in acks {
-                            set_mapping(vault, &item_id, &cipher_id, chrono::Utc::now());
+                            keyvault_core::bitwarden::sync::set_mapping_for(vault, &account_id, &item_id, &cipher_id, chrono::Utc::now());
                         }
                     }
                     if let Some(text) = failure {

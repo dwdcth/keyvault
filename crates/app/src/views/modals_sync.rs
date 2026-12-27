@@ -196,7 +196,13 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .as_ref()
         .is_some_and(|s| !s.is_empty());
 
-    // 切换目标账户或重新打开弹窗时一次性从已保存偏好初始化草稿。
+    // 切换目标账户或重新打开弹窗时一次性从已保存偏好与账户同步方向初始化草稿。
+    let stored_mode = app
+        .vault
+        .as_ref()
+        .map_or(keyvault_core::model::SyncMode::ReadOnly, |v| {
+            v.sync_mode(&account_id)
+        });
     let mut draft = ui.local("bw_sync_draft", BwSyncDraft::default);
     if draft.account_id.as_deref() != Some(account_id.as_str()) {
         let remember = stored_prefs.remember_password || has_saved_pw;
@@ -212,11 +218,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ),
             remember,
             auto_sync,
-            bidirectional: if auto_sync {
-                stored_prefs.bidirectional
-            } else {
-                false
-            },
+            bidirectional: stored_mode == keyvault_core::model::SyncMode::Bidirectional,
             interval_mins: stored_prefs.auto_sync_interval_mins.to_string(),
         };
     }
@@ -245,6 +247,23 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .response()
                     .submitted();
             });
+            // 同步方向（单向只读 / 双向全库同步），与账户卡片开关保持一致。
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text("同步方向").text_sm().muted();
+                let ro_btn = ui.button("单向（只读）").small();
+                let ro_hit = if !draft.bidirectional { ro_btn.primary().clicked() } else { ro_btn.outline().clicked() };
+                if ro_hit { draft.bidirectional = false; }
+                let bi_btn = ui.button("双向同步").small();
+                let bi_hit = if draft.bidirectional { bi_btn.primary().clicked() } else { bi_btn.outline().clicked() };
+                if bi_hit { draft.bidirectional = true; }
+            });
+            ui.text(if draft.bidirectional {
+                "拉取云端并将本软件全部未删除密码同步到该账户。"
+            } else {
+                "仅从云端拉取到本软件，不向该账户推送任何条目。"
+            })
+            .text_sm()
+            .muted();
             // 记住密码 + 清除已存密码。
             let mut forget_saved = false;
             ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
@@ -254,29 +273,20 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     && !draft.remember
                 {
                     draft.auto_sync = false;
-                    draft.bidirectional = false;
                 }
                 if has_saved_pw {
                     forget_saved = ui.button("清除已存密码").ghost().small().clicked();
                 }
             });
-            // 自动同步（开启自动联动记住密码与双向推送）。
+            // 自动同步（开启自动联动记住密码）。
             if ui
-                .switch(&mut draft.auto_sync, "自动同步（解锁后及定时拉取）")
+                .switch(&mut draft.auto_sync, "自动同步（解锁后及定时触发）")
                 .changed()
+                && draft.auto_sync
             {
-                if draft.auto_sync {
-                    draft.remember = true;
-                    draft.bidirectional = true;
-                } else {
-                    draft.bidirectional = false;
-                }
+                draft.remember = true;
             }
             if draft.auto_sync {
-                let _ = ui.switch(
-                    &mut draft.bidirectional,
-                    "双向自动同步（拉取并自动推送无冲突修改）",
-                );
                 let opts = interval_options();
                 field(ui, "同步间隔", |ui| {
                     ui.select(&mut draft.interval_mins, &opts).w_fill();
@@ -327,10 +337,16 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let Some(bus) = app.bus.clone() else {
                     return;
                 };
-                // 点击「开始同步」即刻落盘偏好与记住的密码（无论后续网络错误或密码错误均保留，
+                // 点击「开始同步」即刻落盘同步方向、偏好与记住的密码（无论后续网络错误或密码错误均保留，
                 // 用户可随时编辑或点击「清除已存密码」移除）；worker 传 None 防竞态覆盖。
                 let mins = draft.interval_mins.parse::<u32>().unwrap_or(15);
+                let mode = if draft.bidirectional {
+                    keyvault_core::model::SyncMode::Bidirectional
+                } else {
+                    keyvault_core::model::SyncMode::ReadOnly
+                };
                 if let Some(vault) = app.vault.as_mut() {
+                    vault.set_sync_mode(&account_id, mode);
                     if draft.remember {
                         vault.sync_state.account_prefs.insert(
                             account_id.clone(),

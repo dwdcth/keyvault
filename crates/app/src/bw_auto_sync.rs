@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use keyvault_core::model::{AccountKind, ItemKind, SyncAccountPrefs, Vault};
+use keyvault_core::model::{AccountKind, ItemKind, SyncAccountPrefs, SyncMode, Vault};
 
 use crate::app::KeyVaultApp;
 use crate::views::accounts::{matches_passkey, start_auto_push_if_ready, start_sync_worker};
@@ -161,15 +161,18 @@ pub fn clear_account(account_id: &str) {
     }
 }
 
-/// 计算指定账户待推送安全条目的轻量指纹（零克隆、顺序无关）。
+/// 计算指定账户待推送安全条目的轻量指纹（零克隆、顺序无关；双向同步覆盖全库条目）。
 fn push_fingerprint(vault: &Vault, account_id: &str, skip_ids: &HashSet<String>) -> (bool, u64) {
+    if vault.sync_mode(account_id) != SyncMode::Bidirectional {
+        return (false, 0);
+    }
     let mut has_pushable = false;
     let mut digest = 0_u64;
     for item in &vault.items {
-        if item.account_id != account_id || item.deleted || skip_ids.contains(&item.id) {
+        if item.deleted || skip_ids.contains(&item.id) {
             continue;
         }
-        let is_dirty = match vault.sync_state.mappings.get(&item.id) {
+        let is_dirty = match vault.item_mapping(account_id, &item.id) {
             Some(mapping) if mapping.dirty => true,
             Some(_) => continue,
             None => {
@@ -220,11 +223,12 @@ pub fn has_pending_push(app: &KeyVaultApp) -> bool {
         acc.id == sess_acc
             && !acc.locked
             && matches!(acc.kind, AccountKind::Bitwarden { .. })
+            && vault.sync_mode(&acc.id) == SyncMode::Bidirectional
             && vault
                 .sync_state
                 .account_prefs
                 .get(&acc.id)
-                .is_some_and(|p| p.auto_sync && p.bidirectional)
+                .is_some_and(|p| p.auto_sync)
     })
 }
 
@@ -347,7 +351,7 @@ pub fn poll(app: &mut KeyVaultApp) {
                     pw.as_str().to_owned(),
                 ));
             }
-            if prefs.auto_sync && prefs.bidirectional {
+            if prefs.auto_sync && vault.sync_mode(&account.id) == SyncMode::Bidirectional {
                 let (has_pushable, fp) = push_fingerprint(vault, &account.id, &skip_ids);
                 if tracker.update_push_schedule(&account.id, has_pushable, fp, now)
                     && picked_push.is_none()

@@ -245,3 +245,59 @@ fn decrypt_sync_counts_bad_cipher_key_and_keeps_empty_fields_and_uris() {
     assert_eq!(decrypted.items[0].notes, "");
     assert_eq!(decrypted.items[1].urls, vec!["https://github.com/legacy"]);
 }
+
+#[test]
+fn per_account_mappings_and_mark_dirty_support_multi_bidirectional_accounts() {
+    use crate::model::{Account, AccountKind};
+    let mk_bw = |id: &str| Account {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        kind: AccountKind::Bitwarden {
+            server_url: "https://bw.example.com".to_owned(),
+            email: "a@b.c".to_owned(),
+        },
+        color_seed: 0,
+        locked: false,
+        created_at: ts(0),
+        updated_at: ts(0),
+        last_sync_at: None,
+    };
+    let mut item = plain_item("原始标题");
+    item.id = "shared-1".to_owned();
+    item.account_id = "local-acc".to_owned();
+    let mut vault = vault_with_account();
+    vault.accounts.push(mk_bw("bw-1"));
+    vault.accounts.push(mk_bw("bw-2"));
+    vault.items.push(item);
+
+    set_mapping_for(&mut vault, "bw-1", "shared-1", "cipher-a", ts(100));
+    set_mapping_for(&mut vault, "bw-2", "shared-1", "cipher-b", ts(100));
+    assert_eq!(vault.item_mapping("bw-1", "shared-1").unwrap().cipher_id, "cipher-a");
+    assert_eq!(vault.item_mapping("bw-2", "shared-1").unwrap().cipher_id, "cipher-b");
+
+    mark_dirty(&mut vault, "shared-1");
+    assert!(vault.item_mapping("bw-1", "shared-1").unwrap().dirty);
+    assert!(vault.item_mapping("bw-2", "shared-1").unwrap().dirty);
+
+    // 远端 bw-1 推回未变版本 → 不重复新增，bw-2 映射不受影响。
+    let remote_item = plain_item("远端更新");
+    let remote = DecryptedSync {
+        profile_id: "p".to_owned(),
+        folders: vec![],
+        items: vec![remote_item],
+        mappings: vec![CipherMapping {
+            cipher_id: "cipher-a".to_owned(),
+            revision_date: ts(200),
+            dirty: false,
+        }],
+        passkeys: vec![],
+        equivalent_domains: vec![],
+        domains_from_remote: false,
+        skipped_ciphers: 0,
+    };
+    let report = apply_sync(&mut vault, "bw-1", &remote);
+    assert_eq!(report.added, 0, "已有 account_mappings 不得重复新增");
+    assert_eq!(report.conflicted, 1);
+    assert_eq!(vault.item_mapping("bw-2", "shared-1").unwrap().cipher_id, "cipher-b");
+    assert!(vault.item_mapping("bw-2", "shared-1").unwrap().dirty);
+}

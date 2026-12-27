@@ -534,12 +534,18 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     let path = PathBuf::from(&file_path);
                     let account_id = account_id.clone();
                     let account_label = account_label.clone();
-                    // 本账户条目子集 + 全部文件夹（同导出弹窗；sync_state 不需要）。
+                    let sync_mode = app
+                        .vault
+                        .as_ref()
+                        .map_or(keyvault_core::model::SyncMode::ReadOnly, |v| {
+                            v.sync_mode(&account_id)
+                        });
+                    let is_bi = sync_mode == keyvault_core::model::SyncMode::Bidirectional;
                     let vault = app.vault.as_ref().map(|v| keyvault_core::model::Vault {
                         items: v
                             .items
                             .iter()
-                            .filter(|item| item.account_id == account_id)
+                            .filter(|item| !item.deleted && (is_bi || item.account_id == account_id))
                             .cloned()
                             .collect(),
                         folders: v.folders.clone(),
@@ -578,18 +584,21 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             let local_count = vault
                                 .items
                                 .iter()
-                                .filter(|item| item.account_id == account_id)
+                                .filter(|item| !item.deleted && (is_bi || item.account_id == account_id))
                                 .count();
-                            let (outcome, pulled) = keyvault_core::kdbx::sync_kdbx_account(
-                                &path,
-                                password.as_str(),
-                                keyfile.as_deref(),
-                                vault,
-                                &account_id,
-                                None,
-                                sink_ref.as_ref(),
-                            )
-                            .map_err(|e| e.to_string())?;
+                            let (outcome, pulled) =
+                                keyvault_core::kdbx::sync_kdbx_account_with_mode(
+                                    &path,
+                                    password.as_str(),
+                                    keyfile.as_deref(),
+                                    vault,
+                                    &account_id,
+                                    sync_mode,
+                                    is_bi,
+                                    None,
+                                    sink_ref.as_ref(),
+                                )
+                                .map_err(|e| e.to_string())?;
                             Ok((outcome, pulled, local_count))
                         })();
                         match outcome {
@@ -621,14 +630,21 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 } else {
                                     "；变更记录写入失败，下次同步会重检（无害）".to_owned()
                                 };
-                                let text = format!(
-                                    "{}：写回 {} 条到「{account_label}」（{}，拉取 {} 条新条目{}）",
-                                    if changed { "检测到外部变更" } else { "无外部变更" },
-                                    local_count + outcome.pulled,
-                                    path.display(),
-                                    outcome.pulled,
-                                    state_note,
-                                );
+                                let text = if is_bi {
+                                    format!(
+                                        "{}：双向写回 {} 条到「{account_label}」（{}，拉取 {} 条新条目{}）",
+                                        if changed { "检测到外部变更" } else { "无外部变更" },
+                                        local_count + outcome.pulled,
+                                        path.display(),
+                                        outcome.pulled,
+                                        state_note,
+                                    )
+                                } else {
+                                    format!(
+                                        "单向只读同步完成：从「{account_label}」拉取 {} 条新条目（未修改 .kdbx 文件）",
+                                        outcome.pulled,
+                                    )
+                                };
                                 bus.send(AppMsg::KdbxOpDone(Ok(text)));
                             }
                             Err(text) => bus.send(AppMsg::KdbxOpDone(Err(text))),
