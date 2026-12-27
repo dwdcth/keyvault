@@ -211,6 +211,7 @@ fn remote_of(item: &VaultItem, cipher_id: &str, revision: DateTime<Utc>) -> Decr
         passkeys: Vec::new(),
         equivalent_domains: Vec::new(),
         domains_from_remote: false,
+        skipped_ciphers: 0,
     }
 }
 
@@ -502,6 +503,7 @@ fn apply_sync_mixed_batch_with_indexed_lookup() {
         passkeys: Vec::new(),
         equivalent_domains: Vec::new(),
         domains_from_remote: false,
+        skipped_ciphers: 0,
     };
     let report = apply_sync(&mut vault, "local-acc", &remote);
     assert_eq!((report.added, report.updated, report.trashed, report.unchanged), (1, 1, 1, 1));

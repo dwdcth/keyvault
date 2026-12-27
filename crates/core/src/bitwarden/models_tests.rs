@@ -65,13 +65,13 @@ use super::*;
         assert_eq!(
             login_data.uris.as_ref().unwrap()[..],
             [
-                UriDto { uri: "2.uri-cipher".to_owned(), match_type: None },
-                UriDto { uri: "2.uri-cipher-2".to_owned(), match_type: None }
+                UriDto { uri: Some("2.uri-cipher".to_owned()), match_type: None },
+                UriDto { uri: Some("2.uri-cipher-2".to_owned()), match_type: None }
             ]
         );
         assert_eq!(
-            login_data.uris.as_deref().unwrap()[1].uri.as_str(),
-            "2.uri-cipher-2"
+            login_data.uris.as_deref().unwrap()[1].uri.as_deref(),
+            Some("2.uri-cipher-2")
         );
         assert_eq!(login_data.totp.as_deref(), Some("2.totp-cipher"));
         assert!(login.favorite);
@@ -150,6 +150,50 @@ use super::*;
         // 缺 profile 字段同样 Format。
         let err = parse_sync_response(r#"{"folders":[],"ciphers":[]}"#).unwrap_err();
         assert!(matches!(err, CoreError::Format(_)), "实际: {err:?}");
+    }
+
+    #[test]
+    fn parse_cipher_key_profile_orgs_lossy_uris_and_legacy_uri() {
+        let json = serde_json::json!({
+            "profile": {
+                "id": "p-1",
+                "email": "alice@example.com",
+                "organizations": [ { "id": "org-p", "key": "3.sha256-wrapped" } ]
+            },
+            "ciphers": [
+                {
+                    "id": "c-keyed",
+                    "type": 1,
+                    "name": "2.name",
+                    "key": "2.cipher-key-wrapped",
+                    "login": {
+                        "uris": [
+                            { "uri": null, "match": null },
+                            { "uri": "2.ok-uri", "match": 1 },
+                            { "uri": 12345, "match": "bad" }
+                        ],
+                        "uri": "2.legacy-uri"
+                    }
+                },
+                { "id": "c-plain", "type": 2, "name": "2.note" }
+            ]
+        })
+        .to_string();
+        let sync = parse_sync_response(&json).expect("解析应容错成功");
+        assert_eq!(sync.profile.organizations.len(), 1);
+        assert_eq!(sync.profile.organizations[0].id, "org-p");
+        assert_eq!(sync.profile.organizations[0].key.as_deref(), Some("3.sha256-wrapped"));
+        assert_eq!(sync.ciphers[0].key.as_deref(), Some("2.cipher-key-wrapped"));
+        assert_eq!(sync.ciphers[1].key, None);
+        let login = sync.ciphers[0].login.as_ref().unwrap();
+        assert_eq!(
+            login.uris.as_deref().unwrap(),
+            &[
+                UriDto { uri: None, match_type: None },
+                UriDto { uri: Some("2.ok-uri".to_owned()), match_type: Some(1) },
+            ]
+        );
+        assert_eq!(login.uri.as_deref(), Some("2.legacy-uri"));
     }
 
     #[test]

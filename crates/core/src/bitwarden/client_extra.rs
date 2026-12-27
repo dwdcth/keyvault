@@ -98,6 +98,7 @@ pub(crate) fn cipher_request_payload(
         CipherRequest {
             cipher_type,
             name,
+            key: None,
             notes,
             favorite: item.favorite,
             folder_id: item.folder_id.clone(),
@@ -378,6 +379,64 @@ pub fn encode_fido2_credentials(
 // ===== cipher 写回方法（impl 块跨模块拆分；个人 / 组织双路径） =====
 
 impl BitwardenClient {
+    /// 解包组织密钥并缓存 sync 响应中的归属/集合/Passkey/条目级密钥元数据。
+    pub(crate) fn apply_sync_metadata(
+        &mut self,
+        sync_response: &super::models::SyncResponse,
+    ) -> Result<(), CoreError> {
+        let mut org_keys = std::collections::BTreeMap::new();
+        let orgs = sync_response.profile.organizations.iter().chain(&sync_response.organizations);
+        for organization in orgs {
+            if org_keys.contains_key(&organization.id) {
+                continue;
+            }
+            let Some(key_raw) = organization.key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let wrapped = super::enc::EncString::parse(key_raw)?;
+            let private_key = self.private_key.as_ref().ok_or_else(|| {
+                CoreError::Other("未登录 Bitwarden 账户（存在组织密钥但缺少 RSA 私钥，无法解包组织密钥）".into())
+            })?;
+            let raw = zeroize::Zeroizing::new(super::enc::rsa_private_decrypt(private_key, &wrapped)?);
+            org_keys.insert(organization.id.clone(), UserKey::from_raw_64(&raw)?);
+        }
+        self.org_keys = org_keys;
+        self.org_cipher_ids = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|c| {
+                let org_id = c.organization_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                Some((c.id.clone(), org_id.to_owned()))
+            })
+            .collect();
+        self.cipher_collections = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|c| {
+                let ids = c.collection_ids.as_ref().filter(|ids| !ids.is_empty())?;
+                Some((c.id.clone(), ids.clone()))
+            })
+            .collect();
+        self.synced_fido2 = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|c| {
+                let list = c.login.as_ref()?.fido2_credentials.as_ref().filter(|l| !l.is_empty())?;
+                Some((c.id.clone(), list.clone()))
+            })
+            .collect();
+        self.synced_cipher_keys = sync_response
+            .ciphers
+            .iter()
+            .filter_map(|c| {
+                let key = c.key.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                Some((c.id.clone(), key.to_owned()))
+            })
+            .collect();
+        Ok(())
+    }
+
     /// 创建远端条目：`POST /api/ciphers`（Bearer + 全字段 EncString 加密）
     /// → 返回 cipher UUID。个人条目路径（用户密钥加密）。
     pub fn create_cipher(&self, item: &VaultItem) -> Result<String, CoreError> {
@@ -490,24 +549,36 @@ impl BitwardenClient {
         } else {
             None
         };
-        let (payload, skipped) = match self.org_cipher_ids.get(cipher_id) {
+        let (base_key, org_id) = match self.org_cipher_ids.get(cipher_id) {
             Some(org_id) => {
                 let org_key = self.org_keys.get(org_id).ok_or_else(|| {
                     CoreError::Other(format!(
                         "组织 {org_id} 的密钥未解包，已拒绝更新组织条目（防用户密钥密文覆盖远端）"
                     ))
                 })?;
+                (org_key, Some(org_id))
+            }
+            None => (self.require_user_key()?, None),
+        };
+        let (mut payload, skipped) = match self.synced_cipher_keys.get(cipher_id) {
+            Some(wrapped_key) => {
+                let enc = super::enc::EncString::parse(wrapped_key)?;
+                let raw = zeroize::Zeroizing::new(base_key.decrypt(&enc)?);
+                let cipher_key = UserKey::from_raw_64(&raw)?;
                 let (mut payload, skipped) =
-                    cipher_request_payload(org_key, item, passkeys, passthrough)?;
-                payload.organization_id = Some(org_id.clone());
-                // P1-8：回传 sync 记录的集合归属（无记录时不带字段）。
-                if let Some(collections) = self.cipher_collections.get(cipher_id) {
-                    payload.collection_ids = Some(collections.clone());
-                }
+                    cipher_request_payload(&cipher_key, item, passkeys, passthrough)?;
+                payload.key = Some(wrapped_key.clone());
                 (payload, skipped)
             }
-            None => cipher_request_payload(self.require_user_key()?, item, passkeys, passthrough)?,
+            None => cipher_request_payload(base_key, item, passkeys, passthrough)?,
         };
+        if let Some(org_id) = org_id {
+            payload.organization_id = Some(org_id.clone());
+            // P1-8：回传 sync 记录的集合归属（无记录时不带字段）。
+            if let Some(collections) = self.cipher_collections.get(cipher_id) {
+                payload.collection_ids = Some(collections.clone());
+            }
+        }
         let token = self.require_token()?;
         let response = self
             .http

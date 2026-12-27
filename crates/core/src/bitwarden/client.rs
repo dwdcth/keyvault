@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::model::SecretString;
 
-use super::enc::{EncString, MasterKey, UserKey, parse_private_key, rsa_private_decrypt};
+use super::enc::{EncString, MasterKey, UserKey, parse_private_key};
 use super::models::{HttpTransport, PreloginRequest, PreloginResponse, parse_sync_response};
 use super::sync::{DecryptedSync, decrypt_sync};
 
@@ -173,6 +173,9 @@ pub(crate) struct CipherRequest {
     pub(crate) cipher_type: u8,
     /// 名称（EncString）。
     pub(crate) name: String,
+    /// 条目级对称密钥（已包装 EncString；无独立密钥时省略）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<String>,
     /// 备注（EncString / null）。
     pub(crate) notes: Option<String>,
     /// 是否收藏。
@@ -273,6 +276,8 @@ pub struct BitwardenClient {
     /// 密文 DTO 列表；Wave 10.1 P1-7：本地未托管 Passkey 的条目被
     /// `update_cipher` 全量覆盖时透传原密文，防清空远端 Passkeys）。
     pub(crate) synced_fido2: BTreeMap<String, Vec<super::models::Fido2CredentialDto>>,
+    /// 最近一次 sync 抓到的条目级对称密钥（cipher UUID → 包装后的 `cipher.key`）。
+    pub(crate) synced_cipher_keys: BTreeMap<String, String>,
     /// 登录使用的设备标识（供 AuthRequests 响应复用）。
     pub(crate) device_id: Option<String>,
 }
@@ -304,6 +309,7 @@ impl BitwardenClient {
             org_cipher_ids: BTreeMap::new(),
             cipher_collections: BTreeMap::new(),
             synced_fido2: BTreeMap::new(),
+            synced_cipher_keys: BTreeMap::new(),
             device_id: None,
         })
     }
@@ -448,6 +454,9 @@ impl BitwardenClient {
         self.device_id = Some(device_id);
         self.org_keys.clear();
         self.org_cipher_ids.clear();
+        self.cipher_collections.clear();
+        self.synced_fido2.clear();
+        self.synced_cipher_keys.clear();
 
         Ok(LoginSecrets {
             access_token: SecretString::new(token.access_token),
@@ -466,6 +475,7 @@ impl BitwardenClient {
         let mut response = self
             .http
             .get(self.transport.sync_url())
+            .header("Bitwarden-Client-Version", "2025.1.0")
             .bearer_auth(&token)
             .send()
             .map_err(io_err)?;
@@ -476,69 +486,14 @@ impl BitwardenClient {
             response = self
                 .http
                 .get(self.transport.sync_url())
+                .header("Bitwarden-Client-Version", "2025.1.0")
                 .bearer_auth(&token)
                 .send()
                 .map_err(io_err)?;
         }
         let text = ensure_success("sync", response)?;
         let sync_response = parse_sync_response(&text)?;
-
-        // 组织密钥：`organizations[].key`（`4.` 形态）→ RSA 解包 → 组织 UserKey。
-        // P0-11：仅当**存在**组织密钥时才要求 RSA `private_key`（无组织的
-        // 个人账户即使 token 响应缺 `PrivateKey` 也能正常 sync）。
-        let mut org_keys = BTreeMap::new();
-        for organization in &sync_response.organizations {
-            let Some(key_raw) = organization.key.as_deref() else {
-                continue;
-            };
-            let wrapped = EncString::parse(key_raw)?;
-            let Some(private_key) = self.private_key.as_ref() else {
-                return Err(CoreError::Other(
-                    "未登录 Bitwarden 账户（存在组织密钥但缺少 RSA 私钥，无法解包组织密钥）"
-                        .into(),
-                ));
-            };
-            let raw = rsa_private_decrypt(private_key, &wrapped)?;
-            let org_key = UserKey::from_raw_64(&raw)?;
-            org_keys.insert(organization.id.clone(), org_key);
-        }
-        self.org_keys = org_keys;
-        // Wave 10：记录组织条目归属（写回时据此切换组织密钥加密）。
-        self.org_cipher_ids = sync_response
-            .ciphers
-            .iter()
-            .filter_map(|cipher| {
-                cipher
-                    .organization_id
-                    .as_ref()
-                    .map(|org_id| (cipher.id.clone(), org_id.clone()))
-            })
-            .collect();
-        // Wave 10.1 P1-8：记录组织条目的 collection 归属（更新时回传防丢）。
-        self.cipher_collections = sync_response
-            .ciphers
-            .iter()
-            .filter_map(|cipher| {
-                cipher
-                    .collection_ids
-                    .as_ref()
-                    .filter(|ids| !ids.is_empty())
-                    .map(|ids| (cipher.id.clone(), ids.clone()))
-            })
-            .collect();
-        // Wave 10.1 P1-7：缓存原始 fido2Credentials 密文（写回透传防清空）。
-        self.synced_fido2 = sync_response
-            .ciphers
-            .iter()
-            .filter_map(|cipher| {
-                cipher
-                    .login
-                    .as_ref()
-                    .and_then(|login| login.fido2_credentials.as_ref())
-                    .filter(|list| !list.is_empty())
-                    .map(|list| (cipher.id.clone(), list.clone()))
-            })
-            .collect();
+        self.apply_sync_metadata(&sync_response)?;
         let user_key = self.user_key.as_ref().ok_or_else(|| {
             CoreError::Other("未登录 Bitwarden 账户（缺少用户密钥）".into())
         })?;

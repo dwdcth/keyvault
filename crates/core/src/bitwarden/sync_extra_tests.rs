@@ -378,6 +378,7 @@ fn decrypt_sync_full_extension_payloads_end_to_end() {
         passkeys: vec![],
         equivalent_domains: vec![],
         domains_from_remote: false,
+        skipped_ciphers: 0,
     };
     crate::bitwarden::sync::apply_sync(&mut vault, "acc", &empty);
     assert_eq!(
@@ -394,6 +395,7 @@ fn decrypt_sync_full_extension_payloads_end_to_end() {
         passkeys: vec![],
         equivalent_domains: vec![],
         domains_from_remote: true,
+        skipped_ciphers: 0,
     };
     crate::bitwarden::sync::apply_sync(&mut vault, "acc", &cleared);
     assert!(

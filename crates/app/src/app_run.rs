@@ -479,10 +479,12 @@ impl App for KeyVaultApp {
                                     self.toast_err("保存失败", e.to_string());
                                 }
                                 self.refresh_watchtower();
-                                self.toast_ok(
-                                    "Bitwarden 同步完成",
-                                    format!("新增 {added} / 更新 {updated} / 冲突 {conflicted}"),
-                                );
+                                let summary = format!("新增 {added} / 更新 {updated} / 冲突 {conflicted}");
+                                if sync.skipped_ciphers > 0 {
+                                    self.push_toast(ToastTone::Warning, "Bitwarden 同步完成（部分跳过）", format!("{summary} / 跳过 {} 条", sync.skipped_ciphers));
+                                } else {
+                                    self.toast_ok("Bitwarden 同步完成", summary);
+                                }
                                 let bidir_ready = self.bw_session_account.as_deref()
                                     == Some(account_id.as_str())
                                     && self.vault.as_ref().is_some_and(|v| {

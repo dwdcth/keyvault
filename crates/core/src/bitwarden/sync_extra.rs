@@ -151,10 +151,12 @@ pub(crate) fn decode_fields(
         .filter_map(|dto| {
             let label = match dto.name.as_deref() {
                 None => String::new(),
+                Some(raw) if raw.trim().is_empty() => String::new(),
                 Some(raw) => dec(key, Some(raw))?,
             };
             let value = match dto.value.as_deref() {
                 None => String::new(),
+                Some(raw) if raw.trim().is_empty() => String::new(),
                 Some(raw) => dec(key, Some(raw))?,
             };
             if label.is_empty() && value.is_empty() {

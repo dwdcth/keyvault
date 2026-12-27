@@ -70,6 +70,9 @@ pub struct Profile {
     /// 显示名。
     #[serde(default)]
     pub name: Option<String>,
+    /// 所属组织列表（真实 Bitwarden / Vaultwarden `/api/sync` 放在此处）。
+    #[serde(default)]
+    pub organizations: Vec<OrganizationDto>,
 }
 
 /// 文件夹（sync 响应的 `folders` 数组元素）。
@@ -95,15 +98,36 @@ pub struct LoginDto {
     /// 密码（EncString 密文）。
     #[serde(default)]
     pub password: Option<String>,
-    /// URL 列表（官方 API 为 `{uri, match}` 对象数组，uri 为 EncString 密文）。
-    #[serde(default)]
+    /// URL 列表（官方 API 为 `{uri, match}` 对象数组，uri 为 EncString 密文；
+    /// 逐元素容错，避免空行或异常项拖垮整份 sync）。
+    #[serde(default, deserialize_with = "deserialize_uris_lossy")]
     pub uris: Option<Vec<UriDto>>,
+    /// 旧版单数 URI 槽位（仅在 `uris` 为空/缺失时作为回退）。
+    #[serde(default)]
+    pub uri: Option<String>,
     /// TOTP（otpauth URI 或裸 Base32 密钥的 EncString 密文）。
     #[serde(default)]
     pub totp: Option<String>,
     /// WebAuthn Passkeys（FIDO2 凭据数组；敏感字段为 EncString 密文，逐元素容错）。
     #[serde(default, deserialize_with = "deserialize_fido2_credentials_lossy")]
     pub fido2_credentials: Option<Vec<Fido2CredentialDto>>,
+}
+
+/// 逐元素容错反序列化 `login.uris`：单元素结构异常时跳过该项，
+/// 字段为 `null` 或非数组时视为 `None`。
+fn deserialize_uris_lossy<'de, D>(deserializer: D) -> Result<Option<Vec<UriDto>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let parsed = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<UriDto>(item).ok())
+        .collect();
+    Ok(Some(parsed))
 }
 
 /// 逐元素容错反序列化 `fido2Credentials`：单个元素字段类型异常时跳过该项，
@@ -171,8 +195,9 @@ pub struct Fido2CredentialDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UriDto {
-    /// URL（EncString 密文）。
-    pub uri: String,
+    /// URL（EncString 密文；空白 URI 行可能为 `null`）。
+    #[serde(default)]
+    pub uri: Option<String>,
     /// 逐 URI 匹配模式（Wave 10；0=Domain 1=Host 2=StartsWith 3=Exact 4=Regex 5=Never）。
     #[serde(default, rename = "match")]
     pub match_type: Option<u8>,
@@ -192,6 +217,10 @@ pub struct CipherDto {
     pub cipher_type: u8,
     /// 名称（EncString 密文）。
     pub name: String,
+    /// 条目级对称密钥（`2.<iv>|<data>|<mac>`，由 `user_key` 或 `org_key` 包装；
+    /// 新版 Bitwarden / Vaultwarden 客户端会对新建或编辑过的条目生成独立密钥）。
+    #[serde(default)]
+    pub key: Option<String>,
     /// 登录载荷（仅 Login 类型条目有）。
     #[serde(default)]
     pub login: Option<LoginDto>,

@@ -58,6 +58,8 @@ pub struct DecryptedSync {
     /// 即使远端为空也同步清空本地等价域名；`false`（老服务器缺字段）
     /// 保留本地不动）。
     pub domains_from_remote: bool,
+    /// 解密失败 / 缺少组织密钥 / 未知类型而被跳过的远端条目数量（供 UI 告警）。
+    pub skipped_ciphers: usize,
 }
 
 /// 一次 [`apply_sync`] 的结果统计。
@@ -134,15 +136,41 @@ pub fn decrypt_sync(
     let mut items = Vec::new();
     let mut mappings = Vec::new();
     let mut passkeys = Vec::new();
+    let mut skipped_ciphers = 0usize;
     for cipher in &response.ciphers {
-        // 密钥选择：组织条目用组织密钥（缺失则跳过），个人条目用用户密钥。
-        let key: &UserKey = match &cipher.organization_id {
+        // 密钥选择：组织条目用组织密钥（缺失则跳过并计数），个人条目用用户密钥。
+        let base_key: &UserKey = match cipher
+            .organization_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(org_id) => match org_keys.get(org_id) {
                 Some(org_key) => org_key,
-                None => continue,
+                None => {
+                    skipped_ciphers += 1;
+                    continue;
+                }
             },
             None => user_key,
         };
+        // 条目级密钥（cipher.key）：存在则先用 base_key 解包，失败跳过并计数。
+        let per_cipher_key = match cipher
+            .key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_key) => match unwrap_cipher_key(base_key, raw_key) {
+                Some(key) => Some(key),
+                None => {
+                    skipped_ciphers += 1;
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let key: &UserKey = per_cipher_key.as_ref().unwrap_or(base_key);
         if let Some((item, mapping)) = cipher_to_item(cipher, key, &account_id) {
             if !item.deleted
                 && let Some(fido_list) = cipher
@@ -158,10 +186,21 @@ pub fn decrypt_sync(
             }
             items.push(item);
             mappings.push(mapping);
+        } else {
+            skipped_ciphers += 1;
         }
     }
 
-    DecryptedSync { profile_id, folders, items, mappings, passkeys, equivalent_domains, domains_from_remote }
+    DecryptedSync {
+        profile_id,
+        folders,
+        items,
+        mappings,
+        passkeys,
+        equivalent_domains,
+        domains_from_remote,
+        skipped_ciphers,
+    }
 }
 
 /// 宽松解码 base64url / standard base64（Bitwarden 客户端与 Vaultwarden 并存两种变体）。
@@ -268,6 +307,13 @@ fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<P
     })
 }
 
+/// 使用 `base_key`（用户或组织密钥）解包条目级对称密钥 `cipher.key`。
+fn unwrap_cipher_key(base_key: &UserKey, raw: &str) -> Option<UserKey> {
+    let enc = EncString::parse(raw).ok()?;
+    let raw_bytes = zeroize::Zeroizing::new(base_key.decrypt(&enc).ok()?);
+    UserKey::from_raw_64(&raw_bytes).ok()
+}
+
 /// 解密单个可选字段（`None` = 跳过整条目的信号）。
 fn decrypt_field(key: &UserKey, raw: &str) -> Option<String> {
     let enc = EncString::parse(raw).ok()?;
@@ -276,12 +322,13 @@ fn decrypt_field(key: &UserKey, raw: &str) -> Option<String> {
 
 /// 解密「字段存在则必须成功」的核心凭据字段（Wave 10.1 P1-9）。
 ///
-/// - 字段缺失（`None`）→ `Some(None)`（按空值处理）；
-/// - 字段存在但密文损坏 / 解密失败 → `None`（调用方跳过整条目——
+/// - 字段缺失（`None`）或空白串 → `Some(None)`（按空值处理）；
+/// - 字段存在且非空但密文损坏 / 解密失败 → `None`（调用方跳过整条目——
 ///   绝不以空串覆盖本地有效值、不推进 `revision_date`）。
 fn decrypt_required(key: &UserKey, raw: Option<&str>) -> Option<Option<String>> {
     match raw {
         None => Some(None),
+        Some(raw) if raw.trim().is_empty() => Some(None),
         Some(raw) => decrypt_field(key, raw).map(Some),
     }
 }
@@ -328,17 +375,28 @@ fn cipher_to_item(
     // 任一 uri 解密失败仅跳过该条 uri，不毁掉整条目）。Wave 10：逐 URI
     // `match` 线值在**同一趟**里配对收集（先过滤再按下标对齐会在 uri 解密
     // 失败时错位挂到相邻 url）。
-    let urls_and_modes: Vec<(String, Option<u8>)> = login
+    let mut urls_and_modes: Vec<(String, Option<u8>)> = login
         .and_then(|l| l.uris.as_ref())
         .map(|uris| {
             uris.iter()
                 .filter_map(|uri| {
-                    let url = decrypt_field(key, &uri.uri)?;
-                    (!url.is_empty()).then_some((url, uri.match_type))
+                    let raw = uri.uri.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                    let url = decrypt_field(key, raw)?;
+                    (!url.trim().is_empty()).then_some((url, uri.match_type))
                 })
                 .collect()
         })
         .unwrap_or_default();
+    if urls_and_modes.is_empty()
+        && let Some(raw) = login
+            .and_then(|l| l.uri.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(url) = decrypt_field(key, raw)
+        && !url.trim().is_empty()
+    {
+        urls_and_modes.push((url, None));
+    }
     let urls: Vec<String> = urls_and_modes.iter().map(|(url, _)| url.clone()).collect();
     // P2：match 模式的 key 与 `VaultItem::uri_match_mode` 查询一致按 trim 后
     // 明文存（密文两侧空白差异不再导致模式失联）。

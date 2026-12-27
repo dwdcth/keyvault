@@ -45,6 +45,8 @@ use super::models::{KdfType, PreloginResponse};
 pub const ENC_TYPE_AES_256_CBC: u8 = 0;
 /// EncString 头部数字：AES-256-CBC + HMAC-SHA256（现行形态）。
 pub const ENC_TYPE_AES_256_CBC_HMAC_SHA256: u8 = 2;
+/// EncString 头部数字：RSA-2048-OAEP-SHA256（非对称包装形态）。
+pub const ENC_TYPE_RSA_2048_OAEP_SHA256: u8 = 3;
 /// EncString 头部数字：RSA-2048-OAEP-SHA1（非对称包装形态）。
 pub const ENC_TYPE_RSA_2048_OAEP_SHA1: u8 = 4;
 
@@ -84,6 +86,11 @@ pub enum EncString {
         /// 32 字节 HMAC-SHA256(mac_key, iv || data)。
         mac: [u8; 32],
     },
+    /// `3.<b64(data)>`：RSA-2048-OAEP-SHA256（组织密钥 / Send key 包装）。
+    Rsa2048OaepSha256B64 {
+        /// RSA 密文（模长字节）。
+        data: Vec<u8>,
+    },
     /// `4.<b64(data)>`：RSA-2048-OAEP-SHA1（组织密钥 / Send key 包装）。
     Rsa2048OaepSha1B64 {
         /// RSA 密文（模长字节）。
@@ -104,6 +111,9 @@ impl EncString {
                 iv: b64_array(parts[0])?,
                 data: b64_vec(parts[1])?,
                 mac: b64_array(parts[2])?,
+            }),
+            (ENC_TYPE_RSA_2048_OAEP_SHA256, 1) => Ok(Self::Rsa2048OaepSha256B64 {
+                data: b64_vec(parts[0])?,
             }),
             (ENC_TYPE_RSA_2048_OAEP_SHA1, 1) => Ok(Self::Rsa2048OaepSha1B64 {
                 data: b64_vec(parts[0])?,
@@ -128,6 +138,9 @@ impl EncString {
                 B64.encode(data),
                 B64.encode(mac)
             ),
+            Self::Rsa2048OaepSha256B64 { data } => {
+                format!("{}.{}", ENC_TYPE_RSA_2048_OAEP_SHA256, B64.encode(data))
+            }
             Self::Rsa2048OaepSha1B64 { data } => {
                 format!("{}.{}", ENC_TYPE_RSA_2048_OAEP_SHA1, B64.encode(data))
             }
@@ -139,6 +152,7 @@ impl EncString {
         match self {
             Self::Aes256CbcB64 { .. } => ENC_TYPE_AES_256_CBC,
             Self::Aes256CbcHmacSha256B64 { .. } => ENC_TYPE_AES_256_CBC_HMAC_SHA256,
+            Self::Rsa2048OaepSha256B64 { .. } => ENC_TYPE_RSA_2048_OAEP_SHA256,
             Self::Rsa2048OaepSha1B64 { .. } => ENC_TYPE_RSA_2048_OAEP_SHA1,
         }
     }
@@ -150,6 +164,7 @@ impl std::fmt::Debug for EncString {
         f.write_str(match self {
             Self::Aes256CbcB64 { .. } => "EncString::Aes256CbcB64(«密文已遮蔽»)",
             Self::Aes256CbcHmacSha256B64 { .. } => "EncString::Aes256CbcHmacSha256B64(«密文已遮蔽»)",
+            Self::Rsa2048OaepSha256B64 { .. } => "EncString::Rsa2048OaepSha256B64(«密文已遮蔽»)",
             Self::Rsa2048OaepSha1B64 { .. } => "EncString::Rsa2048OaepSha1B64(«密文已遮蔽»)",
         })
     }
@@ -259,8 +274,8 @@ impl UserKey {
                 self.verify_mac(iv, data, mac)?;
                 aes256_cbc_decrypt(&self.enc_key, iv, data)
             }
-            EncString::Rsa2048OaepSha1B64 { .. } => Err(CoreError::Crypto(
-                "EncString 4.（RSA-OAEP）形态需要 RSA 私钥，请用 enc::rsa_private_decrypt".into(),
+            EncString::Rsa2048OaepSha256B64 { .. } | EncString::Rsa2048OaepSha1B64 { .. } => Err(CoreError::Crypto(
+                "EncString 3./4.（RSA-OAEP）形态需要 RSA 私钥，请用 enc::rsa_private_decrypt".into(),
             )),
         }
     }
@@ -411,9 +426,9 @@ impl MasterKey {
         let raw = match protected {
             EncString::Aes256CbcB64 { iv, data } => aes256_cbc_decrypt(&self.0, iv, data)?,
             EncString::Aes256CbcHmacSha256B64 { .. } => self.stretch().decrypt(protected)?,
-            EncString::Rsa2048OaepSha1B64 { .. } => {
+            EncString::Rsa2048OaepSha256B64 { .. } | EncString::Rsa2048OaepSha1B64 { .. } => {
                 return Err(CoreError::Crypto(
-                    "用户密钥包装形态非法（Key 字段应为 0./2. 形态，不含 4.）".into(),
+                    "用户密钥包装形态非法（Key 字段应为 0./2. 形态，不含 3./4.）".into(),
                 ));
             }
         };
@@ -436,17 +451,20 @@ pub fn parse_private_key(der: &[u8]) -> Result<rsa::PrivateKey, CoreError> {
         .map_err(|e| CoreError::Crypto(format!("RSA 私钥解析失败（PKCS#8 / PKCS#1 均不匹配）: {e}")))
 }
 
-/// RSA-2048-OAEP-SHA1 私钥解密（`4.` 形态：组织密钥 / Send key 解包）。
+/// RSA-2048-OAEP 私钥解密（`3.` SHA-256 / `4.` SHA-1：组织密钥 / Send key 解包）。
 pub fn rsa_private_decrypt(
     priv_key: &rsa::PrivateKey,
     enc: &EncString,
 ) -> Result<Vec<u8>, CoreError> {
     match enc {
+        EncString::Rsa2048OaepSha256B64 { data } => priv_key
+            .oaep_decrypt::<Sha256>(data)
+            .map_err(|e| CoreError::Crypto(format!("RSA-OAEP-SHA256 解密失败: {e}"))),
         EncString::Rsa2048OaepSha1B64 { data } => priv_key
             .oaep_decrypt::<Sha1>(data)
             .map_err(|e| CoreError::Crypto(format!("RSA-OAEP-SHA1 解密失败: {e}"))),
         other => Err(CoreError::Crypto(format!(
-            "EncString 形态 {} 不支持用 RSA 私钥解密（需要 4. 形态）",
+            "EncString 形态 {} 不支持用 RSA 私钥解密（需要 3./4. 形态）",
             other.enc_type()
         ))),
     }
