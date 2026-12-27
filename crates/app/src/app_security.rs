@@ -49,6 +49,13 @@ impl KeyVaultApp {
         }
     }
 
+    /// 解锁成功后的统一收尾：刷新托盘、重置自动锁定并唤醒等待中的浏览器请求。
+    pub(crate) fn on_vault_unlocked(&mut self) {
+        self.refresh_tray();
+        self.touch_auto_lock();
+        crate::browser::notify_unlocked(self);
+    }
+
     /// 立即锁定：擦除主密码、明文保险库与 Bitwarden 云端会话。
     ///
     /// Wave 8 P0-9：同步清空生成器 / 编辑弹窗 / 体检 / 云端缓存的全部
@@ -75,13 +82,8 @@ impl KeyVaultApp {
         self.hibp_busy = false;
         self.sends_busy = false;
         self.sync_conflicts.clear();
-        // 待审批的浏览器配对与 SSH 签名请求：先回传拒绝避免对端悬挂，再清空。
-        self.browser.modal_pair = false;
-        if let Some(mut pending) = self.browser.pending_pairing.take()
-            && let Some(reply) = pending.reply.take()
-        {
-            let _ = reply.send(crate::bus::BrowserReply::PairRejected);
-        }
+        // 待审批的浏览器配对、解锁等待与 SSH 签名请求：先回传拒绝 / 锁定避免对端悬挂。
+        crate::browser::cancel_pending(self);
         if let Some(pending) = self.ssh_agent.pending_sign.take() {
             let _ = pending.reply.send(false);
         }

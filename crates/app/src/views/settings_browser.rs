@@ -39,6 +39,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 app.save_cfg();
             }
         });
+        form_row(ui, "自动拉起", |ui| {
+            ui.column().w_fill().gap(4).children(|ui| {
+                if ui
+                    .switch(&mut app.cfg.browser.auto_launch, "扩展连接时自动启动 KeyVault")
+                    .changed()
+                {
+                    app.save_cfg();
+                }
+                if !app.cfg.browser.enabled {
+                    ui.text("需先启用「浏览器桥接」才会自动拉起").text_sm().muted();
+                }
+            });
+        });
 
         // 监听状态：徽章（监听中 / 已停止 / 异常详情）+ socket 路径。
         // 未监听时展示「将使用」的路径预览（仅解析显示，不启动监听）。

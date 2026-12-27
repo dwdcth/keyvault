@@ -201,6 +201,11 @@ pub trait SessionHandler: Send {
     ) -> Result<crate::passkeys::PasskeysResponse, String> {
         Err("passkeys 未接入此构建".to_owned())
     }
+    /// 保险库锁定且请求允许唤起解锁时，唤醒桌面端并等待解锁完成。
+    /// 返回 `true` 表示当前已解锁可继续；`false` 表示超时、取消或未实现。
+    fn trigger_unlock(&self) -> bool {
+        false
+    }
     /// 触发桌面端立即锁定。
     fn lock(&self);
 }

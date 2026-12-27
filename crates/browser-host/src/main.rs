@@ -47,6 +47,8 @@ use keyvault_browser_bridge::server::default_socket_path;
 #[cfg(windows)]
 use keyvault_browser_bridge::win_pipe::PipeStream;
 
+mod launch;
+
 fn main() -> ExitCode {
     // 跳过 argv[0]（用迭代器而非切片下标，杜绝空参越界路径）。
     let mut raw = std::env::args();
@@ -241,7 +243,8 @@ fn cmd_uninstall() -> Result<(), String> {
 fn cmd_status() -> Result<(), String> {
     let home = current_home_dir()?;
     let exe = current_exe_str()?;
-    let socket_path = default_socket_path();
+    let prefs = launch::load_browser_prefs();
+    let socket_path = launch::effective_socket_path(&prefs);
     // 探测连接（建立后立即关闭，不发送任何数据）。
     #[cfg(unix)]
     let listening = UnixStream::connect(&socket_path).is_ok();
@@ -294,9 +297,15 @@ fn cmd_status() -> Result<(), String> {
 ///   `write_frame` 直通。
 #[cfg(windows)]
 fn run_proxy() -> ExitCode {
-    let socket_path = default_socket_path();
+    let prefs = launch::load_browser_prefs();
+    let socket_path = launch::effective_socket_path(&prefs);
     let pipe_name = socket_path.to_string_lossy().into_owned();
-    let stream = match PipeStream::connect(&pipe_name) {
+    let stream = match launch::connect_or_launch(
+        &socket_path,
+        &prefs,
+        || PipeStream::connect(&pipe_name),
+        log_err,
+    ) {
         Ok(stream) => stream,
         Err(e) => {
             log_err(&format!(
@@ -333,8 +342,14 @@ fn run_proxy() -> ExitCode {
 
 #[cfg(unix)]
 fn run_proxy() -> ExitCode {
-    let socket_path = default_socket_path();
-    let mut stream = match UnixStream::connect(&socket_path) {
+    let prefs = launch::load_browser_prefs();
+    let socket_path = launch::effective_socket_path(&prefs);
+    let mut stream = match launch::connect_or_launch(
+        &socket_path,
+        &prefs,
+        || UnixStream::connect(&socket_path),
+        log_err,
+    ) {
         Ok(stream) => stream,
         Err(e) => {
             log_err(&format!(

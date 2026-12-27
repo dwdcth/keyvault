@@ -192,6 +192,8 @@ pub struct BrowserRequest {
 pub enum BrowserRequestKind {
     /// 保险库是否锁定。
     Locked,
+    /// 锁定时唤醒主窗并等待用户解锁（回传 `Unlocked` / `Locked`）。
+    TriggerUnlock,
     /// 数据库稳定标识（SHA-256 hex）。
     DatabaseHash,
     /// 配对审批：浏览器永久识别公钥 + 会话公钥（均 base64）。

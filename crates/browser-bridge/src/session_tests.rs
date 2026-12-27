@@ -642,3 +642,6 @@ fn passkeys_official_wire_shape() {
     assert!(cred["response"]["userHandle"].is_string());
     assert!(cred["response"].get("attestationObject").is_none());
 }
+
+#[path = "session_trigger_tests.rs"]
+mod trigger_tests;

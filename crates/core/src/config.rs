@@ -458,8 +458,9 @@ fn default_ssh_algorithm() -> String {
 }
 
 /// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
-/// Default：`enabled: false` / `socket_path: ""`（字段类型默认值即语义缺省）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Default：`enabled: false` / `socket_path: ""` / `auto_launch: true`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrowserConfig {
     /// 是否启用 KeePassXC-Browser 桥接（UDS 监听）。
     #[serde(default)]
@@ -467,6 +468,19 @@ pub struct BrowserConfig {
     /// 自定义 socket 路径（空串 = `$XDG_RUNTIME_DIR/org.keepassxc.KeePassXC.BrowserServer`）。
     #[serde(default)]
     pub socket_path: String,
+    /// 浏览器扩展连接时若桌面端未运行，是否由 `keyvault-browser-host` 自动拉起。
+    #[serde(default = "default_true")]
+    pub auto_launch: bool,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            socket_path: String::new(),
+            auto_launch: true,
+        }
+    }
 }
 
 /// SSH Agent 工作模式（Wave 7.5）。

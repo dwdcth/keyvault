@@ -29,6 +29,8 @@ pub struct BrowserUiState {
     pub pending_pairing: Option<PendingPairing>,
     /// 配对审批弹窗开关。
     pub modal_pair: bool,
+    /// 等待解锁完成的浏览器连接回传队列（附入队时刻用于超时清理）。
+    pub pending_unlocks: Vec<(std::time::Instant, mpsc::Sender<BrowserReply>)>,
     /// 服务句柄（停止监听用）。
     pub server: Option<bridge::server::ServerHandle>,
 }
@@ -64,6 +66,13 @@ impl ProxyHandler {
 impl SessionHandler for ProxyHandler {
     fn locked(&self) -> bool {
         matches!(self.ask(BrowserRequestKind::Locked), Some(BrowserReply::Locked))
+    }
+
+    fn trigger_unlock(&self) -> bool {
+        matches!(
+            self.ask(BrowserRequestKind::TriggerUnlock),
+            Some(BrowserReply::Unlocked)
+        )
     }
 
     fn database_hash(&self) -> String {
@@ -204,11 +213,33 @@ pub fn start_bridge(app: &mut KeyVaultApp) {
 
 /// 停止 UDS 监听（设置开关「关闭」/ 应用退出时调用）。
 pub fn stop_bridge(app: &mut KeyVaultApp) {
+    // 先释放等待解锁或配对审批的连接线程，防止 handle.stop() 悬挂 60 秒。
+    cancel_pending(app);
     if let Some(handle) = app.browser.server.take() {
         handle.stop();
     }
     app.browser.status = Some("已停止".to_owned());
     app.browser.socket_path.clear();
+}
+
+/// 解锁完成后唤醒全部等待中的浏览器连接。
+pub fn notify_unlocked(app: &mut KeyVaultApp) {
+    for (_, reply) in app.browser.pending_unlocks.drain(..) {
+        let _ = reply.send(BrowserReply::Unlocked);
+    }
+}
+
+/// 取消全部待决浏览器请求（配对拒绝 + 解锁等待返回 `Locked`），防线程悬挂。
+pub fn cancel_pending(app: &mut KeyVaultApp) {
+    app.browser.modal_pair = false;
+    if let Some(mut pending) = app.browser.pending_pairing.take()
+        && let Some(reply) = pending.reply.take()
+    {
+        let _ = reply.send(BrowserReply::PairRejected);
+    }
+    for (_, reply) in app.browser.pending_unlocks.drain(..) {
+        let _ = reply.send(BrowserReply::Locked);
+    }
 }
 
 /// UI 线程处理一条浏览器桥接请求（`app_run::update` 中调用）。
@@ -226,17 +257,49 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             };
             let _ = reply.send(answer);
         }
+        BrowserRequestKind::TriggerUnlock => {
+            if !app.locked {
+                let _ = reply.send(BrowserReply::Unlocked);
+                return;
+            }
+            app.browser
+                .pending_unlocks
+                .retain(|(at, _)| at.elapsed() < Duration::from_secs(60));
+            let first_waiter = app.browser.pending_unlocks.is_empty();
+            if app.browser.pending_unlocks.len() >= MAX_CONNECTIONS {
+                let (_, old) = app.browser.pending_unlocks.remove(0);
+                let _ = old.send(BrowserReply::Locked);
+            }
+            app.browser
+                .pending_unlocks
+                .push((std::time::Instant::now(), reply));
+            app.request_open_main(None);
+            if first_waiter {
+                app.push_toast(
+                    crate::toast_state::ToastTone::Info,
+                    "浏览器请求解锁保险库",
+                    "完成解锁后将自动响应浏览器扩展",
+                );
+            }
+        }
         BrowserRequestKind::DatabaseHash => {
             let _ = reply.send(BrowserReply::DatabaseHash(database_hash(app)));
         }
         BrowserRequestKind::ApprovePairing { id_key, key } => {
-            // 弹窗审批：不在此帧回复，由 resolve_pending_pairing 回传。
+            // 若已有旧配对请求在等待，先回传拒绝避免其线程悬挂超时。
+            if let Some(mut old) = app.browser.pending_pairing.take()
+                && let Some(old_reply) = old.reply.take()
+            {
+                let _ = old_reply.send(BrowserReply::PairRejected);
+            }
+            // 弹窗审批：不在此帧回复，由 resolve_pending_pairing 回传，并唤起主窗前置。
             app.browser.pending_pairing = Some(PendingPairing {
                 id_key,
                 key,
                 reply: Some(reply),
             });
             app.browser.modal_pair = true;
+            app.request_open_main(None);
         }
         BrowserRequestKind::IsPaired { id, key } => {
             let paired = app
@@ -576,5 +639,91 @@ mod match_tests {
 
         let eq_hits = vault_logins(&app, "https://portal.example.org/signin", None);
         assert!(eq_hits.iter().any(|e| e.uuid == "isstech-sso"));
+    }
+
+    #[test]
+    fn trigger_unlock_wakes_queues_and_notifies_waiters() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+
+        // 已解锁 → 立即回复 Unlocked。
+        let (tx_now, rx_now) = mpsc::channel();
+        on_browser_request(
+            &mut app,
+            BrowserRequest {
+                kind: BrowserRequestKind::TriggerUnlock,
+                reply: tx_now,
+            },
+        );
+        assert!(matches!(rx_now.try_recv(), Ok(BrowserReply::Unlocked)));
+        assert!(app.browser.pending_unlocks.is_empty());
+
+        // 锁定态 → 唤起主窗并入队，notify_unlocked 后全部收到 Unlocked。
+        app.lock_now();
+        app.reopen_main = false;
+        let (tx1, rx1) = mpsc::channel();
+        on_browser_request(
+            &mut app,
+            BrowserRequest {
+                kind: BrowserRequestKind::TriggerUnlock,
+                reply: tx1,
+            },
+        );
+        assert!(app.reopen_main, "锁定时应请求唤起主窗");
+        assert_eq!(app.browser.pending_unlocks.len(), 1);
+        assert!(rx1.try_recv().is_err());
+
+        notify_unlocked(&mut app);
+        assert!(matches!(rx1.try_recv(), Ok(BrowserReply::Unlocked)));
+        assert!(app.browser.pending_unlocks.is_empty());
+
+        // lock_now / cancel_pending 会释放等待中的请求并返回 Locked。
+        let (tx2, rx2) = mpsc::channel();
+        on_browser_request(
+            &mut app,
+            BrowserRequest {
+                kind: BrowserRequestKind::TriggerUnlock,
+                reply: tx2,
+            },
+        );
+        app.lock_now();
+        assert!(matches!(rx2.try_recv(), Ok(BrowserReply::Locked)));
+        assert!(app.browser.pending_unlocks.is_empty());
+    }
+
+    #[test]
+    fn approve_pairing_opens_main_and_rejects_previous_waiter() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        app.reopen_main = false;
+        let (tx1, rx1) = mpsc::channel();
+        on_browser_request(
+            &mut app,
+            BrowserRequest {
+                kind: BrowserRequestKind::ApprovePairing {
+                    id_key: "old-id".to_owned(),
+                    key: "old-key".to_owned(),
+                },
+                reply: tx1,
+            },
+        );
+        assert!(app.browser.modal_pair);
+        assert!(app.reopen_main, "配对请求应唤起主窗前置");
+
+        let (tx2, rx2) = mpsc::channel();
+        on_browser_request(
+            &mut app,
+            BrowserRequest {
+                kind: BrowserRequestKind::ApprovePairing {
+                    id_key: "new-id".to_owned(),
+                    key: "new-key".to_owned(),
+                },
+                reply: tx2,
+            },
+        );
+        assert!(matches!(rx1.try_recv(), Ok(BrowserReply::PairRejected)));
+        assert!(rx2.try_recv().is_err());
+        assert_eq!(
+            app.browser.pending_pairing.as_ref().map(|p| p.id_key.as_str()),
+            Some("new-id")
+        );
     }
 }

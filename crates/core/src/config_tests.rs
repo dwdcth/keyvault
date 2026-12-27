@@ -30,6 +30,7 @@ fn example_config() -> AppConfig {
         browser: BrowserConfig {
             enabled: true,
             socket_path: "/tmp/bridge.sock".to_owned(),
+            auto_launch: false,
         },
         ssh_agent: SshAgentConfig {
             enabled: true,
@@ -371,4 +372,24 @@ fn daemon_and_lan_old_toml_default_new_flags_false() {
     assert!(cfg.lan.enabled);
     assert_eq!(cfg.lan.bind, "127.0.0.1:8443");
     assert!(!cfg.lan.pqc_tls);
+}
+
+#[test]
+fn browser_auto_launch_defaults_true_and_roundtrips_false() {
+    let _guard = LOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(BrowserConfig::default().auto_launch);
+
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "[browser]\nenabled = true\n").expect("写入失败");
+    let legacy = load(&path);
+    assert!(!last_load_corrupt());
+    assert!(legacy.browser.enabled);
+    assert!(legacy.browser.auto_launch, "旧配置缺 auto_launch 应缺省为 true");
+
+    let mut custom = legacy;
+    custom.browser.auto_launch = false;
+    save(&custom, &path).expect("保存失败");
+    let reloaded = load(&path);
+    assert!(!reloaded.browser.auto_launch);
 }

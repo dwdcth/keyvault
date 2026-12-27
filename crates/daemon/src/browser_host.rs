@@ -16,7 +16,7 @@ use keyvault_core::url_match;
 use crate::prompt::{PromptHub, SpawnConfig};
 use crate::state::DaemonState;
 
-/// 浏览器配对审批等待上限（与桌面侧一致）。
+/// 浏览器配对审批 / 解锁等待上限（与桌面侧一致）。
 const PAIR_WAIT: Duration = Duration::from_secs(60);
 
 /// daemon 版浏览器会话回调（`start_server` 每连接线程调用，允许阻塞等待）。
@@ -29,6 +29,8 @@ pub struct DaemonBridgeHandler {
     pairings_path: PathBuf,
     /// 已配对浏览器（内存态，批准时追加并持久化）。
     pairings: Mutex<Vec<PairedClient>>,
+    /// `trigger_unlock` 等待解锁上限（单测可缩短）。
+    unlock_wait: Duration,
 }
 
 impl DaemonBridgeHandler {
@@ -48,13 +50,70 @@ impl DaemonBridgeHandler {
             blocked_uris,
             pairings_path,
             pairings: Mutex::new(pairings),
+            unlock_wait: PAIR_WAIT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unlock_wait(mut self, wait: Duration) -> Self {
+        self.unlock_wait = wait;
+        self
     }
 }
 
 impl SessionHandler for DaemonBridgeHandler {
     fn locked(&self) -> bool {
         self.state.locked()
+    }
+
+    fn trigger_unlock(&self) -> bool {
+        if !self.state.locked() {
+            return true;
+        }
+        // UI 不在场且不允许自动拉起审批窗口 → 立即返回 false，避免空等 60s。
+        let can_spawn = self.hub.should_spawn(&self.spawn);
+        if !self.hub.ui_present() && !can_spawn {
+            return false;
+        }
+        // 同类提示去重：已有 browser_unlock 待决时直接轮询锁状态，不重复注册或拉起。
+        let owned_prompt = if self
+            .hub
+            .snapshot()
+            .iter()
+            .any(|p| p.kind == "browser_unlock")
+        {
+            None
+        } else {
+            let (pid, rx) = self
+                .hub
+                .register("browser_unlock", "浏览器请求解锁保险库".to_owned());
+            if can_spawn {
+                self.spawn.try_spawn(&pid);
+            }
+            Some((pid, rx))
+        };
+        let deadline = std::time::Instant::now() + self.unlock_wait;
+        let unlocked = loop {
+            if !self.state.locked() {
+                break true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+            else {
+                break false;
+            };
+            let wait = remaining.min(Duration::from_millis(150));
+            if let Some((_, rx)) = owned_prompt.as_ref() {
+                if matches!(rx.recv_timeout(wait), Ok(false)) {
+                    break !self.state.locked();
+                }
+            } else {
+                std::thread::sleep(wait);
+            }
+        };
+        if let Some((pid, _)) = owned_prompt {
+            let _ = self.hub.respond(&pid, false);
+        }
+        unlocked
     }
 
     fn database_hash(&self) -> String {
@@ -494,5 +553,45 @@ mod tests {
                 .set_login(&set_login_req("https://example.com", "evil", "evil", Some("item-login")))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn trigger_unlock_handles_unlocked_concurrent_unlock_and_timeout() {
+        let (state, handler) = setup(vault_with_login());
+        let handler = handler.with_unlock_wait(Duration::from_millis(100));
+        assert!(handler.trigger_unlock(), "已解锁时应立即返回 true");
+
+        // 锁定、UI 不在场且不允许拉起 → 快速返回 false 且不注册提示。
+        state.lock_now();
+        let start = std::time::Instant::now();
+        assert!(!handler.trigger_unlock());
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert!(handler.hub.snapshot().is_empty());
+
+        // 模拟 UI 在场：超时返回 false，且退出后提示已清理。
+        handler.hub.touch();
+        assert!(!handler.trigger_unlock());
+        assert!(
+            handler.hub.snapshot().is_empty(),
+            "超时退出前应清理 browser_unlock 提示"
+        );
+
+        // 锁定后等待期间确实注册了 browser_unlock，且另一线程解锁后立即返回 true。
+        let state_bg = Arc::clone(&state);
+        let hub_bg = Arc::clone(&handler.hub);
+        let worker = std::thread::spawn(move || {
+            for _ in 0..20 {
+                if hub_bg.snapshot().iter().any(|p| p.kind == "browser_unlock") {
+                    let _ = state_bg.unlock("pw");
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            false
+        });
+        let handler_wait = handler.with_unlock_wait(Duration::from_secs(2));
+        assert!(handler_wait.trigger_unlock(), "并发解锁后应立即返回 true");
+        assert!(worker.join().expect("worker"), "等待期间应登记 browser_unlock 提示");
+        assert!(handler_wait.hub.snapshot().is_empty(), "解锁后应清理提示");
     }
 }

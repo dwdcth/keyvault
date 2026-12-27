@@ -487,8 +487,7 @@ impl KeyVaultApp {
         let vp = self.vault_path.clone();
         self.cfg.record_recent_vault(&vp);
         self.save_cfg();
-        self.refresh_tray();
-        self.touch_auto_lock();
+        self.on_vault_unlocked();
         self.refresh_watchtower();
         Ok(())
     }
@@ -520,8 +519,7 @@ impl KeyVaultApp {
         let vp = self.vault_path.clone();
         self.cfg.record_recent_vault(&vp);
         self.save_cfg();
-        self.refresh_tray();
-        self.touch_auto_lock();
+        self.on_vault_unlocked();
         Ok(())
     }
 
@@ -539,8 +537,7 @@ impl KeyVaultApp {
             self.master_password = Some(SecretString::new(password));
             self.locked = false;
             self.first_run = false;
-            self.refresh_tray();
-            self.touch_auto_lock();
+            self.on_vault_unlocked();
             self.refresh_watchtower();
             self.push_toast(ToastTone::Info, "演示数据就绪", "已载入示例条目，可随意浏览");
         }
@@ -643,10 +640,12 @@ impl KeyVaultApp {
         }
     }
 
-    /// 唤出主窗（带 Wayland activation token）。
+    /// 唤出主窗（带 Wayland activation token；`None` 不覆盖尚未消费的 token）。
     pub fn request_open_main(&mut self, token: Option<String>) {
         self.reopen_main = true;
-        self.reopen_main_token = token;
+        if token.is_some() {
+            self.reopen_main_token = token;
+        }
     }
 
     /// 当前搜索过滤器。

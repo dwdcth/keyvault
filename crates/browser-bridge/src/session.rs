@@ -191,6 +191,22 @@ impl Default for BrowserSession {
     }
 }
 
+/// 检查是否已解锁；若锁定且允许唤起解锁，调用 `handler.trigger_unlock()`
+/// 并在返回 `true` 后二次确认 `!handler.locked()`。
+fn ensure_unlocked(
+    inner: &InnerMessage,
+    handler: &dyn SessionHandler,
+    always_trigger: bool,
+) -> bool {
+    if !handler.locked() {
+        return true;
+    }
+    if always_trigger || inner.trigger_unlock_requested() {
+        return handler.trigger_unlock() && !handler.locked();
+    }
+    false
+}
+
 /// 按 action 分派到 [`SessionHandler`] 回调并构建响应内层消息。
 ///
 /// 返回 `None` 表示未知 action（由调用方回明文错误帧）。
@@ -208,17 +224,27 @@ fn dispatch(
         ..InnerMessage::default()
     };
     match action {
-        // 数据库稳定标识；未解锁 → 错误码 1。
+        // 数据库稳定标识；未解锁 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "get-databasehash" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             resp.hash = Some(handler.database_hash());
             resp.success = Some("true".to_owned());
         }
 
-        // 校验 id + 浏览器永久识别公钥是否在已配对列表（不受锁定影响）。
+        // 校验 id + 浏览器永久识别公钥是否在已配对列表；
+        // 未传 triggerUnlock 时保持原语义（锁定也照常回复）；显式传 true 时尝试唤起解锁，
+        // 解锁失败则按 KeePassXC 约定返回 success:"false"（而非错误码 1）。
         "test-associate" => {
+            if handler.locked()
+                && inner.trigger_unlock_requested()
+                && !(handler.trigger_unlock() && !handler.locked())
+            {
+                resp.hash = Some(handler.database_hash());
+                resp.success = Some("false".to_owned());
+                return Some(resp);
+            }
             let id = inner.id.clone().unwrap_or_default();
             let key = inner.key.clone().unwrap_or_default();
             let associated = handler.is_associated(&id, &key);
@@ -227,9 +253,9 @@ fn dispatch(
         }
 
         // 配对：idKey（永久识别公钥）+ key（会话公钥）→ 桌面端审批；
-        // 锁定时 KeePassXC 直接拒绝（错误码 1），未锁才走到审批。
+        // 锁定时主动触发唤醒等待解锁，成功即续跑审批，否则返回错误码 1。
         "associate" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, true) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let id_key = inner.id_key.clone().unwrap_or_default();
@@ -248,9 +274,9 @@ fn dispatch(
         }
 
         // 按页面 URL 匹配凭据；keys 中至少一组已配对，否则错误响应；
-        // 锁定 → 错误码 1。
+        // 锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "get-logins" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let keys: &[AssociatedKey] = inner.keys.as_deref().unwrap_or(&[]);
@@ -269,9 +295,9 @@ fn dispatch(
             resp.success = Some("true".to_owned());
         }
 
-        // 按条目 UUID 取当前 TOTP；锁定 → 错误码 1。
+        // 按条目 UUID 取当前 TOTP；锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "get-totp" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             match handler.get_totp(inner.uuid.as_deref().unwrap_or_default()) {
@@ -292,9 +318,9 @@ fn dispatch(
             resp.success = Some("true".to_owned());
         }
 
-        // 创建（uuid == None）/ 更新登录条目；锁定 → 错误码 1。
+        // 创建（uuid == None）/ 更新登录条目；锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
         "set-login" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let request = SetLoginRequest {
@@ -317,12 +343,10 @@ fn dispatch(
             }
         }
 
-        // Passkey 注册（Wave 3；Wave 8 官方 2.7.10 线形态）：锁定 → 错误码 1；
-        // 请求载荷由 `payload_from_message` 解析（顶层 `publicKey` 优先，
-        // 旧 `passkeys` 嵌套兜底）；响应同时回填官方 `response`
-        // （PublicKeyCredential）与旧 `passkeys_response`（兼容内部消费方）。
+        // Passkey 注册（Wave 3；Wave 8 官方 2.7.10 线形态）：锁定时仅在显式携带
+        // triggerUnlock 时唤起解锁，避免未配对或恶意调用触发弹窗风暴。
         "passkeys-register" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let req = crate::passkeys::payload_from_message(inner);
@@ -339,9 +363,9 @@ fn dispatch(
             }
         }
 
-        // Passkey 认证断言（同上，逻辑在实现方）。
+        // Passkey 认证断言（同上，仅在显式携带 triggerUnlock 时唤起解锁）。
         "passkeys-get" => {
-            if handler.locked() {
+            if !ensure_unlocked(inner, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
             let req = crate::passkeys::payload_from_message(inner);

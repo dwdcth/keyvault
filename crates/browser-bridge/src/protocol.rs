@@ -145,6 +145,20 @@ pub struct InnerMessage {
     /// passkeys-register / passkeys-get 响应载荷（Wave 3）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkeys_response: Option<crate::passkeys::PasskeysResponse>,
+    /// 锁定时是否请求桌面端唤起解锁界面（官方 2.7.x 传 `"true"` 或布尔 `true`）。
+    #[serde(rename = "triggerUnlock", default, skip_serializing_if = "Option::is_none")]
+    pub trigger_unlock: Option<serde_json::Value>,
+}
+
+impl InnerMessage {
+    /// 是否请求在锁定时唤起解锁界面（兼容 `"true"` 字符串与 `true` 布尔）。
+    pub fn trigger_unlock_requested(&self) -> bool {
+        match self.trigger_unlock.as_ref() {
+            Some(serde_json::Value::Bool(true)) => true,
+            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+            _ => false,
+        }
+    }
 }
 
 /// `get-logins` 响应中的单条凭据。
