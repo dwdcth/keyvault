@@ -117,7 +117,8 @@ pub fn record_success(account_id: &str) {
     }
 }
 
-/// 自动同步失败记账：连续失败达 3 次时熔断并移除该账户 `account_prefs`，
+/// 自动同步失败记账：连续失败达 3 次时熔断并暂停 `auto_sync` / `bidirectional`，
+/// **保留** `remember_password` 与 `saved_password`（避免网络抖动或临时错误丢失密码）；
 /// 返回 `true` 提示调用方落盘并 Toast 通知用户。
 pub fn record_failure(app: &mut KeyVaultApp, account_id: &str) -> bool {
     let failures = {
@@ -141,8 +142,13 @@ pub fn record_failure(app: &mut KeyVaultApp, account_id: &str) -> bool {
     };
     if failures >= MAX_AUTO_SYNC_FAILURES {
         clear_account(account_id);
-        if let Some(vault) = app.vault.as_mut() {
-            return vault.sync_state.account_prefs.remove(account_id).is_some();
+        if let Some(vault) = app.vault.as_mut()
+            && let Some(prefs) = vault.sync_state.account_prefs.get_mut(account_id)
+            && (prefs.auto_sync || prefs.bidirectional)
+        {
+            prefs.auto_sync = false;
+            prefs.bidirectional = false;
+            return true;
         }
     }
     false
@@ -458,5 +464,39 @@ mod tests {
         tracker.clear_account("acc-2");
         assert!(!tracker.push_due.contains_key("acc-2"));
         assert!(!tracker.push_fingerprints.contains_key("acc-2"));
+    }
+
+    #[test]
+    fn record_failure_pauses_auto_sync_without_wiping_saved_password() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Accounts, false);
+        let acc_id = "bw-keep-pw".to_owned();
+        if let Some(vault) = app.vault.as_mut() {
+            vault.sync_state.account_prefs.insert(
+                acc_id.clone(),
+                SyncAccountPrefs {
+                    remember_password: true,
+                    auto_sync: true,
+                    auto_sync_interval_mins: 15,
+                    bidirectional: true,
+                    saved_password: Some(SecretString::new("kept-secret")),
+                },
+            );
+        }
+        assert!(!record_failure(&mut app, &acc_id));
+        assert!(!record_failure(&mut app, &acc_id));
+        assert!(record_failure(&mut app, &acc_id), "第 3 次失败应暂停自动同步");
+        let saved = app
+            .vault
+            .as_ref()
+            .unwrap()
+            .sync_state
+            .account_prefs
+            .get(&acc_id)
+            .expect("已记住的密码与偏好不得被移除");
+        assert!(saved.remember_password);
+        assert_eq!(saved.saved_password.as_ref().map(SecretString::as_str), Some("kept-secret"));
+        assert!(!saved.auto_sync);
+        assert!(!saved.bidirectional);
+        clear_account(&acc_id);
     }
 }

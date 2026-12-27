@@ -512,7 +512,7 @@ impl App for KeyVaultApp {
                                     ToastTone::Warning,
                                     "已暂停自动同步",
                                     format!(
-                                        "Bitwarden 连续失败 3 次，已清除保存的密码并停用自动同步：{text}"
+                                        "Bitwarden 连续失败 3 次，已暂停自动同步（已保留记住的密码）：{text}"
                                     ),
                                 );
                             } else {

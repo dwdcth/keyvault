@@ -56,6 +56,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // modals_kdbx：.kdbx4 导出弹窗 + 加密备份弹窗（Wave 8 迁入）。
     super::modals_kdbx::render(app, ui);
     super::modals_account_edit::render(app, ui);
+    super::accounts_migrate::render(app, ui);
     // Wave 10 Track B：主密码重验 / 文件夹管理 / 过滤方案弹窗。
     super::modals_reprompt::render(app, ui);
     super::modals_folders::render(app, ui);

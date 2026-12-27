@@ -494,7 +494,7 @@ fn start_import(app: &mut KeyVaultApp) {
     let Some(account_id) = app
         .vault
         .as_ref()
-        .and_then(|v| v.primary_account().map(|a| a.id.clone()))
+        .and_then(|v| v.default_account().map(|a| a.id.clone()))
     else {
         app.toast_err("无法导入", "保险库未解锁或没有任何账户");
         return;

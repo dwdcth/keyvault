@@ -514,6 +514,9 @@ pub struct SyncState {
     /// WebDAV / 同步文件夹端到端加密同步配置与 3-way 基线（旧库缺省为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_sync: Option<RemoteSyncConfig>,
+    /// 默认归属账户 ID（新建条目 / 浏览器保存 / 生成器保存 / 导入；缺省回退首个账户）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_account_id: Option<String>,
 }
 
 /// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。
@@ -560,6 +563,17 @@ impl Vault {
     /// 第一个账户（本地账户）。
     pub fn primary_account(&self) -> Option<&Account> {
         self.accounts.first()
+    }
+
+    /// 默认归属账户（新建条目 / 浏览器保存 / 生成器保存 / 导入）。
+    ///
+    /// 若已显式设置且账户仍存在则优先返回，否则回退首个账户（兼容旧库）。
+    pub fn default_account(&self) -> Option<&Account> {
+        self.sync_state
+            .default_account_id
+            .as_deref()
+            .and_then(|id| self.accounts.iter().find(|a| a.id == id))
+            .or_else(|| self.accounts.first())
     }
 
     /// 存活条目数（非回收站）。

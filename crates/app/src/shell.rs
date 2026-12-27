@@ -207,14 +207,29 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 for (idx, (tab, icon, badge)) in nav.iter().enumerate() {
                     let selected = app.tab == *tab;
                     let label = tab.label();
-                    let nav_tip = format!("{label}（{}）", key_hint(&(idx + 1).to_string()));
+                    let hk = key_hint(&(idx + 1).to_string());
+                    let nav_tip = match (*tab, *badge) {
+                        (Tab::Vault, n) if n > 0 => {
+                            format!("{label}（{hk}）· 全部账户未删除条目共 {n} 条")
+                        }
+                        (Tab::Watchtower, n) if n > 0 => {
+                            format!("{label}（{hk}）· 风险检出项共 {n} 项（单条可命中多项）")
+                        }
+                        _ => format!("{label}（{hk}）"),
+                    };
                     ui.key(label, |ui| {
                         let sel = selected;
                         let t3 = ui.theme();
                         let accent3 = t3.accent;
+                        let warning3 = t3.warning;
                         let muted_fg3 = t3.muted_foreground;
                         let radius3 = t3.radius;
                         let accent_fg3 = t3.accent_foreground;
+                        let (badge_bg, badge_fg) = if *tab == Tab::Watchtower {
+                            (warning3.alpha(0.18), warning3)
+                        } else {
+                            (accent3, accent_fg3)
+                        };
                         let sel_bg = if sel {
                             accent3.alpha(0.12)
                         } else {
@@ -253,13 +268,13 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 });
                                 if *badge > 0 {
                                     ui.container(
-                                        Style::row().px(7).py(2).bg(accent3).rounded(999),
+                                        Style::row().px(7).py(2).bg(badge_bg).rounded(999),
                                     )
                                     .children(|ui| {
                                         ui.text(badge.to_string())
                                             .text_size(11)
                                             .font_semibold()
-                                            .text_color(accent_fg3);
+                                            .text_color(badge_fg);
                                     });
                                 }
                             });

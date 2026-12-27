@@ -327,25 +327,30 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let Some(bus) = app.bus.clone() else {
                     return;
                 };
-                // 登录成功后再落盘同步偏好（失败时不保存未验证密码）。
+                // 点击「开始同步」即刻落盘偏好与记住的密码（无论后续网络错误或密码错误均保留，
+                // 用户可随时编辑或点击「清除已存密码」移除）；worker 传 None 防竞态覆盖。
                 let mins = draft.interval_mins.parse::<u32>().unwrap_or(15);
-                let pending_prefs = if draft.remember {
-                    SyncAccountPrefs {
-                        remember_password: true,
-                        auto_sync: draft.auto_sync,
-                        auto_sync_interval_mins: mins,
-                        bidirectional: draft.auto_sync && draft.bidirectional,
-                        saved_password: Some(SecretString::new(draft.password.as_str().to_owned())),
+                if let Some(vault) = app.vault.as_mut() {
+                    if draft.remember {
+                        vault.sync_state.account_prefs.insert(
+                            account_id.clone(),
+                            SyncAccountPrefs {
+                                remember_password: true,
+                                auto_sync: draft.auto_sync,
+                                auto_sync_interval_mins: mins,
+                                bidirectional: draft.auto_sync && draft.bidirectional,
+                                saved_password: Some(SecretString::new(
+                                    draft.password.as_str().to_owned(),
+                                )),
+                            },
+                        );
+                    } else {
+                        vault.sync_state.account_prefs.remove(&account_id);
                     }
-                } else {
-                    SyncAccountPrefs {
-                        remember_password: false,
-                        auto_sync: false,
-                        auto_sync_interval_mins: mins,
-                        bidirectional: false,
-                        saved_password: None,
-                    }
-                };
+                }
+                if let Err(e) = app.save_vault() {
+                    app.toast_err("保存失败", e.to_string());
+                }
                 crate::bw_auto_sync::mark_attempted(app.lock_epoch, &account_id);
                 app.bw_sync_target = None;
                 app.sync_busy = true;
@@ -359,7 +364,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     server_url.clone(),
                     email.clone(),
                     password,
-                    Some(pending_prefs),
+                    None,
                     false,
                 );
             }

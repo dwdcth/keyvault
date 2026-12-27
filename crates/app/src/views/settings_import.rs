@@ -217,7 +217,7 @@ fn import_from(app: &mut KeyVaultApp, source: &'static SourceSpec, path: &Path) 
     let Some(account_id) = app
         .vault
         .as_ref()
-        .and_then(|v| v.primary_account().map(|acc| acc.id.clone()))
+        .and_then(|v| v.default_account().map(|acc| acc.id.clone()))
     else {
         app.toast_err("导入失败", "保险库未解锁或没有任何账户");
         return;
