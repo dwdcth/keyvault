@@ -25,7 +25,9 @@ use chrono::{DateTime, Utc};
 use crate::model::{
     CipherMapping, Folder, ItemKind, LoginData, SecretString, Vault, VaultItem,
 };
-use crate::passkeys::{PasskeyAlg, PasskeyCredential, cose_key_bytes};
+use crate::passkeys::PasskeyCredential;
+#[cfg(test)]
+use crate::passkeys::PasskeyAlg;
 use crate::totp::parse_otpauth;
 
 use super::conflict::ConflictPair;
@@ -220,17 +222,15 @@ fn decode_b64_flex(raw: &str) -> Option<Vec<u8>> {
 
 /// 解密单个 Bitwarden `login.fido2Credentials` 项为本地 [`PasskeyCredential`]。
 ///
-/// 支持 `ECDSA` + `P-256`（ES256，PKCS#8 DER → PEM + COSE 公钥派生）；
+/// 支持 `ECDSA` + `P-256`（ES256）与 `EdDSA` + `Ed25519`；
 /// 不支持的算法或损坏项返回 `None`（跳过单个凭据，不影响登录条目同步）。
 fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<PasskeyCredential> {
-    use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, LineEnding};
-
     let id = decrypt_field(key, dto.credential_id.as_deref()?)?;
     let rp_id = decrypt_field(key, dto.rp_id.as_deref()?)?;
     if id.is_empty() || rp_id.is_empty() {
         return None;
     }
-    let raw_id = if let Some(b64) = id.strip_prefix("b64.") {
+    let raw_id = if let Some(b64) = id.strip_prefix("b64.").or_else(|| id.strip_prefix("b64:")) {
         decode_b64_flex(b64)?
     } else if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
         uuid.as_bytes().to_vec()
@@ -254,19 +254,7 @@ fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<P
     let key_der = zeroize::Zeroizing::new(decode_b64_flex(&key_value_b64)?);
 
     let (alg, private_key, cose_public_key) =
-        if alg_name.eq_ignore_ascii_case("ECDSA") && curve_name.eq_ignore_ascii_case("P-256") {
-            let signing_key = p256::ecdsa::SigningKey::from_pkcs8_der(&key_der).ok()?;
-            let point = signing_key.verifying_key().to_sec1_point(false);
-            let encoded = point.as_bytes();
-            if encoded.len() != 65 || encoded[0] != 0x04 {
-                return None;
-            }
-            let cose = cose_key_bytes(PasskeyAlg::Es256, &encoded[1..65]).ok()?;
-            let pem = signing_key.to_pkcs8_pem(LineEnding::LF).ok()?;
-            (PasskeyAlg::Es256, SecretString::new(pem.as_str().to_owned()), cose)
-        } else {
-            return None;
-        };
+        sync_extra::decode_fido2_key_material(&alg_name, &curve_name, &key_der)?;
 
     let user_name = dto
         .user_name
@@ -287,8 +275,11 @@ fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<P
     let sign_count = dto
         .counter
         .as_deref()
-        .and_then(|s| decrypt_field(key, s))
-        .and_then(|s| s.trim().parse::<u32>().ok())
+        .and_then(|s| {
+            decrypt_field(key, s)
+                .and_then(|plain| plain.trim().parse::<u32>().ok())
+                .or_else(|| s.trim().parse::<u32>().ok())
+        })
         .unwrap_or(0);
     let created_at = dto.creation_date.unwrap_or_else(Utc::now);
 

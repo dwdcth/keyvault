@@ -183,12 +183,51 @@ pub struct Fido2CredentialDto {
     /// 用户显示名（EncString 密文，可选）。
     #[serde(default)]
     pub user_display_name: Option<String>,
-    /// 签名计数十进制字符串（EncString 密文，可选）。
-    #[serde(default)]
+    /// 签名计数十进制字符串（EncString 密文，或明文数字/字符串，可选）。
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
     pub counter: Option<String>,
-    /// 创建时间（明文 ISO-8601，可选）。
-    #[serde(default)]
+    /// 创建时间（ISO-8601，兼容带/不带时区后缀；非法值容错为 `None`）。
+    #[serde(default, deserialize_with = "deserialize_opt_datetime_lossy")]
     pub creation_date: Option<DateTime<Utc>>,
+}
+
+/// 容错反序列化可选时间（接受 RFC3339 与无 `Z` 的 naive ISO-8601，异常值返回 `None`）。
+fn deserialize_opt_datetime_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::String(s)) = value else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(Some(dt.with_timezone(&Utc)));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
+    {
+        return Ok(Some(naive.and_utc()));
+    }
+    Ok(None)
+}
+
+/// 容错反序列化可选字符串或非负整数（`0` → `Some("0")`，其他异常类型 → `None`）。
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v.to_string()),
+        _ => None,
+    })
 }
 
 /// 登录条目的单个 URI（`login.uris` 数组元素）。

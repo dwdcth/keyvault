@@ -312,6 +312,45 @@ use super::*;
         assert_eq!(list[1].credential_id.as_deref(), Some("2.ok-2"));
     }
 
+    #[test]
+    fn fido2_credentials_accepts_naive_creation_date_and_integer_counter() {
+        let json = serde_json::json!({
+            "profile": { "id": "p", "email": "e@x.com" },
+            "folders": [],
+            "ciphers": [{
+                "id": "c-fido-lossy",
+                "type": 1,
+                "name": "2.n",
+                "login": {
+                    "fido2Credentials": [
+                        {
+                            "credentialId": "2.ok-naive",
+                            "counter": 0,
+                            "creationDate": "2025-04-01T10:20:30.123456"
+                        },
+                        {
+                            "credentialId": "2.ok-bad-date",
+                            "counter": 5,
+                            "creationDate": "not-a-timestamp"
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let parsed = parse_sync_response(&json).expect("naive/bad date 与整数 counter 不应丢弃 Passkey");
+        let list = parsed.ciphers[0]
+            .login
+            .as_ref()
+            .and_then(|l| l.fido2_credentials.as_deref())
+            .expect("应保留数组");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].counter.as_deref(), Some("0"));
+        assert!(list[0].creation_date.is_some());
+        assert_eq!(list[1].counter.as_deref(), Some("5"));
+        assert!(list[1].creation_date.is_none());
+    }
+
     /// Wave 10.1 P0-3：`fields` / `passwordHistory` / `domains` 单元素异常
     /// lossy 跳过，不打挂整份 sync（真实 Vaultwarden 曾下发字符串 `type`）。
     #[test]

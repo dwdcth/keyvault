@@ -396,7 +396,12 @@ fn dispatch(
 }
 
 /// 构造官方 KeePassXC-Browser Passkeys 错误响应（同时在顶层 `errorCode` 与
-/// `response.errorCode` 回传官方数字码，兼容 `client.js` 与 `passkeys-inject.js`）。
+/// `response.errorCode` 回传官方数字码）。
+///
+/// 对齐官方 KeePassXC `BrowserAction::handlePasskeysGet/Register`：Passkey 级业务错误
+/// 仍通过 `buildResponse(...)` 以 `success: "true"` 封装。因为 `keepassxc-browser` 的
+/// `client.js::verifyResponse()` 在 `success !== "true"` 时会清空 `keepass.associated.hash`
+/// 并返回 `undefined`，导致关联断开且吞掉 `response.errorCode`。
 fn passkeys_error(resp: &mut InnerMessage, err: String) {
     let code = crate::passkeys::error_code_for_message(&err);
     let code_num: u32 = code.parse().unwrap_or(31);
@@ -406,7 +411,7 @@ fn passkeys_error(resp: &mut InnerMessage, err: String) {
         "errorCode": code_num,
         "error": err,
     }));
-    resp.success = Some("false".to_owned());
+    resp.success = Some("true".to_owned());
 }
 
 /// 「数据库未解锁」错误内层（错误码 1；仍以加密回包并携带版本）。

@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 /// 官方 KeePassXC-Browser Passkeys 错误码（字符串线值，对齐 `BrowserMessageBuilder.cpp`）。
 pub const ERR_PASSKEYS_NO_LOGINS_FOUND: &str = "15";
 pub const ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED: &str = "21";
+pub const ERR_PASSKEYS_REQUEST_CANCELED: &str = "22";
 pub const ERR_PASSKEYS_INVALID_URL_PROVIDED: &str = "25";
 pub const ERR_PASSKEYS_DOMAIN_RPID_MISMATCH: &str = "28";
 pub const ERR_PASSKEYS_NO_SUPPORTED_ALGORITHMS: &str = "29";
@@ -58,6 +59,8 @@ pub fn error_code_for_message(err: &str) -> &'static str {
         ERR_PASSKEYS_NO_LOGINS_FOUND
     } else if lower.contains("excluded") {
         ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED
+    } else if lower.contains("request canceled") || lower.contains("用户取消") || lower.contains("已取消") {
+        ERR_PASSKEYS_REQUEST_CANCELED
     } else if lower.contains("rp_id") && lower.contains("origin") {
         ERR_PASSKEYS_DOMAIN_RPID_MISMATCH
     } else if lower.contains("no supported algorithm") {
@@ -146,6 +149,52 @@ pub struct PasskeysResponse {
     pub sign_count: Option<u32>,
 }
 
+/// 校验注册请求（供桌面确认弹窗前置校验，避免无效请求弹框）并返回解析后的 `rp_id`。
+pub fn validate_register_request(
+    store: &[PasskeyCredential],
+    req: &PasskeysPayload,
+) -> Result<String, String> {
+    let rp_id = resolve_rp_id(req)?;
+
+    // excludeCredentials：若该 RP 下已存匹配凭据 → 按 WebAuthn / KeePassXC 规范返回排除错误（21）。
+    if let Some(excluded) = req.exclude_credentials.as_deref()
+        && !excluded.is_empty()
+        && store.iter().any(|cred| {
+            cred.rp_id.eq_ignore_ascii_case(&rp_id) && cred_matches_any_id(cred, excluded)
+        })
+    {
+        return Err("credential is excluded".to_owned());
+    }
+
+    if let Some(b64) = non_empty(req.user_id.as_deref()) {
+        let _ = decode_b64(b64, "userId")?;
+    }
+    let _ = negotiate_alg(req)?;
+    Ok(rp_id)
+}
+
+/// 查找与断言请求匹配的凭据候选（`rpId` 缺省按 WebAuthn 规范从 `origin` 推导）。
+pub fn matching_credentials<'a>(
+    store: &'a [PasskeyCredential],
+    req: &PasskeysPayload,
+) -> Result<(String, Vec<&'a PasskeyCredential>), String> {
+    let rp_id = resolve_rp_id(req)?;
+    let allowed: &[String] = req.credential_ids.as_deref().unwrap_or(&[]);
+    let matches = store
+        .iter()
+        .filter(|cred| {
+            if !cred.rp_id.eq_ignore_ascii_case(&rp_id) {
+                return false;
+            }
+            if allowed.is_empty() {
+                return true;
+            }
+            cred_matches_any_id(cred, allowed)
+        })
+        .collect();
+    Ok((rp_id, matches))
+}
+
 /// 注册凭据入存储并构造响应。
 ///
 /// 流程：`url` 必需（origin）；`rp_id` 缺省取 origin host（显式给出时校验
@@ -158,35 +207,7 @@ pub fn register_into(
     req: &PasskeysPayload,
 ) -> Result<PasskeysResponse, String> {
     let origin = require_origin(req)?;
-    // rp_id：显式值须与 origin（或 relatedOrigins 候选）匹配；缺省取 origin
-    // host（并做整体有效性校验）。
-    let rp_id = match non_empty(req.rp_id.as_deref()) {
-        Some(rp) => {
-            let rp = rp.to_ascii_lowercase();
-            if !rp_matches_any(&rp, req) {
-                return Err(format!("rp_id 与 origin 不匹配: {rp} vs {origin}"));
-            }
-            rp
-        }
-        None => {
-            let host = origin_host(origin)
-                .ok_or_else(|| format!("url 无合法 host: {origin}"))?;
-            if !rp_id_matches(&host, origin) {
-                return Err(format!("origin 不是合法的 WebAuthn 安全上下文: {origin}"));
-            }
-            host
-        }
-    };
-
-    // excludeCredentials：若该 RP 下已存匹配凭据 → 按 WebAuthn / KeePassXC 规范返回排除错误（21）。
-    if let Some(excluded) = req.exclude_credentials.as_deref()
-        && !excluded.is_empty()
-        && store.iter().any(|cred| {
-            cred.rp_id.eq_ignore_ascii_case(&rp_id) && cred_matches_any_id(cred, excluded)
-        })
-    {
-        return Err("credential is excluded".to_owned());
-    }
+    let rp_id = validate_register_request(store, req)?;
 
     let user_name = non_empty(req.user_name.as_deref()).unwrap_or("user").to_owned();
     let user_display_name = non_empty(req.user_display_name.as_deref())
@@ -237,10 +258,11 @@ pub fn register_into(
 
 /// 认证断言（RP ID 匹配 + credential 过滤 + sign_count 递增回写）。
 ///
-/// `url` 与 `rpId` 均必需；`rp_id` 须满足 `rp_id_matches(rp_id, origin)`。
-/// 候选凭据：`cred.rp_id == rp_id`（与 origin 匹配已由上一步门禁），
-/// `credential_ids` 非空时再按其过滤（同时接受响应里的 base64 形态与原始
-/// id 字符串）；命中多条时取**首条**（调用方通常传精确 credentialIds）。
+/// `url` 必需；`rpId` 缺省按 W3C WebAuthn 规范从 `origin` 推导 host。
+/// `rp_id` 须满足 `rp_id_matches(rp_id, origin)`（或 `relatedOrigins`）。
+/// 候选凭据：`cred.rp_id == rp_id`，`credential_ids` 非空时再按其过滤
+/// （同时接受响应里的 base64 / base64url 与原始 id 字符串）；命中多条时取
+/// **首条**（指定具体凭据请用 [`assert_with_credential`]）。
 /// `sign_count` 先 +1 回写 store，再以其值构造认证形态 authenticator_data
 /// 并签名。
 // 冻结契约签名要求 `&mut Vec`（需要 `position` 定位与按索引可变回写），
@@ -250,13 +272,18 @@ pub fn assert_from(
     store: &mut Vec<PasskeyCredential>,
     req: &PasskeysPayload,
 ) -> Result<PasskeysResponse, String> {
+    assert_with_credential(store, req, None)
+}
+
+/// 使用指定（或首个匹配）凭据签发认证断言并递增 `sign_count`。
+#[allow(clippy::ptr_arg)]
+pub fn assert_with_credential(
+    store: &mut Vec<PasskeyCredential>,
+    req: &PasskeysPayload,
+    credential_id: Option<&str>,
+) -> Result<PasskeysResponse, String> {
     let origin = require_origin(req)?;
-    let rp_id = non_empty(req.rp_id.as_deref())
-        .ok_or_else(|| "缺少 rpId".to_owned())?
-        .to_ascii_lowercase();
-    if !rp_matches_any(&rp_id, req) {
-        return Err(format!("rp_id 与 origin 不匹配: {rp_id} vs {origin}"));
-    }
+    let rp_id = resolve_rp_id(req)?;
 
     let allowed: &[String] = req.credential_ids.as_deref().unwrap_or(&[]);
     let index = store
@@ -265,10 +292,13 @@ pub fn assert_from(
             if !cred.rp_id.eq_ignore_ascii_case(&rp_id) {
                 return false;
             }
-            if allowed.is_empty() {
-                return true;
+            if !allowed.is_empty() && !cred_matches_any_id(cred, allowed) {
+                return false;
             }
-            cred_matches_any_id(cred, allowed)
+            match credential_id {
+                Some(want) => cred.id == want,
+                None => true,
+            }
         })
         .ok_or_else(|| "no matching credential".to_owned())?;
 
@@ -278,8 +308,7 @@ pub fn assert_from(
         origin,
     );
 
-    // 取首条命中凭据：sign_count +1 回写 → 认证形态 authenticator_data →
-    // 断言签名。
+    // 取命中凭据：sign_count +1 回写 → 认证形态 authenticator_data → 断言签名。
     let cred = &mut store[index];
     cred.sign_count = cred.sign_count.wrapping_add(1);
     let auth_data = authenticator_data(&cred.rp_id, cred.sign_count, None);
@@ -393,35 +422,35 @@ pub fn payload_from_message(msg: &crate::protocol::InnerMessage) -> PasskeysPayl
 
 /// 响应 → 官方 2.7.10 线形态的顶层 `response`（内嵌 `PublicKeyCredential`）。
 ///
-/// `id` / `rawId` 为凭据 id 字节的 **base64url**（无填充）；`response` 内
-/// 各二进制字段沿用 base64（STANDARD，带填充）字符串；`type` 固定
-/// `"public-key"`（与真实 Chromium 审计观测一致）。
+/// 全部二进制字段（`id` / `rawId` / `response.*`）均编码为 **base64url（无填充）**，
+/// 对齐官方 KeePassXC `BrowserMessageBuilder::getBase64FromArray` 与 WebAuthn
+/// `PublicKeyCredential.toJSON()`；空 `userHandle` 省略以便 `passkeys.js` 映射为 `null`。
 pub fn public_key_credential_json(resp: &PasskeysResponse) -> serde_json::Value {
-    let raw_id = B64
-        .decode(resp.credential_id.as_bytes())
-        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
-        .unwrap_or_else(|_| resp.credential_id.clone());
+    let raw_id = b64_to_b64url(&resp.credential_id);
     let mut inner = serde_json::Map::new();
     if let Some(att) = resp.attestation_object.as_deref() {
-        inner.insert("attestationObject".to_owned(), serde_json::json!(att));
+        inner.insert("attestationObject".to_owned(), serde_json::json!(b64_to_b64url(att)));
     }
     if let Some(client_data) = resp.client_data_json.as_deref() {
-        inner.insert("clientDataJSON".to_owned(), serde_json::json!(client_data));
+        inner.insert("clientDataJSON".to_owned(), serde_json::json!(b64_to_b64url(client_data)));
     }
     if let Some(auth_data) = resp.authenticator_data.as_deref() {
-        inner.insert("authenticatorData".to_owned(), serde_json::json!(auth_data));
+        inner.insert("authenticatorData".to_owned(), serde_json::json!(b64_to_b64url(auth_data)));
     }
     if let Some(pk) = resp.public_key.as_deref() {
-        inner.insert("publicKey".to_owned(), serde_json::json!(pk));
+        inner.insert("publicKey".to_owned(), serde_json::json!(b64_to_b64url(pk)));
     }
     if let Some(alg) = resp.public_key_algorithm {
         inner.insert("publicKeyAlgorithm".to_owned(), serde_json::json!(alg));
     }
     if let Some(signature) = resp.signature.as_deref() {
-        inner.insert("signature".to_owned(), serde_json::json!(signature));
+        inner.insert("signature".to_owned(), serde_json::json!(b64_to_b64url(signature)));
     }
     if let Some(user_handle) = resp.user_handle.as_deref() {
-        inner.insert("userHandle".to_owned(), serde_json::json!(user_handle));
+        let encoded = b64_to_b64url(user_handle);
+        if !encoded.is_empty() {
+            inner.insert("userHandle".to_owned(), serde_json::json!(encoded));
+        }
     }
     inner.insert("clientExtensionResults".to_owned(), serde_json::json!({}));
     serde_json::json!({
@@ -432,6 +461,13 @@ pub fn public_key_credential_json(resp: &PasskeysResponse) -> serde_json::Value 
         "response": inner,
         "type": "public-key",
     })
+}
+
+/// STANDARD base64 → URL-safe 无填充 base64（解析失败原样回退）。
+fn b64_to_b64url(std_b64: &str) -> String {
+    B64.decode(std_b64.as_bytes())
+        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        .unwrap_or_else(|_| std_b64.to_owned())
 }
 
 /// CBOR attestationObject：`{fmt:"none", attStmt:{}, authData}` → base64。
@@ -457,6 +493,29 @@ pub fn attestation_object(auth_data: &[u8]) -> Result<String, String> {
 /// 页面 origin（必需且非空）。
 fn require_origin(req: &PasskeysPayload) -> Result<&str, String> {
     non_empty(req.url.as_deref()).ok_or_else(|| "缺少 url（页面 origin）".to_owned())
+}
+
+/// 解析并校验有效 RP ID（显式值须与 `origin`/`relatedOrigins` 匹配；
+/// 缺省按 W3C WebAuthn 规范取 `origin` 的 host 并校验安全上下文）。
+fn resolve_rp_id(req: &PasskeysPayload) -> Result<String, String> {
+    let origin = require_origin(req)?;
+    match non_empty(req.rp_id.as_deref()) {
+        Some(rp) => {
+            let rp = rp.to_ascii_lowercase();
+            if !rp_matches_any(&rp, req) {
+                return Err(format!("rp_id 与 origin 不匹配: {rp} vs {origin}"));
+            }
+            Ok(rp)
+        }
+        None => {
+            let host = origin_host(origin)
+                .ok_or_else(|| format!("url 无合法 host: {origin}"))?;
+            if !rp_id_matches(&host, origin) {
+                return Err(format!("origin 不是合法的 WebAuthn 安全上下文: {origin}"));
+            }
+            Ok(host)
+        }
+    }
 }
 
 /// 取非空白字符串（空白视同缺省）。

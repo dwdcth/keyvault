@@ -685,6 +685,62 @@ fn decrypt_fido2_decodes_b64_and_uuid_raw_ids() {
 }
 
 #[test]
+fn decrypt_fido2_supports_b64_colon_ed25519_and_plain_counter() {
+    use base64::Engine as _;
+
+    let user_key = UserKey::from_raw_64(&[11_u8; 64]).expect("user key");
+    let enc = |plain: &str| user_key.encrypt_str(plain).expect("encrypt").to_ciphertext();
+
+    const ED25519_PKCS8_PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+        0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ];
+    let seed = [0x42_u8; 32];
+    let mut pkcs8 = Vec::with_capacity(48);
+    pkcs8.extend_from_slice(&ED25519_PKCS8_PREFIX);
+    pkcs8.extend_from_slice(&seed);
+    let key_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pkcs8);
+    let raw_bytes = [0xCA_u8, 0xFE, 0xBA, 0xBE, 0x01, 0x02];
+    let b64_colon_id = format!(
+        "b64:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_bytes)
+    );
+
+    let json = serde_json::json!({
+        "profile": { "id": "p-1", "email": "ed@example.com" },
+        "folders": [],
+        "ciphers": [{
+            "id": "c-ed",
+            "type": 1,
+            "name": enc("EdDSA Site"),
+            "login": {
+                "fido2Credentials": [{
+                    "credentialId": enc(&b64_colon_id),
+                    "keyAlgorithm": enc("EdDSA"),
+                    "keyCurve": enc("Ed25519"),
+                    "keyValue": enc(&key_b64url),
+                    "rpId": enc("ed.example.com"),
+                    "counter": 3,
+                    "creationDate": "2025-04-01T10:20:30"
+                }]
+            }
+        }]
+    });
+    let sync_resp: SyncResponse = serde_json::from_value(json).expect("parse sync json");
+    let decrypted = decrypt_sync(&sync_resp, &user_key, &BTreeMap::new());
+    assert_eq!(decrypted.passkeys.len(), 1);
+    let pk = &decrypted.passkeys[0];
+    assert_eq!(pk.raw_id, raw_bytes);
+    assert_eq!(pk.alg, PasskeyAlg::EdDsa);
+    assert_eq!(pk.sign_count, 3);
+
+    let auth_data = crate::passkeys::authenticator_data("ed.example.com", 3, None);
+    let client_json = r#"{"type":"webauthn.get","challenge":"xyz"}"#;
+    let sig = crate::passkeys::sign_assertion(pk, &auth_data, client_json).expect("sign ed");
+    assert!(crate::passkeys::verify_assertion(pk, &auth_data, client_json, &sig));
+}
+
+#[test]
 fn mark_dirty_dirty_items_and_set_mapping() {
     let mut vault = vault_with_account();
     let item_a = plain_item("A");

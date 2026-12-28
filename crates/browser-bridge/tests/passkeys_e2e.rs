@@ -289,10 +289,11 @@ fn official_get(origin: &str, rp_id: &str, challenge_b64: &str, allowed_b64url: 
     })
 }
 
-/// 解 attestationObject（base64 → CBOR map）→ (fmt, attStmt 为空, authData)。
-fn parse_attestation(b64: &str) -> (String, bool, Vec<u8>) {
+/// 解 attestationObject（base64url → CBOR map）→ (fmt, attStmt 为空, authData)。
+fn parse_attestation(b64url: &str) -> (String, bool, Vec<u8>) {
     use keyvault_core::passkeys::ciborium::{self, Value};
-    let bytes = B64.decode(b64).unwrap();
+    assert!(!b64url.contains('+') && !b64url.contains('/') && !b64url.contains('='));
+    let bytes = URL_SAFE_NO_PAD.decode(b64url).unwrap();
     let value: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
     let Value::Map(entries) = value else {
         panic!("attestationObject 应为 CBOR map");
@@ -322,9 +323,10 @@ fn parse_attestation(b64: &str) -> (String, bool, Vec<u8>) {
     (fmt, att_stmt_empty, auth_data)
 }
 
-/// 解 base64 clientDataJSON 为 JSON 并断言三字段。
-fn check_client_data(b64: &str, kind: &str, challenge_b64: &str, origin: &str) {
-    let raw = B64.decode(b64).unwrap();
+/// 解 base64url clientDataJSON 为 JSON 并断言三字段。
+fn check_client_data(b64url: &str, kind: &str, challenge_b64: &str, origin: &str) {
+    assert!(!b64url.contains('+') && !b64url.contains('/') && !b64url.contains('='));
+    let raw = URL_SAFE_NO_PAD.decode(b64url).unwrap();
     let v: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(v["type"], kind);
     assert_eq!(v["challenge"], challenge_b64);
@@ -481,13 +483,15 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     assert!(inner.get("attestationObject").is_none());
     let sig_b64 = inner["signature"].as_str().unwrap().to_owned();
     assert!(!sig_b64.is_empty());
-    assert_eq!(inner["userHandle"], json!(user_id_b64));
+    assert!(!sig_b64.contains('+') && !sig_b64.contains('/') && !sig_b64.contains('='));
+    assert_eq!(inner["userHandle"], json!(URL_SAFE_NO_PAD.encode(&user_id_bytes)));
     let auth_b64 = inner["authenticatorData"].as_str().unwrap().to_owned();
+    assert!(!auth_b64.contains('+') && !auth_b64.contains('/') && !auth_b64.contains('='));
     let cd_b64 = inner["clientDataJSON"].as_str().unwrap().to_owned();
     check_client_data(&cd_b64, "webauthn.get", &get_challenge, "https://example.com");
-    let auth_data = B64.decode(&auth_b64).unwrap();
-    let client_data = String::from_utf8(B64.decode(&cd_b64).unwrap()).unwrap();
-    let sig = B64.decode(&sig_b64).unwrap();
+    let auth_data = URL_SAFE_NO_PAD.decode(&auth_b64).unwrap();
+    let client_data = String::from_utf8(URL_SAFE_NO_PAD.decode(&cd_b64).unwrap()).unwrap();
+    let sig = URL_SAFE_NO_PAD.decode(&sig_b64).unwrap();
     // 认证形态：37 字节，flags 0x05（UP|UV），signCount = 1。
     assert_eq!(auth_data.len(), 37);
     assert_eq!(&auth_data[..32], &rp_hash[..]);
@@ -533,15 +537,15 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     // 计数从 authenticatorData 第 33..37 字节（BE u32）解出。
     let ed_auth_b64 = inner["authenticatorData"].as_str().unwrap();
     assert_eq!(
-        u32::from_be_bytes(B64.decode(ed_auth_b64).unwrap()[33..37].try_into().unwrap()),
+        u32::from_be_bytes(URL_SAFE_NO_PAD.decode(ed_auth_b64).unwrap()[33..37].try_into().unwrap()),
         1
     );
-    let ed_auth = B64.decode(inner["authenticatorData"].as_str().unwrap()).unwrap();
+    let ed_auth = URL_SAFE_NO_PAD.decode(inner["authenticatorData"].as_str().unwrap()).unwrap();
     let ed_cd = String::from_utf8(
-        B64.decode(inner["clientDataJSON"].as_str().unwrap()).unwrap(),
+        URL_SAFE_NO_PAD.decode(inner["clientDataJSON"].as_str().unwrap()).unwrap(),
     )
     .unwrap();
-    let ed_sig = B64.decode(inner["signature"].as_str().unwrap()).unwrap();
+    let ed_sig = URL_SAFE_NO_PAD.decode(inner["signature"].as_str().unwrap()).unwrap();
     assert_eq!(ed_sig.len(), 64);
     assert_eq!(ed_auth.len(), 37);
     assert_eq!(ed_auth[32], 0x05);
@@ -578,7 +582,19 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     assert_eq!(r["success"], "true", "relatedOrigins 候选命中应放行: {r}");
     assert_eq!(r["passkeys_response"]["signCount"], 4);
 
-    // ---- 7. 负例：无匹配凭据 / 跨域 / 缺 url ----
+    // ---- 6c. 缺省 rpId 按 WebAuthn 规范从 origin 推导 ----
+    let r = client.transact(
+        "passkeys-get",
+        json!({
+            "origin": "https://example.com",
+            "keys": [{"id": "keyvault-browser-1", "key": "perm-key-b64"}],
+            "publicKey": {"challenge": B64.encode("get-challenge-no-rpid")},
+        }),
+    );
+    assert_eq!(r["success"], "true", "缺省 rpId 应成功: {r}");
+    assert_eq!(r["passkeys_response"]["signCount"], 5);
+
+    // ---- 7. 负例：无匹配凭据 / 跨域 / 缺 url（按官方契约 success="true" + response.errorCode）----
     let r = client.transact(
         "passkeys-get",
         official_get(
@@ -588,7 +604,7 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
             &["bm8tc3VjaC1jcmVk".to_owned()],
         ),
     );
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
     assert_eq!(r["error"], "no matching credential");
     assert_eq!(r["errorCode"], "15");
     assert_eq!(r["response"]["errorCode"], 15);
@@ -597,7 +613,7 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
         "passkeys-get",
         official_get("https://badexample.com", "example.com", &B64.encode("x"), &[]),
     );
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
     assert_eq!(r["errorCode"], "28");
     assert_eq!(r["response"]["errorCode"], 28);
     assert!(r["error"].as_str().unwrap().contains("不匹配"), "跨域应拒绝: {r}");
@@ -605,7 +621,7 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     let mut no_origin = official_register("", "", "", "", "", &B64.encode("x"), -7);
     no_origin["origin"].take();
     let r = client.transact("passkeys-register", no_origin);
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
     assert_eq!(r["errorCode"], "25");
     assert_eq!(r["response"]["errorCode"], 25);
     assert!(r["error"].as_str().unwrap().contains("url"), "缺 origin 应拒绝: {r}");
@@ -679,7 +695,7 @@ fn default_handler_passkeys_not_implemented() {
         ),
     );
     assert_eq!(r["action"], "passkeys-register");
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
     assert!(
         r["error"].as_str().unwrap().contains("未接入"),
         "默认实现应提示未接入: {r}"
@@ -695,7 +711,7 @@ fn default_handler_passkeys_not_implemented() {
         "passkeys-get",
         official_get("https://example.com", "example.com", &B64.encode("x"), &[]),
     );
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
     assert!(r["error"].as_str().unwrap().contains("未接入"));
 
     handle.stop();

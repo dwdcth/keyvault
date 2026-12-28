@@ -175,7 +175,9 @@ fn trigger_unlock_wakes_and_continues_on_supported_actions() {
         json!({ "origin": "https://example.com", "triggerUnlock": "true" }),
     );
     assert_eq!(rig.handler.calls(), 1);
-    assert_eq!(r["success"], "false", "UnlockableHandler 默认未接入 passkeys");
+    assert_eq!(r["success"], "true", "UnlockableHandler 默认未接入 passkeys（官方契约 success=\"true\" + errorCode）");
+    assert_eq!(r["errorCode"], "31");
+    assert_eq!(r["response"]["errorCode"], 31);
 
     // get-totp / set-login 带 triggerUnlock：解锁后直接续跑。
     let mut rig = TestRig::new(UnlockableHandler::new(true, true));

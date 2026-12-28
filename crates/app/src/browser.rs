@@ -27,6 +27,8 @@ pub struct BrowserUiState {
     pub pairings: Vec<PairedClient>,
     /// 待审批配对（弹窗按钮点击时取走 `reply` 回传结果）。
     pub pending_pairing: Option<PendingPairing>,
+    /// 待审批的 Passkey 注册 / 登录请求（唤起主窗弹窗确认）。
+    pub pending_passkey: Option<passkeys::PendingPasskey>,
     /// 配对审批弹窗开关。
     pub modal_pair: bool,
     /// 等待解锁完成的浏览器连接回传队列（附入队时刻用于超时清理）。
@@ -229,7 +231,7 @@ pub fn notify_unlocked(app: &mut KeyVaultApp) {
     }
 }
 
-/// 取消全部待决浏览器请求（配对拒绝 + 解锁等待返回 `Locked`），防线程悬挂。
+/// 取消全部待决浏览器请求（配对拒绝 + 解锁等待返回 `Locked` + Passkey 取消），防线程悬挂。
 pub fn cancel_pending(app: &mut KeyVaultApp) {
     app.browser.modal_pair = false;
     if let Some(mut pending) = app.browser.pending_pairing.take()
@@ -237,6 +239,7 @@ pub fn cancel_pending(app: &mut KeyVaultApp) {
     {
         let _ = reply.send(BrowserReply::PairRejected);
     }
+    passkeys::cancel_pending(app);
     for (_, reply) in app.browser.pending_unlocks.drain(..) {
         let _ = reply.send(BrowserReply::Locked);
     }
@@ -349,12 +352,10 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             let _ = reply.send(BrowserReply::LockedOk);
         }
         BrowserRequestKind::PasskeysRegister { request } => {
-            let answer = passkeys_register(app, &request);
-            let _ = reply.send(answer);
+            passkeys::handle_register(app, request, reply);
         }
         BrowserRequestKind::PasskeysGet { request } => {
-            let answer = passkeys_get(app, &request);
-            let _ = reply.send(answer);
+            passkeys::handle_get(app, request, reply);
         }
     }
 }
@@ -503,94 +504,6 @@ fn expand_template(
         .unwrap_or_else(|_| template.to_owned())
 }
 
-/// `passkeys-register`：锁定 / 黑名单校验后注册凭据并保存保险库。
-///
-/// 保存失败时回滚刚压入的凭据（不让浏览器侧收到错误但内存库残留幽灵凭据）。
-fn passkeys_register(
-    app: &mut KeyVaultApp,
-    req: &bridge::passkeys::PasskeysPayload,
-) -> BrowserReply {
-    if app.locked || app.vault.is_none() {
-        return BrowserReply::PasskeysErr("Database not opened".to_owned());
-    }
-    if req.url.as_deref().is_some_and(|u| {
-        keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, u)
-    }) {
-        return BrowserReply::PasskeysErr("Site is blocked".to_owned());
-    }
-    let Some(vault) = app.vault.as_mut() else {
-        return BrowserReply::PasskeysErr("Database not opened".to_owned());
-    };
-    match bridge::passkeys::register_into(&mut vault.passkeys, req) {
-        Ok(resp) => match app.save_vault() {
-            Ok(()) => BrowserReply::PasskeysOk(resp),
-            Err(e) => {
-                // 回滚：register_into 成功时新凭据必在 store 末尾。
-                if let Some(vault) = app.vault.as_mut() {
-                    vault.passkeys.pop();
-                }
-                BrowserReply::PasskeysErr(e.to_string())
-            }
-        },
-        Err(err) => BrowserReply::PasskeysErr(err),
-    }
-}
-
-/// `passkeys-get`：锁定 / 黑名单校验后签发断言（sign_count +1）并保存。
-///
-/// 保存失败时按凭据 ID 精确回滚 sign_count。
-fn passkeys_get(app: &mut KeyVaultApp, req: &bridge::passkeys::PasskeysPayload) -> BrowserReply {
-    if app.locked || app.vault.is_none() {
-        return BrowserReply::PasskeysErr("Database not opened".to_owned());
-    }
-    if req.url.as_deref().is_some_and(|u| {
-        keyvault_core::url_match::is_blocked(&app.cfg.url_rules.blocked_uris, u)
-    }) {
-        return BrowserReply::PasskeysErr("Site is blocked".to_owned());
-    }
-    let Some(vault) = app.vault.as_mut() else {
-        return BrowserReply::PasskeysErr("Database not opened".to_owned());
-    };
-    let prev_counts: Vec<(String, u32)> = vault
-        .passkeys
-        .iter()
-        .map(|c| (c.id.clone(), c.sign_count))
-        .collect();
-    match bridge::passkeys::assert_from(&mut vault.passkeys, req) {
-        Ok(resp) => {
-            let mutated = vault
-                .passkeys
-                .iter()
-                .zip(prev_counts.iter())
-                .find_map(|(cred, (prev_id, prev_count))| {
-                    (cred.id == *prev_id && cred.sign_count != *prev_count)
-                        .then(|| (cred.id.clone(), *prev_count))
-                });
-            match app.save_vault() {
-                Ok(()) => BrowserReply::PasskeysOk(resp),
-                Err(e) => {
-                    if let Some((cred_id, old_count)) = mutated {
-                        rollback_sign_count(app, &cred_id, old_count);
-                    }
-                    BrowserReply::PasskeysErr(e.to_string())
-                }
-            }
-        }
-        Err(err) => BrowserReply::PasskeysErr(err),
-    }
-}
-
-/// 断言保存失败的 sign_count 回滚：按凭据 ID 精确恢复原计数值。
-fn rollback_sign_count(app: &mut KeyVaultApp, cred_id: &str, old_count: u32) {
-    let Some(vault) = app.vault.as_mut() else {
-        return;
-    };
-    if let Some(cred) = vault.passkeys.iter_mut().find(|c| c.id == cred_id) {
-        cred.sign_count = old_count;
-    }
-}
-
-
 /// 当前 Unix 秒（TOTP 计算）。
 fn unix_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
@@ -604,6 +517,10 @@ pub fn resolve_socket_path(configured: &str) -> PathBuf {
         PathBuf::from(configured.trim())
     }
 }
+
+/// Passkey 桌面确认与选择流程。
+#[path = "browser_passkeys.rs"]
+pub mod passkeys;
 
 /// `set-login` 合并 / 保留语义（Wave 8 拆出，控本文件行数红线）。
 #[path = "browser_set_login.rs"]

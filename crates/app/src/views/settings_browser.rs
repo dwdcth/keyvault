@@ -152,6 +152,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
 
+        let passkey_count = app.vault.as_ref().map_or(0, |v| v.passkeys.len());
+        form_row(ui, "通行密钥", |ui| {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text(format!("当前保险库含 {passkey_count} 个通行密钥"))
+                    .text_sm();
+                ui.text("KeePassXC-Browser 默认关闭通行密钥，请在扩展「设置 → 常规 → 通行密钥」中勾选「启用通行密钥」并刷新网页。")
+                    .text_sm()
+                    .muted();
+            });
+        });
+
         ui.text("安装官方 KeePassXC-Browser 扩展（Chrome/Edge/Firefox 商店）后即可直连。")
             .text_sm()
             .muted();

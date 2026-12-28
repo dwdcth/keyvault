@@ -51,6 +51,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     super::accounts::render_delete_confirm(app, ui);
     render_hotkey_help(app, ui);
     super::modals_browser::render_pair(app, ui);
+    super::modals_browser::render_passkey(app, ui);
     super::modals_sync::render(app, ui);
     super::modals_ssh::render(app, ui);
     // modals_kdbx：.kdbx4 导出弹窗 + 加密备份弹窗（Wave 8 迁入）。

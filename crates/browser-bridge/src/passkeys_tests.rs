@@ -103,12 +103,18 @@ fn assert_errors() {
         ..PasskeysPayload::default()
     };
     assert!(assert_from(&mut store, &req).unwrap_err().contains("url"));
-    // 缺 rpId。
+    // 缺 rpId：按 WebAuthn 规范从 https://example.com 推导为 example.com 并成功。
     let req = PasskeysPayload {
         url: Some("https://example.com".to_owned()),
         ..PasskeysPayload::default()
     };
-    assert!(assert_from(&mut store, &req).unwrap_err().contains("rpId"));
+    assert!(assert_from(&mut store, &req).is_ok());
+    // 非安全上下文且缺 rpId → 仍应拒绝。
+    let req = PasskeysPayload {
+        url: Some("http://example.com".to_owned()),
+        ..PasskeysPayload::default()
+    };
+    assert!(assert_from(&mut store, &req).unwrap_err().contains("安全上下文"));
     // 跨域 rp_id。
     let req = PasskeysPayload {
         url: Some("https://example.com".to_owned()),
@@ -229,6 +235,47 @@ fn exclude_credentials_multi_alg_and_error_codes() {
     // 常见错误码映射。
     assert_eq!(error_code_for_message("no matching credential"), ERR_PASSKEYS_NO_LOGINS_FOUND);
     assert_eq!(error_code_for_message("rp_id 与 origin 不匹配: a vs b"), ERR_PASSKEYS_DOMAIN_RPID_MISMATCH);
+    assert_eq!(error_code_for_message("request canceled"), ERR_PASSKEYS_REQUEST_CANCELED);
+    assert_eq!(error_code_for_message("用户取消了登录"), ERR_PASSKEYS_REQUEST_CANCELED);
+}
+
+#[test]
+fn validate_matching_and_select_second_credential() {
+    let mut store = Vec::new();
+    let mut req1 = payload_register();
+    req1.user_name = Some("alice".to_owned());
+    let first_rp = validate_register_request(&store, &req1).expect("register valid");
+    assert_eq!(first_rp, "example.com");
+    let reg1 = register_into(&mut store, &req1).unwrap();
+
+    let excluded = PasskeysPayload {
+        exclude_credentials: Some(vec![reg1.credential_id.clone()]),
+        ..req1.clone()
+    };
+    assert_eq!(
+        validate_register_request(&store, &excluded).unwrap_err(),
+        "credential is excluded"
+    );
+
+    let mut req2 = payload_register();
+    req2.user_name = Some("bob".to_owned());
+    req2.alg = Some(-8);
+    let _reg2 = register_into(&mut store, &req2).unwrap();
+
+    let get_req = PasskeysPayload {
+        url: Some("https://example.com".to_owned()),
+        challenge: Some(B64.encode(b"select-2nd")),
+        ..PasskeysPayload::default()
+    };
+    let (rp_id, matches) = matching_credentials(&store, &get_req).expect("match ok");
+    assert_eq!(rp_id, "example.com");
+    assert_eq!(matches.len(), 2);
+
+    let second_id = matches[1].id.clone();
+    let resp = assert_with_credential(&mut store, &get_req, Some(&second_id)).expect("assert 2nd");
+    assert_eq!(resp.sign_count, Some(1));
+    assert_eq!(store[0].sign_count, 0);
+    assert_eq!(store[1].sign_count, 1);
 }
 
 /// 官方 2.7.10 线请求解析：顶层 `publicKey` 对象 + origin /
@@ -315,10 +362,10 @@ fn public_key_credential_json_shape() {
     assert_eq!(cred["type"], "public-key");
     assert!(!expected_raw.contains('+') && !expected_raw.contains('/') && !expected_raw.contains('='));
     let inner = &cred["response"];
-    assert!(inner["attestationObject"].is_string());
-    assert!(inner["clientDataJSON"].is_string());
-    assert!(inner["authenticatorData"].is_string());
-    assert!(inner["publicKey"].is_string());
+    for field in ["attestationObject", "clientDataJSON", "authenticatorData", "publicKey"] {
+        let val = inner[field].as_str().unwrap();
+        assert!(!val.contains('+') && !val.contains('/') && !val.contains('='), "{field} 应为 base64url: {val}");
+    }
     assert_eq!(inner["publicKeyAlgorithm"], serde_json::json!(-7));
     assert_eq!(cred["authenticatorAttachment"], serde_json::json!("platform"));
     assert!(cred["clientExtensionResults"].is_object());
@@ -338,9 +385,10 @@ fn public_key_credential_json_shape() {
     let cred = public_key_credential_json(&got);
     assert_eq!(cred["type"], "public-key");
     let inner = &cred["response"];
-    assert!(inner["authenticatorData"].is_string());
-    assert!(inner["signature"].is_string());
-    assert!(inner["userHandle"].is_string());
+    for field in ["authenticatorData", "clientDataJSON", "signature", "userHandle"] {
+        let val = inner[field].as_str().unwrap();
+        assert!(!val.contains('+') && !val.contains('/') && !val.contains('='), "{field} 应为 base64url: {val}");
+    }
     assert!(inner.get("attestationObject").is_none());
 }
 

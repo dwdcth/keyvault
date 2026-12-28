@@ -196,6 +196,50 @@ pub(crate) fn decode_password_history(
         .collect()
 }
 
+/// 解码 Bitwarden FIDO2 私钥（支持 `ECDSA/P-256` PKCS#8 DER 与 `EdDSA/Ed25519`
+/// RFC 8410 48B PKCS#8 DER 或 32B 裸种子），返回 `(alg, 私钥编码, COSE 公钥)`。
+pub(crate) fn decode_fido2_key_material(
+    alg_name: &str,
+    curve_name: &str,
+    key_der: &[u8],
+) -> Option<(crate::passkeys::PasskeyAlg, SecretString, Vec<u8>)> {
+    use base64::Engine as _;
+    use crate::passkeys::{PasskeyAlg, cose_key_bytes};
+
+    if alg_name.eq_ignore_ascii_case("ECDSA") && curve_name.eq_ignore_ascii_case("P-256") {
+        use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, LineEnding};
+        let signing_key = p256::ecdsa::SigningKey::from_pkcs8_der(key_der).ok()?;
+        let point = signing_key.verifying_key().to_sec1_point(false);
+        let encoded = point.as_bytes();
+        if encoded.len() != 65 || encoded[0] != 0x04 {
+            return None;
+        }
+        let cose = cose_key_bytes(PasskeyAlg::Es256, &encoded[1..65]).ok()?;
+        let pem = signing_key.to_pkcs8_pem(LineEnding::LF).ok()?;
+        return Some((PasskeyAlg::Es256, SecretString::new(pem.as_str().to_owned()), cose));
+    }
+    if alg_name.eq_ignore_ascii_case("EdDSA") && curve_name.eq_ignore_ascii_case("Ed25519") {
+        const ED25519_PKCS8_PREFIX: [u8; 16] = [
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+            0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ];
+        let seed_slice: &[u8] = if key_der.len() == 48 && key_der.starts_with(&ED25519_PKCS8_PREFIX) {
+            &key_der[16..48]
+        } else if key_der.len() == 32 {
+            key_der
+        } else {
+            return None;
+        };
+        let seed = zeroize::Zeroizing::new(<[u8; 32]>::try_from(seed_slice).ok()?);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing_key.verifying_key().to_bytes();
+        let cose = cose_key_bytes(PasskeyAlg::EdDsa, &public).ok()?;
+        let b64_seed = base64::engine::general_purpose::STANDARD.encode(*seed);
+        return Some((PasskeyAlg::EdDsa, SecretString::new(b64_seed), cose));
+    }
+    None
+}
+
 // 逐 URI 匹配模式（`uris[].match`）的 key 在本地模型中是**解密后的明文
 // url**（`VaultItem::uri_match_mode` 按 trim 后明文 key 查询），而 DTO 侧
 // 只持有密文——因此下标对齐逻辑内联在 `sync.rs::cipher_to_item`
