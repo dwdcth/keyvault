@@ -38,8 +38,39 @@ use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD, URL_SAFE
 use base64::Engine as _;
 use keyvault_core::passkeys::{
     PasskeyAlg, PasskeyCredential, authenticator_data, generate, rp_id_matches, sign_assertion,
+    spki_public_key,
 };
 use serde::{Deserialize, Serialize};
+
+/// 官方 KeePassXC-Browser Passkeys 错误码（字符串线值，对齐 `BrowserMessageBuilder.cpp`）。
+pub const ERR_PASSKEYS_NO_LOGINS_FOUND: &str = "15";
+pub const ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED: &str = "21";
+pub const ERR_PASSKEYS_INVALID_URL_PROVIDED: &str = "25";
+pub const ERR_PASSKEYS_DOMAIN_RPID_MISMATCH: &str = "28";
+pub const ERR_PASSKEYS_NO_SUPPORTED_ALGORITHMS: &str = "29";
+pub const ERR_PASSKEYS_UNKNOWN_ERROR: &str = "31";
+pub const ERR_PASSKEYS_INVALID_USER_ID: &str = "33";
+
+/// 将 passkeys 内部错误文本映射为官方 KeePassXC-Browser `errorCode`。
+pub fn error_code_for_message(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no matching credential") {
+        ERR_PASSKEYS_NO_LOGINS_FOUND
+    } else if lower.contains("excluded") {
+        ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED
+    } else if lower.contains("rp_id") && lower.contains("origin") {
+        ERR_PASSKEYS_DOMAIN_RPID_MISMATCH
+    } else if lower.contains("no supported algorithm") {
+        ERR_PASSKEYS_NO_SUPPORTED_ALGORITHMS
+    } else if lower.contains("userid") {
+        ERR_PASSKEYS_INVALID_USER_ID
+    } else if lower.contains("缺少 url") || lower.contains("无合法 host") || lower.contains("安全上下文")
+    {
+        ERR_PASSKEYS_INVALID_URL_PROVIDED
+    } else {
+        ERR_PASSKEYS_UNKNOWN_ERROR
+    }
+}
 
 /// Passkeys 请求载荷（宽松模型：字段按 action 出现，缺省 `None`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,9 +99,15 @@ pub struct PasskeysPayload {
     /// get：允许的 credential id 列表（空 / 缺省 = 该 RP 全部）。
     #[serde(rename = "credentialIds", default, skip_serializing_if = "Option::is_none")]
     pub credential_ids: Option<Vec<String>>,
+    /// register：排除的 credential id 列表（命中已存在凭据 → 错误码 21）。
+    #[serde(rename = "excludeCredentials", default, skip_serializing_if = "Option::is_none")]
+    pub exclude_credentials: Option<Vec<String>>,
     /// register：期望 COSE alg（-7 ES256 缺省 / -8 EdDSA）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alg: Option<i64>,
+    /// register：`pubKeyCredParams` 中全部候选 COSE 算法（按优先级协商）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithms: Option<Vec<i64>>,
     /// 官方线（2.7.10）：`relatedOrigins`（跨 origin 凭据匹配候选；
     /// RP 匹配时 origin 与候选任一命中即可）。
     #[serde(rename = "relatedOrigins", default, skip_serializing_if = "Option::is_none")]
@@ -86,9 +123,15 @@ pub struct PasskeysResponse {
     /// register：attestationObject（CBOR，base64）。
     #[serde(rename = "attestationObject", default, skip_serializing_if = "Option::is_none")]
     pub attestation_object: Option<String>,
-    /// get：authenticatorData（base64）。
+    /// register / get：authenticatorData（base64）。
     #[serde(rename = "authenticatorData", default, skip_serializing_if = "Option::is_none")]
     pub authenticator_data: Option<String>,
+    /// register：SPKI DER 公钥（base64）。
+    #[serde(rename = "publicKey", default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// register：COSE 公钥算法（`-7` ES256 / `-8` EdDSA）。
+    #[serde(rename = "publicKeyAlgorithm", default, skip_serializing_if = "Option::is_none")]
+    pub public_key_algorithm: Option<i64>,
     /// 回显的 client data JSON（base64）。
     #[serde(rename = "clientDataJSON", default, skip_serializing_if = "Option::is_none")]
     pub client_data_json: Option<String>,
@@ -135,6 +178,16 @@ pub fn register_into(
         }
     };
 
+    // excludeCredentials：若该 RP 下已存匹配凭据 → 按 WebAuthn / KeePassXC 规范返回排除错误（21）。
+    if let Some(excluded) = req.exclude_credentials.as_deref()
+        && !excluded.is_empty()
+        && store.iter().any(|cred| {
+            cred.rp_id.eq_ignore_ascii_case(&rp_id) && cred_matches_any_id(cred, excluded)
+        })
+    {
+        return Err("credential is excluded".to_owned());
+    }
+
     let user_name = non_empty(req.user_name.as_deref()).unwrap_or("user").to_owned();
     let user_display_name = non_empty(req.user_display_name.as_deref())
         .unwrap_or(user_name.as_str())
@@ -148,14 +201,12 @@ pub fn register_into(
             bytes.to_vec()
         }
     };
-    // COSE alg 映射：-8 → EdDsa；其余（含缺省 / -7）→ Es256。
-    let alg = match req.alg {
-        Some(-8) => PasskeyAlg::EdDsa,
-        _ => PasskeyAlg::Es256,
-    };
+    // 多算法协商：优先遍历 pubKeyCredParams 列表，回退单值 alg；未指定时默认 ES256。
+    let (alg, cose_alg) = negotiate_alg(req)?;
 
     let cred = generate(alg, &rp_id, &user_name, &user_display_name, user_id)
         .map_err(|e| format!("生成 passkey 凭据失败: {e}"))?;
+    let spki = spki_public_key(&cred).map_err(|e| format!("导出 SPKI 公钥失败: {e}"))?;
     let cred_id_b64 = credential_id_b64(&cred);
     let auth_data = authenticator_data(
         &cred.rp_id,
@@ -172,7 +223,9 @@ pub fn register_into(
     let response = PasskeysResponse {
         credential_id: cred_id_b64,
         attestation_object: Some(att_obj),
-        authenticator_data: None,
+        authenticator_data: Some(B64.encode(&auth_data)),
+        public_key: Some(B64.encode(spki)),
+        public_key_algorithm: Some(cose_alg),
         client_data_json: Some(B64.encode(client_data.as_bytes())),
         signature: None,
         user_handle: None,
@@ -215,11 +268,7 @@ pub fn assert_from(
             if allowed.is_empty() {
                 return true;
             }
-            let id_b64 = credential_id_b64(cred);
-            let id_b64url = credential_id_b64url(cred);
-            allowed
-                .iter()
-                .any(|want| want == &id_b64 || want == &id_b64url || want == &cred.id)
+            cred_matches_any_id(cred, allowed)
         })
         .ok_or_else(|| "no matching credential".to_owned())?;
 
@@ -240,6 +289,8 @@ pub fn assert_from(
         credential_id: credential_id_b64(cred),
         attestation_object: None,
         authenticator_data: Some(B64.encode(&auth_data)),
+        public_key: None,
+        public_key_algorithm: None,
         client_data_json: Some(B64.encode(client_data.as_bytes())),
         signature: Some(B64.encode(&signature)),
         user_handle: Some(B64.encode(&cred.user_id)),
@@ -248,12 +299,13 @@ pub fn assert_from(
     Ok(response)
 }
 
-/// 构造 WebAuthn client data JSON（紧凑序列化）。
+/// 构造 WebAuthn client data JSON（紧凑序列化，显式携带 `crossOrigin: false`）。
 pub fn client_data_json_for(kind: &str, challenge_b64: &str, origin: &str) -> String {
     serde_json::json!({
         "type": kind,
         "challenge": challenge_b64,
         "origin": origin,
+        "crossOrigin": false,
     })
     .to_string()
 }
@@ -291,20 +343,36 @@ pub fn payload_from_message(msg: &crate::protocol::InnerMessage) -> PasskeysPayl
             .map(str::to_owned)
             .filter(|s| !s.trim().is_empty())
     };
-    let credential_ids = options
-        .get("allowCredentials")
+    let id_list = |key: &str| {
+        options
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|c| {
+                        c.get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .collect::<Vec<String>>()
+            })
+            .filter(|list| !list.is_empty())
+    };
+    let credential_ids = id_list("allowCredentials");
+    let exclude_credentials = id_list("excludeCredentials");
+    let algorithms = options
+        .get("pubKeyCredParams")
         .and_then(serde_json::Value::as_array)
         .map(|list| {
             list.iter()
-                .filter_map(|c| {
-                    c.get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .collect::<Vec<String>>()
+                .filter_map(|p| p.get("alg").and_then(serde_json::Value::as_i64))
+                .collect::<Vec<i64>>()
         })
         .filter(|list| !list.is_empty());
+    let alg = algorithms
+        .as_deref()
+        .and_then(|list| list.iter().copied().find(|a| matches!(a, -7 | -8)).or_else(|| list.first().copied()));
     PasskeysPayload {
         url: non_empty(msg.origin.as_deref()).map(str::to_owned),
         // rpId：get（RequestOptions）为 `publicKey.rpId` 直属字段；
@@ -316,12 +384,9 @@ pub fn payload_from_message(msg: &crate::protocol::InnerMessage) -> PasskeysPayl
         user_id: nested_str_of("user", "id"),
         challenge: str_of("challenge"),
         credential_ids,
-        alg: options
-            .get("pubKeyCredParams")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|list| {
-                list.iter().find_map(|p| p.get("alg")).and_then(serde_json::Value::as_i64)
-            }),
+        exclude_credentials,
+        alg,
+        algorithms,
         related_origins: msg.related_origins.clone().filter(|v| !v.is_empty()),
     }
 }
@@ -346,13 +411,22 @@ pub fn public_key_credential_json(resp: &PasskeysResponse) -> serde_json::Value 
     if let Some(auth_data) = resp.authenticator_data.as_deref() {
         inner.insert("authenticatorData".to_owned(), serde_json::json!(auth_data));
     }
+    if let Some(pk) = resp.public_key.as_deref() {
+        inner.insert("publicKey".to_owned(), serde_json::json!(pk));
+    }
+    if let Some(alg) = resp.public_key_algorithm {
+        inner.insert("publicKeyAlgorithm".to_owned(), serde_json::json!(alg));
+    }
     if let Some(signature) = resp.signature.as_deref() {
         inner.insert("signature".to_owned(), serde_json::json!(signature));
     }
     if let Some(user_handle) = resp.user_handle.as_deref() {
         inner.insert("userHandle".to_owned(), serde_json::json!(user_handle));
     }
+    inner.insert("clientExtensionResults".to_owned(), serde_json::json!({}));
     serde_json::json!({
+        "authenticatorAttachment": "platform",
+        "clientExtensionResults": {},
         "id": raw_id,
         "rawId": raw_id,
         "response": inner,
@@ -405,6 +479,33 @@ fn rp_matches_any(rp_id: &str, req: &PasskeysPayload) -> bool {
     candidates
         .filter(|origin| non_empty(Some(origin)).is_some())
         .any(|origin| rp_id_matches(rp_id, origin))
+}
+
+/// 判断凭据是否命中给定 ID 列表（兼容标准 base64 / base64url / 原始 id）。
+fn cred_matches_any_id(cred: &PasskeyCredential, ids: &[String]) -> bool {
+    let id_b64 = credential_id_b64(cred);
+    let id_b64url = credential_id_b64url(cred);
+    ids.iter()
+        .any(|want| want == &id_b64 || want == &id_b64url || want == &cred.id)
+}
+
+/// 从 `algorithms` / `alg` 协商支持的 COSE 算法（-7 ES256 / -8 EdDSA）。
+fn negotiate_alg(req: &PasskeysPayload) -> Result<(PasskeyAlg, i64), String> {
+    if let Some(list) = req.algorithms.as_deref().filter(|l| !l.is_empty()) {
+        for &alg in list {
+            match alg {
+                -7 => return Ok((PasskeyAlg::Es256, -7)),
+                -8 => return Ok((PasskeyAlg::EdDsa, -8)),
+                _ => {}
+            }
+        }
+        return Err("no supported algorithms".to_owned());
+    }
+    match req.alg {
+        None | Some(-7) => Ok((PasskeyAlg::Es256, -7)),
+        Some(-8) => Ok((PasskeyAlg::EdDsa, -8)),
+        Some(_) => Err("no supported algorithms".to_owned()),
+    }
 }
 
 /// 凭据 id 对外形态：WebAuthn 原始凭据字节的 base64（与 authenticator_data 里

@@ -364,10 +364,7 @@ fn dispatch(
                     resp.passkeys_response = Some(payload);
                     resp.success = Some("true".to_owned());
                 }
-                Err(err) => {
-                    resp.error = Some(err);
-                    resp.success = Some("false".to_owned());
-                }
+                Err(err) => passkeys_error(&mut resp, err),
             }
         }
 
@@ -383,10 +380,7 @@ fn dispatch(
                     resp.passkeys_response = Some(payload);
                     resp.success = Some("true".to_owned());
                 }
-                Err(err) => {
-                    resp.error = Some(err);
-                    resp.success = Some("false".to_owned());
-                }
+                Err(err) => passkeys_error(&mut resp, err),
             }
         }
 
@@ -399,6 +393,20 @@ fn dispatch(
         _ => return None,
     }
     Some(resp)
+}
+
+/// 构造官方 KeePassXC-Browser Passkeys 错误响应（同时在顶层 `errorCode` 与
+/// `response.errorCode` 回传官方数字码，兼容 `client.js` 与 `passkeys-inject.js`）。
+fn passkeys_error(resp: &mut InnerMessage, err: String) {
+    let code = crate::passkeys::error_code_for_message(&err);
+    let code_num: u32 = code.parse().unwrap_or(31);
+    resp.error = Some(err.clone());
+    resp.error_code = Some(code.to_owned());
+    resp.response = Some(serde_json::json!({
+        "errorCode": code_num,
+        "error": err,
+    }));
+    resp.success = Some("false".to_owned());
 }
 
 /// 「数据库未解锁」错误内层（错误码 1；仍以加密回包并携带版本）。

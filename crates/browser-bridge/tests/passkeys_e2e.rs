@@ -329,6 +329,7 @@ fn check_client_data(b64: &str, kind: &str, challenge_b64: &str, origin: &str) {
     assert_eq!(v["type"], kind);
     assert_eq!(v["challenge"], challenge_b64);
     assert_eq!(v["origin"], origin);
+    assert_eq!(v["crossOrigin"], false);
 }
 
 /// 断言响应是官方 `PublicKeyCredential` 形态，返回其 `rawId`（base64url）。
@@ -390,6 +391,12 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     let inner = &cred["response"];
     let att_b64 = inner["attestationObject"].as_str().unwrap().to_owned();
     let cd_b64 = inner["clientDataJSON"].as_str().unwrap().to_owned();
+    assert!(inner["authenticatorData"].is_string());
+    assert!(inner["publicKey"].is_string());
+    assert_eq!(inner["publicKeyAlgorithm"], -7);
+    assert_eq!(cred["authenticatorAttachment"], "platform");
+    assert!(cred["clientExtensionResults"].is_object());
+    assert!(inner["clientExtensionResults"].is_object());
     check_client_data(&cd_b64, "webauthn.create", &reg_challenge, "https://example.com");
     // 兼容：旧 `passkeys_response` 并存（credentialId 为标准 base64）。
     let legacy_id = r["passkeys_response"]["credentialId"].as_str().unwrap();
@@ -402,11 +409,11 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     let (fmt, att_stmt_empty, auth_data) = parse_attestation(&att_b64);
     assert_eq!(fmt, "none");
     assert!(att_stmt_empty);
-    // authenticatorData 注册形态：37 + 18 + cred_id + cose；flags 0x41。
+    // authenticatorData 注册形态：37 + 18 + cred_id + cose；flags 0x45（UP|UV|AT）。
     let cred_id_bytes = URL_SAFE_NO_PAD.decode(&raw_id_b64url).unwrap();
     let rp_hash = Sha256::digest(b"example.com");
     assert_eq!(&auth_data[..32], &rp_hash[..]);
-    assert_eq!(auth_data[32], 0x41);
+    assert_eq!(auth_data[32], 0x45);
     assert_eq!(&auth_data[33..37], &[0, 0, 0, 0]);
     assert_eq!(&auth_data[37..53], &[0_u8; 16]);
     assert_eq!(&auth_data[53..55], &(cred_id_bytes.len() as u16).to_be_bytes());
@@ -583,18 +590,24 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     );
     assert_eq!(r["success"], "false");
     assert_eq!(r["error"], "no matching credential");
+    assert_eq!(r["errorCode"], "15");
+    assert_eq!(r["response"]["errorCode"], 15);
 
     let r = client.transact(
         "passkeys-get",
         official_get("https://badexample.com", "example.com", &B64.encode("x"), &[]),
     );
     assert_eq!(r["success"], "false");
+    assert_eq!(r["errorCode"], "28");
+    assert_eq!(r["response"]["errorCode"], 28);
     assert!(r["error"].as_str().unwrap().contains("不匹配"), "跨域应拒绝: {r}");
 
     let mut no_origin = official_register("", "", "", "", "", &B64.encode("x"), -7);
     no_origin["origin"].take();
     let r = client.transact("passkeys-register", no_origin);
     assert_eq!(r["success"], "false");
+    assert_eq!(r["errorCode"], "25");
+    assert_eq!(r["response"]["errorCode"], 25);
     assert!(r["error"].as_str().unwrap().contains("url"), "缺 origin 应拒绝: {r}");
 
     // ---- 8. 锁定态 → 错误码 1 ----
@@ -671,7 +684,12 @@ fn default_handler_passkeys_not_implemented() {
         r["error"].as_str().unwrap().contains("未接入"),
         "默认实现应提示未接入: {r}"
     );
-    assert!(r.get("response").is_none(), "失败路径不应伪造 PublicKeyCredential");
+    assert_eq!(r["errorCode"], "31");
+    assert_eq!(r["response"]["errorCode"], 31);
+    assert!(
+        r["response"].get("id").is_none() && r["response"].get("rawId").is_none(),
+        "失败路径不应伪造 PublicKeyCredential: {r}"
+    );
 
     let r = client.transact(
         "passkeys-get",

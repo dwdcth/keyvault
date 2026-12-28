@@ -192,7 +192,43 @@ fn client_data_json_shape() {
     assert_eq!(v["type"], "webauthn.get");
     assert_eq!(v["challenge"], "Y2hhbGxlbmdl");
     assert_eq!(v["origin"], "https://example.com");
+    assert_eq!(v["crossOrigin"], false);
     assert!(!raw.contains(' '), "应为紧凑 JSON");
+}
+
+#[test]
+fn exclude_credentials_multi_alg_and_error_codes() {
+    let mut store = Vec::new();
+    let reg = register_into(&mut store, &payload_register()).unwrap();
+    let excluded_req = PasskeysPayload {
+        exclude_credentials: Some(vec![reg.credential_id.clone()]),
+        ..payload_register()
+    };
+    let err = register_into(&mut store, &excluded_req).unwrap_err();
+    assert_eq!(error_code_for_message(&err), ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED);
+
+    // 多算法协商：[-257 (RS256), -8 (EdDSA)] 应选 EdDSA。
+    let multi_alg = PasskeysPayload {
+        algorithms: Some(vec![-257, -8]),
+        alg: Some(-257),
+        ..payload_register()
+    };
+    let reg_ed = register_into(&mut store, &multi_alg).unwrap();
+    assert_eq!(reg_ed.public_key_algorithm, Some(-8));
+    assert_eq!(store[1].alg, PasskeyAlg::EdDsa);
+
+    // 无支持算法 → 错误码 29。
+    let unsupported = PasskeysPayload {
+        algorithms: Some(vec![-257]),
+        alg: Some(-257),
+        ..payload_register()
+    };
+    let err = register_into(&mut store, &unsupported).unwrap_err();
+    assert_eq!(error_code_for_message(&err), ERR_PASSKEYS_NO_SUPPORTED_ALGORITHMS);
+
+    // 常见错误码映射。
+    assert_eq!(error_code_for_message("no matching credential"), ERR_PASSKEYS_NO_LOGINS_FOUND);
+    assert_eq!(error_code_for_message("rp_id 与 origin 不匹配: a vs b"), ERR_PASSKEYS_DOMAIN_RPID_MISMATCH);
 }
 
 /// 官方 2.7.10 线请求解析：顶层 `publicKey` 对象 + origin /
@@ -281,7 +317,12 @@ fn public_key_credential_json_shape() {
     let inner = &cred["response"];
     assert!(inner["attestationObject"].is_string());
     assert!(inner["clientDataJSON"].is_string());
-    assert!(inner.get("authenticatorData").is_none());
+    assert!(inner["authenticatorData"].is_string());
+    assert!(inner["publicKey"].is_string());
+    assert_eq!(inner["publicKeyAlgorithm"], serde_json::json!(-7));
+    assert_eq!(cred["authenticatorAttachment"], serde_json::json!("platform"));
+    assert!(cred["clientExtensionResults"].is_object());
+    assert!(inner["clientExtensionResults"].is_object());
     assert!(inner.get("signature").is_none());
     assert!(inner.get("userHandle").is_none());
 

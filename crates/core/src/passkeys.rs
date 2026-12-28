@@ -15,7 +15,7 @@
 //! ## authenticatorData 逐字节布局（不得偏离）
 //! `sha256(rp_id) (32) || flags (1) || signCount (4 BE)`
 //! `|| [attested=Some: aaguid(16 全零) || cred_id_len (2 BE) || cred_id || cose_pubkey]`
-//! flags：注册（attested=Some）= `0x41`（UP|AT）；认证（attested=None）= `0x05`（UP|UV）。
+//! flags：注册（attested=Some）= `0x45`（UP|UV|AT）；认证（attested=None）= `0x05`（UP|UV）。
 //!
 //! ## 签名规范
 //! 消息 = `authenticator_data || sha256(client_data_json)`；ES256 输出 P-256
@@ -219,7 +219,7 @@ fn valid_rp_id(rp_id: &str) -> bool {
 }
 
 /// authenticatorData 字节布局（注册 / 认证共用构造器）：`sha256(rp_id)(32)
-/// || flags(1) || signCount(4 BE)`；注册 flags `0x41`（UP|AT），认证 `0x05`
+/// || flags(1) || signCount(4 BE)`；注册 flags `0x45`（UP|UV|AT），认证 `0x05`
 /// （UP|UV）；`attested=Some((credential_id, cose_public_key))` 追加 aaguid(16
 /// 全零) || cred_id_len(2 BE) || credential_id || cose_public_key。
 pub fn authenticator_data(
@@ -229,8 +229,8 @@ pub fn authenticator_data(
 ) -> Vec<u8> {
     let rp_hash = Sha256::digest(rp_id.as_bytes());
     let flags: u8 = match attested {
-        Some(_) => 0x01 | 0x40, // UP | AT
-        None => 0x01 | 0x04,    // UP | UV
+        Some(_) => 0x01 | 0x04 | 0x40, // UP | UV | AT（对齐官方 KeePassXC BrowserPasskeys.cpp）
+        None => 0x01 | 0x04,           // UP | UV
     };
     let mut out = Vec::with_capacity(37);
     out.extend_from_slice(&rp_hash[..]);
@@ -245,6 +245,33 @@ pub fn authenticator_data(
         out.extend_from_slice(cose_public_key);
     }
     out
+}
+
+/// 导出凭据公钥的 SubjectPublicKeyInfo（SPKI）DER 字节（WebAuthn `getPublicKey()`）。
+pub fn spki_public_key(cred: &PasskeyCredential) -> Result<Vec<u8>, CoreError> {
+    match cred.alg {
+        PasskeyAlg::Es256 => {
+            use p256::pkcs8::EncodePublicKey as _;
+            let signing_key = parse_p256_signing_key(cred.private_key.as_str())?;
+            let der = signing_key
+                .verifying_key()
+                .to_public_key_der()
+                .map_err(|e| CoreError::Crypto(format!("ES256 SPKI 编码失败: {e}")))?;
+            Ok(der.as_bytes().to_vec())
+        }
+        PasskeyAlg::EdDsa => {
+            let signing_key = parse_ed25519_signing_key(cred.private_key.as_str())?;
+            let pk = signing_key.verifying_key().to_bytes();
+            // RFC 8410 Ed25519 SubjectPublicKeyInfo 固定 12 字节 ASN.1 DER 前缀。
+            const ED25519_SPKI_PREFIX: [u8; 12] = [
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+            ];
+            let mut out = Vec::with_capacity(ED25519_SPKI_PREFIX.len() + pk.len());
+            out.extend_from_slice(&ED25519_SPKI_PREFIX);
+            out.extend_from_slice(&pk);
+            Ok(out)
+        }
+    }
 }
 
 /// 断言签名（`authenticator_data || sha256(client_data_json)`）。
@@ -574,7 +601,7 @@ mod tests {
         let reg = authenticator_data("example.com", 0, Some((cred_id, &cose)));
         assert_eq!(reg.len(), 37 + 18 + cred_id.len() + cose.len());
         assert_eq!(&reg[..32], &rp_hash[..]);
-        assert_eq!(reg[32], 0x41);
+        assert_eq!(reg[32], 0x45);
         assert_eq!(&reg[33..37], &[0, 0, 0, 0]);
         assert_eq!(&reg[37..53], &[0_u8; 16]);
         assert_eq!(&reg[53..55], &(cred_id.len() as u16).to_be_bytes());
@@ -616,5 +643,18 @@ mod tests {
         assert_eq!(back.cose_public_key, cred.cose_public_key);
         // 私钥不因 Debug 泄露。
         assert!(!format!("{cred:?}").contains(cred.private_key.as_str()));
+    }
+
+    #[test]
+    fn spki_public_key_der_es256_and_eddsa() {
+        let es = generate(PasskeyAlg::Es256, "example.com", "a", "A", vec![1]).unwrap();
+        let es_spki = spki_public_key(&es).unwrap();
+        assert_eq!(es_spki.first(), Some(&0x30));
+        assert_eq!(es_spki.len(), 91);
+
+        let ed = generate(PasskeyAlg::EdDsa, "example.com", "b", "B", vec![2]).unwrap();
+        let ed_spki = spki_public_key(&ed).unwrap();
+        assert_eq!(&ed_spki[..2], &[0x30, 0x2a]);
+        assert_eq!(ed_spki.len(), 44);
     }
 }
