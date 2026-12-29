@@ -1740,3 +1740,10 @@ AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子）	AES-256-GCM (NIS
 末页	Last page
 页码	Page
 输入页码后按 Enter 跳转	Type page number and press Enter
+资源库 (.kvres)	Resource pack (.kvres)
+整理压缩资源库	Compact resource pack
+网站图标、自定义图标与加密附件统一加密保存在单个 .kvres 文件中（与 .kvlt 密钥解耦）	Favicons, custom icons, and encrypted attachments are stored together in a single encrypted .kvres file (key decoupled from .kvlt)
+资源库已压缩	Resource pack compacted
+无法压缩	Cannot compact
+请先解锁保险库	Unlock the vault first
+压缩失败	Compaction failed

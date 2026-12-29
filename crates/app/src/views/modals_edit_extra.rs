@@ -273,9 +273,11 @@ pub fn flush_pending_attachments(app: &mut KeyVaultApp, item_id: &str) {
                 item.attachments
                     .retain(|a| !uploaded.iter().any(|u| u.id == a.id));
             }
-            for meta in &uploaded {
-                let _ = keyvault_core::attachments::delete(&vault_path, meta);
-            }
+            let _ = keyvault_core::attachments::delete_pack_and_legacy(
+                crate::respack_store::for_vault(&vault_path).as_deref(),
+                &vault_path,
+                &uploaded,
+            );
             let msg = if is_en() { format!("Failed to save vault: {e}") } else { format!("保存保险库失败：{e}") };
             app.toast_err(tr("上传已回滚"), msg);
         }
@@ -368,7 +370,11 @@ fn upload_immediately(app: &mut KeyVaultApp, item_id: &str, path: &Path) {
             if let Some(item) = app.item_mut(item_id) {
                 item.attachments.retain(|a| a.id != meta.id);
             }
-            let _ = keyvault_core::attachments::delete(&vault_path, &meta);
+            let _ = keyvault_core::attachments::delete_pack_and_legacy(
+                crate::respack_store::for_vault(&vault_path).as_deref(),
+                &vault_path,
+                std::slice::from_ref(&meta),
+            );
             let msg = if is_en() { format!("Failed to save vault: {e}") } else { format!("保存保险库失败：{e}") };
             app.toast_err(tr("上传已回滚"), msg);
         }
@@ -415,9 +421,13 @@ fn upload_file_to_store(
     };
     let name = safe_filename(path);
     let mime = guess_mime(&name);
-    match keyvault_core::attachments::upload_with_limit(
-        vault_path, key, item_id, &name, mime, &data, max_bytes,
-    ) {
+    let upload_res = match crate::respack_store::for_vault(vault_path).as_deref() {
+        Some(pack) => keyvault_core::attachments::upload_pack(pack, max_bytes, &name, mime, &data),
+        None => keyvault_core::attachments::upload_with_limit(
+            vault_path, key, item_id, &name, mime, &data, max_bytes,
+        ),
+    };
+    match upload_res {
         Ok(meta) => Some(meta),
         Err(e) => {
             app.toast_err(tr("上传失败"), e.to_string());
@@ -440,8 +450,12 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, meta: &AttachmentMeta
         return;
     }
     let vault_path = storage_vault_path(app);
-    match keyvault_core::attachments::delete(&vault_path, meta) {
-        Ok(()) => {
+    match keyvault_core::attachments::delete_pack_and_legacy(
+        crate::respack_store::for_vault(&vault_path).as_deref(),
+        &vault_path,
+        std::slice::from_ref(meta),
+    ) {
+        Ok(_) => {
             let msg = if is_en() { format!("Ciphertext file for {} removed", meta.name) } else { format!("{} 的密文文件已移除", meta.name) };
             app.toast_ok(tr("附件已删除"), msg);
         }

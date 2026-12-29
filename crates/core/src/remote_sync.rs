@@ -570,6 +570,10 @@ fn merge_vaults_inner(local: &mut Vault, remote: &Vault, base_hashes: &BTreeMap<
     let prev_pks = local.passkeys.len();
     local.passkeys.retain(|p| !local.sync_state.deleted_passkey_ids.contains(&p.id));
     extras_changed |= local.passkeys.len() != prev_pks;
+    if local.resource_key.is_none() && remote.resource_key.is_some() {
+        local.resource_key = remote.resource_key.clone();
+        extras_changed = true;
+    }
     for cred in &remote.passkeys {
         if local.sync_state.deleted_passkey_ids.contains(&cred.id) {
             continue;
@@ -725,6 +729,9 @@ pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyn
         let counts = count_item_diff(&local_vault, &remote_vault);
         remote_vault.sync_state.account_prefs = local_vault.sync_state.account_prefs;
         remote_vault.sync_state.remote_sync = local_vault.sync_state.remote_sync;
+        if remote_vault.resource_key.is_none() && local_vault.resource_key.is_some() {
+            remote_vault.resource_key = local_vault.resource_key.clone();
+        }
         finish_cfg(&mut updated_config, remote_etag, remote_sha.clone(), remote_sha, now, snapshot_item_hashes(&remote_vault));
         return Ok(make_report(SyncDirection::Downloaded, counts, Vec::new(), Some(remote_vault), false, updated_config));
     }

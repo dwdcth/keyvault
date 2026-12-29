@@ -65,10 +65,12 @@ pub struct KdbxImport {
 ///
 /// 导入侧不提供（`None`）时附件不迁移（密文无法落盘），条目照常导入。
 pub struct AttachmentSink<'a> {
-    /// 保险库文件路径（附件目录 = `<vault>.kvlt.attachments`）。
+    /// 保险库文件路径（旧目录回退 = `<vault>.kvlt.attachments`）。
     pub vault_path: &'a Path,
     /// 附件封存密钥（`crypto::derive_key` 派生）。
     pub key: &'a [u8; 32],
+    /// 可选 `.kvres` 资源库（提供时优先直接写入 `/attachments/<id>`）。
+    pub pack: Option<&'a crate::respack::ResPack>,
 }
 
 /// 导入 `.kdbx` 文件（冻结契约签名）：`(账户标签 = 文件名主干, 条目列表)`。
@@ -407,14 +409,24 @@ fn migrate_attachments(
     let mut metas = Vec::new();
     for (name, attachment) in entry.attachments_named() {
         // 失败（超 16 MiB 上限等）跳过单个附件。
-        if let Ok(meta) = crate::attachments::upload(
-            sink.vault_path,
-            sink.key,
-            &item_id,
-            name,
-            guess_mime(name),
-            attachment.get(),
-        ) {
+        let res = match sink.pack {
+            Some(pack) => crate::attachments::upload_pack(
+                pack,
+                crate::attachments::max_attachment_bytes(crate::attachments::DEFAULT_MAX_ATTACHMENT_MIB),
+                name,
+                guess_mime(name),
+                attachment.get(),
+            ),
+            None => crate::attachments::upload(
+                sink.vault_path,
+                sink.key,
+                &item_id,
+                name,
+                guess_mime(name),
+                attachment.get(),
+            ),
+        };
+        if let Ok(meta) = res {
             metas.push(meta);
         }
     }

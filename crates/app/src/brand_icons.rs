@@ -246,6 +246,11 @@ pub fn read_custom_icon_bytes(vault_path: &Path, icon_id: &str) -> Option<Vec<u8
     }
     let normalized = id.strip_prefix("sha256:").unwrap_or(id);
     if is_safe_sha256(normalized) {
+        if let Some(bytes) = crate::respack_store::read_custom_icon(vault_path, normalized)
+            && bytes.len() <= MAX_CUSTOM_ICON_BYTES
+        {
+            return Some(bytes);
+        }
         let path = custom_icons_dir(vault_path).join(format!("{normalized}.png"));
         let meta = fs::metadata(&path).ok()?;
         if !meta.is_file() || meta.len() as usize > MAX_CUSTOM_ICON_BYTES {
@@ -254,6 +259,11 @@ pub fn read_custom_icon_bytes(vault_path: &Path, icon_id: &str) -> Option<Vec<u8
         return fs::read(&path).ok();
     }
     if uuid::Uuid::parse_str(id).is_ok() {
+        if let Some(bytes) = crate::respack_store::read_custom_icon(vault_path, id)
+            && bytes.len() <= MAX_CUSTOM_ICON_BYTES
+        {
+            return Some(bytes);
+        }
         return keyvault_core::kdbx::IconSource::for_vault(vault_path).read(id);
     }
     None
@@ -275,7 +285,11 @@ pub fn import_custom_icon(vault_path: &Path, src_path: &Path) -> Result<String, 
         .ok_or_else(|| "PNG 编码失败".to_owned())?;
     let sha = hex::encode(Sha256::digest(&png_bytes));
     let dir = custom_icons_dir(vault_path);
-    write_private_icon(&dir, &sha, &png_bytes).map_err(|e| format!("保存图标失败：{e}"))?;
+    match crate::respack_store::write_custom_icon(vault_path, &sha, &png_bytes) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(format!("保存图标失败：{e}")),
+        None => write_private_icon(&dir, &sha, &png_bytes).map_err(|e| format!("保存图标失败：{e}"))?,
+    }
     // 失效可能存在的同键缓存负结果。
     let mut cache = CUSTOM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.map.remove(&(dir, sha.clone()));

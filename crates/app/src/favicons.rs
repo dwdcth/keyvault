@@ -90,6 +90,9 @@ impl Drop for WorkerGuard {
 /// 图标缓存版本（供列表行缓存 `VaultRowsCache` 失效）。
 pub fn epoch() -> u64 { EPOCH.load(Ordering::Acquire) }
 
+/// 外部状态变更（如旧目录图标自动迁移至 `.kvres`）后递增缓存代次触发重绘。
+pub fn bump_epoch() { EPOCH.fetch_add(1, Ordering::Release); }
+
 /// 切换联网抓取总开关；关闭时立即清空待抓队列并递增代次中止在途任务。
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
@@ -120,7 +123,7 @@ pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Arc<Bi
             Some(CacheSlot::Pending(_)) | Some(CacheSlot::Missing(_)) | None => state.clear_gen,
         }
     };
-    if let Some(bmp) = default_cache_dir().as_deref().and_then(|d| read_cached(d, &host, DISK_TTL)) {
+    if let Some(bmp) = read_cached_any(default_cache_dir().as_deref(), &host, DISK_TTL) {
         let arc = Arc::new(bmp);
         let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         if state.clear_gen == start_gen {
@@ -169,7 +172,9 @@ pub fn clear_cache() {
         state.queue.clear();
         state.queued_set.clear();
     }
-    if let Some(dir) = default_cache_dir() {
+    if !crate::respack_store::clear_favicons()
+        && let Some(dir) = default_cache_dir()
+    {
         clear_dir(&dir);
     }
     EPOCH.fetch_add(1, Ordering::Release);
@@ -405,12 +410,12 @@ fn worker_loop(waker: Waker) {
             continue;
         }
         let dir = default_cache_dir();
-        let outcome = match dir.as_deref().and_then(|d| read_cached(d, &host, DISK_TTL)) {
+        let outcome = match read_cached_any(dir.as_deref(), &host, DISK_TTL) {
             Some(bmp) => Some(bmp),
             None => match fetch_host_favicon(start_gen, &host) {
                 Some((png_bytes, bmp)) => {
-                    if is_live(start_gen) && let Some(d) = dir.as_deref() {
-                        let _ = write_cached(d, &host, &png_bytes);
+                    if is_live(start_gen) {
+                        write_cached_any(dir.as_deref(), &host, &png_bytes);
                     }
                     Some(bmp)
                 }
@@ -552,6 +557,29 @@ fn default_cache_dir() -> Option<PathBuf> {
 
 fn cache_path(dir: &Path, host: &str) -> PathBuf {
     dir.join(format!("{}.png", hex::encode(Sha256::digest(host.as_bytes()))))
+}
+
+pub(super) fn read_cached_any(dir: Option<&Path>, host: &str, ttl: Duration) -> Option<Bitmap> {
+    if let Some(opt_bytes) = crate::respack_store::read_favicon(host, ttl) {
+        let bytes = opt_bytes?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_BODY_BYTES || validate_png_ihdr(&bytes).is_none() {
+            return None;
+        }
+        return Bitmap::from_png(&bytes).ok();
+    }
+    dir.and_then(|d| read_cached(d, host, ttl))
+}
+
+pub(super) fn write_cached_any(dir: Option<&Path>, host: &str, png_bytes: &[u8]) {
+    if png_bytes.is_empty() || png_bytes.len() as u64 > MAX_BODY_BYTES || validate_png_ihdr(png_bytes).is_none() {
+        return;
+    }
+    if crate::respack_store::write_favicon(host, png_bytes).is_some() {
+        return;
+    }
+    if let Some(d) = dir {
+        let _ = write_cached(d, host, png_bytes);
+    }
 }
 
 fn read_cached(dir: &Path, host: &str, ttl: Duration) -> Option<Bitmap> {

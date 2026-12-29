@@ -366,9 +366,14 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
     let max_bytes = keyvault_core::attachments::max_attachment_bytes(
         u64::from(app.cfg.attachment_max_mb.max(1)),
     );
-    let meta = match keyvault_core::attachments::upload_with_limit(
-        &vault_path, &key, &item_id, &name, mime, &data, max_bytes,
-    ) {
+    let pack = crate::respack_store::for_vault(&vault_path);
+    let upload_res = match pack.as_deref() {
+        Some(p) => keyvault_core::attachments::upload_pack(p, max_bytes, &name, mime, &data),
+        None => keyvault_core::attachments::upload_with_limit(
+            &vault_path, &key, &item_id, &name, mime, &data, max_bytes,
+        ),
+    };
+    let meta = match upload_res {
         Ok(m) => m,
         Err(e) => {
             app.toast_err(tr("上传失败"), e.to_string());
@@ -391,7 +396,11 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
                 item.attachments.retain(|a| a.id != meta.id);
             }
             let vault_path = storage_vault_path(app);
-            let _ = keyvault_core::attachments::delete(&vault_path, &meta);
+            let _ = keyvault_core::attachments::delete_pack_and_legacy(
+                crate::respack_store::for_vault(&vault_path).as_deref(),
+                &vault_path,
+                std::slice::from_ref(&meta),
+            );
             app.toast_err(
                 tr("上传已回滚"),
                 if is_en() { format!("Failed to save vault: {e}") } else { format!("保存保险库失败：{e}") },
@@ -420,7 +429,12 @@ fn handle_save_chosen(
         app.toast_err(tr("导出失败"), tr("附件不存在（可能已被删除）"));
         return;
     };
-    let data = match keyvault_core::attachments::read(&vault_path, &key, &meta) {
+    let data = match keyvault_core::attachments::read_pack_or_legacy(
+        crate::respack_store::for_vault(&vault_path).as_deref(),
+        &vault_path,
+        &key,
+        &meta,
+    ) {
         Ok(d) => d,
         Err(e) => {
             app.toast_err(tr("导出失败"), e.to_string());
@@ -484,7 +498,12 @@ fn toggle_preview(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) {
         app.toast_err(tr("预览失败"), tr("附件密钥不可用（缺少主密码或保险库文件）"));
         return;
     };
-    match keyvault_core::attachments::read(&vault_path, &key, &meta) {
+    match keyvault_core::attachments::read_pack_or_legacy(
+        crate::respack_store::for_vault(&vault_path).as_deref(),
+        &vault_path,
+        &key,
+        &meta,
+    ) {
         Ok(mut data) => {
             let content = preview::build_preview(&meta.name, &meta.mime, &data);
             data.zeroize();
@@ -547,8 +566,12 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
             *slot = None;
         }
     }
-    match keyvault_core::attachments::delete(&vault_path, &meta) {
-        Ok(()) => app.toast_ok(
+    match keyvault_core::attachments::delete_pack_and_legacy(
+        crate::respack_store::for_vault(&vault_path).as_deref(),
+        &vault_path,
+        std::slice::from_ref(&meta),
+    ) {
+        Ok(_) => app.toast_ok(
             tr("附件已删除"),
             if is_en() {
                 format!("Encrypted file for {} removed", meta.name)

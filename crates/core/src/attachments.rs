@@ -187,6 +187,105 @@ pub fn delete(vault_path: &Path, meta: &AttachmentMeta) -> Result<(), CoreError>
     }
 }
 
+/// 附件在 `.kvres` 资源库中的虚拟路径（`/attachments/<id>`，复用安全基名校验）。
+pub fn attachment_vpath(id: &str) -> Result<String, CoreError> {
+    let name = validate_id(id)?;
+    Ok(format!("{}{name}", crate::respack::NS_ATTACHMENTS))
+}
+
+/// 上传附件至 `.kvres` 资源库（强制大小上限；不创建 `.kvlt.attachments/` 目录）。
+pub fn upload_pack(
+    pack: &crate::respack::ResPack,
+    max_bytes: u64,
+    name: &str,
+    mime: &str,
+    data: &[u8],
+) -> Result<AttachmentMeta, CoreError> {
+    if data.len() as u64 > max_bytes {
+        return Err(CoreError::Format(format!(
+            "附件超过大小上限：{} 字节 > {} 字节（上限 {} MiB）",
+            data.len(),
+            max_bytes,
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    let id = Vault::new_uuid();
+    let vpath = attachment_vpath(&id)?;
+    pack.put(&vpath, data)?;
+    Ok(AttachmentMeta {
+        id,
+        name: name.to_owned(),
+        mime: mime.to_owned(),
+        size_bytes: data.len() as u64,
+    })
+}
+
+/// 读取附件明文：优先查 `.kvres` 资源库，缺失时回退旧 `.kvlt.attachments/` 目录。
+pub fn read_pack_or_legacy(
+    pack: Option<&crate::respack::ResPack>,
+    vault_path: &Path,
+    key: &[u8; 32],
+    meta: &AttachmentMeta,
+) -> Result<Vec<u8>, CoreError> {
+    if let Some(pack) = pack {
+        let vpath = attachment_vpath(&meta.id)?;
+        if let Some(plain) = pack.get(&vpath)? {
+            if plain.len() as u64 != meta.size_bytes {
+                return Err(CoreError::Format(format!(
+                    "附件大小不一致：元数据 {} 字节，实际 {} 字节",
+                    meta.size_bytes,
+                    plain.len()
+                )));
+            }
+            return Ok(plain);
+        }
+    }
+    read(vault_path, key, meta)
+}
+
+/// 同时从 `.kvres` 资源库（立即原子压缩物理抹除）与旧目录清理指定附件。
+pub fn delete_pack_and_legacy(
+    pack: Option<&crate::respack::ResPack>,
+    vault_path: &Path,
+    metas: &[AttachmentMeta],
+) -> Result<usize, CoreError> {
+    let mut removed = 0usize;
+    if let Some(pack) = pack && !metas.is_empty() {
+        let vpaths: Vec<String> = metas
+            .iter()
+            .filter_map(|m| attachment_vpath(&m.id).ok())
+            .collect();
+        let refs: Vec<&str> = vpaths.iter().map(String::as_str).collect();
+        if !refs.is_empty() {
+            removed += pack.delete_and_compact(&refs)?;
+        }
+    }
+    removed += delete_many(vault_path, metas);
+    Ok(removed)
+}
+
+/// 清理 `.kvres` 资源库中不再被任何条目引用的孤儿附件并立即压缩回收。
+pub fn prune_pack_orphans(pack: &crate::respack::ResPack, vault: &Vault) -> Result<usize, CoreError> {
+    let live: std::collections::HashSet<&str> = vault
+        .items
+        .iter()
+        .flat_map(|item| item.attachments.iter().map(|att| att.id.as_str()))
+        .collect();
+    let orphans: Vec<String> = pack
+        .list_prefix(crate::respack::NS_ATTACHMENTS)
+        .into_iter()
+        .filter(|vp| {
+            vp.strip_prefix(crate::respack::NS_ATTACHMENTS)
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok() && !live.contains(id))
+        })
+        .collect();
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    let refs: Vec<&str> = orphans.iter().map(String::as_str).collect();
+    pack.delete_and_compact(&refs)
+}
+
 /// 尽力批量删除附件密文文件，返回成功（含幂等不存在）的条数。
 pub fn delete_many(vault_path: &Path, metas: &[AttachmentMeta]) -> usize {
     let mut removed = 0usize;

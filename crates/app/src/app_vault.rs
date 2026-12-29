@@ -88,12 +88,25 @@ impl KeyVaultApp {
     /// 解锁成功后的状态安装（同步与异步共用）。
     pub(crate) fn finish_unlocked(&mut self, data: UnlockedVaultData) {
         self.unlock_busy = false;
+        let master_arr = *data.master_key.as_array();
         self.cached_master_key = Some(data.master_key);
         self.vault_file = Some(data.vault_file);
         self.vault = Some(data.vault);
         self.vault_rev += 1;
         self.master_password = Some(data.master_password);
         self.locked = false;
+        if let (Some(vault), Some(vf), Some(mk)) =
+            (self.vault.as_mut(), self.vault_file.as_ref(), self.cached_master_key.as_ref())
+        {
+            crate::respack_store::activate_for_vault(
+                &self.vault_path,
+                self.lock_epoch,
+                vault,
+                &master_arr,
+                true,
+                |v| vf.relock_with_key(v, mk),
+            );
+        }
         let vp = self.vault_path.clone();
         self.cfg.record_recent_vault(&vp);
         self.save_cfg();
@@ -115,9 +128,20 @@ impl KeyVaultApp {
             updated_at: chrono::Utc::now(),
             last_sync_at: None,
         });
+        let _ = vault.ensure_resource_key();
         let mut file = store::create(&self.vault_path, password, &vault)?;
-        self.cached_master_key =
-            keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+        let derived = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+        if let Some(ref mk) = derived {
+            crate::respack_store::activate_for_vault(
+                &self.vault_path,
+                self.lock_epoch,
+                &mut vault,
+                mk.as_array(),
+                true,
+                |v| file.relock_with_key(v, mk),
+            );
+        }
+        self.cached_master_key = derived;
         file.drop_ciphertext();
         self.vault_file = Some(file);
         self.vault = Some(vault);
@@ -134,11 +158,22 @@ impl KeyVaultApp {
 
     /// 载入演示数据（用户点击触发 / 离屏验收）。
     pub fn seed_demo(&mut self) {
-        let vault = crate::demo::demo_vault();
+        let mut vault = crate::demo::demo_vault();
+        let _ = vault.ensure_resource_key();
         let password = crate::demo::DEMO_PASSWORD;
         if let Ok(mut file) = store::create(&self.vault_path, password, &vault) {
-            self.cached_master_key =
-                keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+            let derived = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
+            if let Some(ref mk) = derived {
+                crate::respack_store::activate_for_vault(
+                    &self.vault_path,
+                    self.lock_epoch,
+                    &mut vault,
+                    mk.as_array(),
+                    true,
+                    |v| file.relock_with_key(v, mk),
+                );
+            }
+            self.cached_master_key = derived;
             file.drop_ciphertext();
             self.vault_file = Some(file);
             self.vault = Some(vault);

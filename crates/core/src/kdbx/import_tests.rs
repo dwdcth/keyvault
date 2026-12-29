@@ -345,6 +345,7 @@ fn attachments_migrate_into_kvlt_dir() {
     let sink = AttachmentSink {
         vault_path: &vault_path,
         key: &key,
+        pack: None,
     };
 
     let mut database = Database::new();

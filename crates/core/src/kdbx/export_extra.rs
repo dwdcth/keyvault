@@ -30,6 +30,8 @@ pub struct AttachmentSource<'a> {
     pub vault_path: &'a Path,
     /// 附件封存密钥（与库文件同源派生）。
     pub key: &'a [u8; 32],
+    /// 可选 `.kvres` 资源库（提供时优先读取 `/attachments/<id>`）。
+    pub pack: Option<&'a crate::respack::ResPack>,
 }
 
 /// 导出自定义图标查询回调：给定条目，返回其图标原始 PNG 字节（`None` = 不改动）。
@@ -258,7 +260,9 @@ pub(crate) fn apply_attachments(
     let mut changed = false;
     let mut used_names: HashSet<String> = HashSet::new();
     for meta in &item.attachments {
-        let Ok(bytes) = crate::attachments::read(source.vault_path, source.key, meta) else {
+        let Ok(bytes) =
+            crate::attachments::read_pack_or_legacy(source.pack, source.vault_path, source.key, meta)
+        else {
             continue;
         };
         let target_name = unique_attachment_name(&mut used_names, &meta.name);
@@ -411,6 +415,7 @@ mod tests {
         let src = AttachmentSource {
             vault_path: &vault_path,
             key: &key,
+            pack: None,
         };
         let extras = ExportExtras {
             attachments: Some(&src),
@@ -423,6 +428,7 @@ mod tests {
         let sink = crate::kdbx::AttachmentSink {
             vault_path: &restored_vault,
             key: &key,
+            pack: None,
         };
         let imp = import_kdbx_ex(&kdbx_path, Some("pw"), None, Some(&sink)).expect("import");
         assert_eq!(imp.items.len(), 1);

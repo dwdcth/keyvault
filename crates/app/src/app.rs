@@ -682,15 +682,13 @@ impl KeyVaultApp {
             .unwrap_or(self.vault_path.as_path())
     }
 
-    /// 彻底删除落盘后尽力清理对应加密附件及任何孤儿 UUID 附件密文。
+    /// 彻底删除落盘后尽力清理对应加密附件及任何孤儿 UUID 附件密文（同时覆盖 `.kvres` 与旧目录）。
     pub fn cleanup_purged_attachments(&self, metas: &[keyvault_core::model::AttachmentMeta]) {
-        let vp = self.active_vault_path();
-        if !metas.is_empty() {
-            let _ = keyvault_core::attachments::delete_many(vp, metas);
-        }
-        if let Some(vault) = self.vault.as_ref() {
-            let _ = keyvault_core::attachments::prune_orphans(vp, vault);
-        }
+        crate::respack_store::cleanup_purged_attachments(
+            self.active_vault_path(),
+            self.vault.as_ref(),
+            metas,
+        );
     }
 
     /// 删除条目（已删除 → 彻底删除；否则移入回收站）。

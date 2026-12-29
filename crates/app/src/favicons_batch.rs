@@ -228,9 +228,7 @@ fn batch_worker(start_gen: u64, waker: Waker) {
             }
         };
 
-        let cached_bmp = dir
-            .as_deref()
-            .and_then(|d| super::read_cached(d, &host, super::DISK_TTL));
+        let cached_bmp = super::read_cached_any(dir.as_deref(), &host, super::DISK_TTL);
         let (was_cached, fetched_ok) = if let Some(bmp) = cached_bmp {
             let mut cache = super::CACHE.lock().unwrap_or_else(|p| p.into_inner());
             if cache.clear_gen == start_gen {
@@ -241,10 +239,8 @@ fn batch_worker(start_gen: u64, waker: Waker) {
         } else {
             match super::fetch_host_favicon(start_gen, &host) {
                 Some((png_bytes, bmp)) => {
-                    if super::is_live(start_gen)
-                        && let Some(d) = dir.as_deref()
-                    {
-                        let _ = super::write_cached(d, &host, &png_bytes);
+                    if super::is_live(start_gen) {
+                        super::write_cached_any(dir.as_deref(), &host, &png_bytes);
                     }
                     let mut cache = super::CACHE.lock().unwrap_or_else(|p| p.into_inner());
                     if cache.clear_gen == start_gen {

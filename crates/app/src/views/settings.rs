@@ -327,6 +327,57 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             crate::favicons::clear_cache();
             app.toast_ok(tr("已清空图标缓存"), tr("本地 Favicon 缓存已清除"));
         }
+
+        // 单文件资源库（.kvres）状态与手动整理压缩。
+        let mut want_compact = false;
+        if let Some((_path, st)) = crate::respack_store::active_stats() {
+            form_row(ui, tr("资源库 (.kvres)"), |ui| {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        let summary = if is_en() {
+                            format!(
+                                "{} icons · {} custom · {} attachments · {} (dead {})",
+                                st.favicons,
+                                st.custom_icons,
+                                st.attachments,
+                                crate::theme::fmt_bytes(st.file_bytes),
+                                crate::theme::fmt_bytes(st.dead_bytes),
+                            )
+                        } else {
+                            format!(
+                                "网站图标 {} · 自定义图标 {} · 附件 {} · {}（可回收 {}）",
+                                st.favicons,
+                                st.custom_icons,
+                                st.attachments,
+                                crate::theme::fmt_bytes(st.file_bytes),
+                                crate::theme::fmt_bytes(st.dead_bytes),
+                            )
+                        };
+                        ui.text(summary).text_sm().muted().w_fill();
+                        if ui.button(tr("整理压缩资源库")).outline().small().clicked() {
+                            want_compact = true;
+                        }
+                    });
+                    ui.text(tr("网站图标、自定义图标与加密附件统一加密保存在单个 .kvres 文件中（与 .kvlt 密钥解耦）"))
+                        .text_sm()
+                        .muted();
+                });
+            });
+        }
+        if want_compact {
+            match crate::respack_store::compact_active() {
+                Ok(Some(st)) => {
+                    let msg = if is_en() {
+                        format!("Compacted to {} ({} entries)", crate::theme::fmt_bytes(st.file_bytes), st.total_entries)
+                    } else {
+                        format!("已整理为 {}（共 {} 项）", crate::theme::fmt_bytes(st.file_bytes), st.total_entries)
+                    };
+                    app.toast_ok(tr("资源库已压缩"), msg);
+                }
+                Ok(None) => app.toast_err(tr("无法压缩"), tr("请先解锁保险库")),
+                Err(e) => app.toast_err(tr("压缩失败"), e.to_string()),
+            }
+        }
     });
 }
 

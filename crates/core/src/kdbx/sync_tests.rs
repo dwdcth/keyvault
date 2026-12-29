@@ -363,7 +363,7 @@ fn pull_skips_attachment_migration_for_duplicates() {
     let kdbx = dir.path().join("库.kdbx");
     let vault_path = dir.path().join("vault.kvlt");
     let key = [7_u8; 32];
-    let sink = AttachmentSink { vault_path: &vault_path, key: &key };
+    let sink = AttachmentSink { vault_path: &vault_path, key: &key, pack: None };
 
     let mut database = Database::new();
     {

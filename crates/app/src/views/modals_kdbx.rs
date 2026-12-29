@@ -176,7 +176,25 @@ fn persist_and_attach_icons(
         return;
     }
     let Some(vp) = vault_path else { return };
-    let Ok(saved) = IconSink::for_vault(vp).persist(custom_icons) else { return };
+    let saved: Vec<String> = match crate::respack_store::for_vault(vp) {
+        Some(pack) => {
+            let mut out = Vec::new();
+            for (raw_id, bytes) in custom_icons {
+                if !bytes.is_empty()
+                    && bytes.len() <= 2 * 1024 * 1024
+                    && let Ok(canon) = uuid::Uuid::parse_str(raw_id.trim()).map(|u| u.to_string())
+                    && pack.put(&format!("{}{canon}", keyvault_core::respack::NS_CUSTOM_ICONS), bytes).is_ok()
+                {
+                    out.push(canon);
+                }
+            }
+            out
+        }
+        None => match IconSink::for_vault(vp).persist(custom_icons) {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+    };
     let saved_set: std::collections::HashSet<&str> = saved.iter().map(String::as_str).collect();
     for item in items {
         if let Some(raw) = entry_icons.get(&item.id)
@@ -369,6 +387,7 @@ pub fn spawn_initial_import(app: &mut KeyVaultApp, account_id: &str, file_path: 
     let account_id = account_id.to_owned();
     let epoch = app.lock_epoch;
     let mat = attachment_key_material(app);
+    let pack = crate::respack_store::active();
     bus.spawn(move |bus| {
         let result = (|| {
             let (key, vault_path) = match mat {
@@ -379,7 +398,7 @@ pub fn spawn_initial_import(app: &mut KeyVaultApp, account_id: &str, file_path: 
                 None => (None, None),
             };
             let sink = match (key.as_deref(), vault_path.as_ref()) {
-                (Some(k), Some(vp)) => Some(AttachmentSink { vault_path: vp, key: k }),
+                (Some(k), Some(vp)) => Some(AttachmentSink { vault_path: vp, key: k, pack: pack.as_deref() }),
                 _ => None,
             };
             let mut imp = kdbx::import_kdbx_ex(
@@ -501,6 +520,7 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let password = draft.password.clone();
                 let keyfile = draft.keyfile.clone();
                 let mat = attachment_key_material(app);
+                let pack = crate::respack_store::active();
                 let vault = app.vault.as_ref().map(|v| Vault {
                     items: v.items.iter().filter(|i| i.account_id == draft.account_id).cloned().collect(),
                     folders: v.folders.clone(),
@@ -520,7 +540,7 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             None => (None, None),
                         };
                         let att_src = match (key.as_deref(), vault_path.as_ref()) {
-                            (Some(k), Some(vp)) => Some(AttachmentSource { vault_path: vp, key: k }),
+                            (Some(k), Some(vp)) => Some(AttachmentSource { vault_path: vp, key: k, pack: pack.as_deref() }),
                             _ => None,
                         };
                         let icon_lookup = |item: &keyvault_core::model::VaultItem| lookup_item_icon(vault_path.as_deref(), item);
@@ -682,6 +702,7 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     ..Default::default()
                 });
                 let mat = attachment_key_material(app);
+                let pack = crate::respack_store::active();
                 close = true;
                 bus.spawn(move |bus| {
                     let _guard = TicketGuard::new(KdbxOp::Sync, ticket);
@@ -695,11 +716,11 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             None => (None, None),
                         };
                         let sink = match (key.as_deref(), vault_path.as_ref()) {
-                            (Some(k), Some(vp)) => Some(AttachmentSink { vault_path: vp, key: k }),
+                            (Some(k), Some(vp)) => Some(AttachmentSink { vault_path: vp, key: k, pack: pack.as_deref() }),
                             _ => None,
                         };
                         let att_src = match (key.as_deref(), vault_path.as_ref()) {
-                            (Some(k), Some(vp)) => Some(AttachmentSource { vault_path: vp, key: k }),
+                            (Some(k), Some(vp)) => Some(AttachmentSource { vault_path: vp, key: k, pack: pack.as_deref() }),
                             _ => None,
                         };
                         let icon_lookup = |item: &keyvault_core::model::VaultItem| lookup_item_icon(vault_path.as_deref(), item);

@@ -284,8 +284,9 @@ fn apply_change_password(
                         app.cached_master_key = Some(key);
                     }
                     // P0-5：主密码已换，旧口令验证过的 reprompt 5 分钟宽限
-                    // 立即失效（推进纪元）。
+                    // 立即失效（推进纪元），同时同步资源库纪元保持 .kvres 打开。
                     app.lock_epoch += 1;
+                    crate::respack_store::sync_epoch(app.lock_epoch);
                     let tips = credential_cleanup_after_change(app);
                     app.toast_ok(tr("主密码已修改"), tips.join(if is_en() { "; " } else { "；" }));
                 }

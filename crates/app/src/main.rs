@@ -28,6 +28,7 @@ mod generator_state;
 mod pass_import;
 pub mod platform;
 mod remote_sync_ui;
+mod respack_store;
 mod sleep_monitor;
 mod keyring_unlock;
 mod pin_unlock;

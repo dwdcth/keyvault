@@ -71,6 +71,7 @@ pub fn export_json(vault: &Vault) -> Result<String, CoreError> {
     let mut sanitized = vault.clone();
     sanitized.sync_state.account_prefs.clear();
     sanitized.sync_state.remote_sync = None;
+    sanitized.resource_key = None;
     let envelope = ExportEnvelope {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
@@ -321,6 +322,7 @@ mod tests {
             sync_state: Default::default(),
             passkeys: Vec::new(),
             gen_history: Vec::new(),
+            resource_key: None,
         }
     }
 

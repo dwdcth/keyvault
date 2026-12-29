@@ -21,7 +21,7 @@
 ### 保险库与加密（`.kvlt`）
 - **文件格式**：`KVLT` v2 文件头（兼容读 v1），Argon2id 派生密钥（档位可调并支持重加密）+ XChaCha20-Poly1305 / AES-256-GCM 整体 AEAD 加密；原子写 + 最多 3 份滚动备份；主密码 `ZeroizeOnDrop` 擦除。
 - **数据模型**：多账户合并视图（Local / Bitwarden / KeePass `.kdbx`）、回收站（软删/恢复/彻底删除）、收藏、归档、文件夹树、标签胶囊、自定义字段（含全部 27 种 Bitwarden `LinkedIdType` 与旧版别名）、密码历史、二次验证（Reprompt）、过期日期、10 类条目类型（登录 / 支付卡 / 身份 / 笔记 / SSH 密钥 / 环境变量 / 银行账户 / 驾照 / 护照 / GPG 密钥）。
-- **附件与图标**：加密附件存放在 `<vault>.attachments/`（UUID 文件名，文本/PNG/BMP/ICO/ZIP/PDF/Hex 预览）；彻底删除条目/账户落盘后自动清理对应附件并回收孤儿 UUID 密文。网站图标优先顺序为：自定义/KDBX 图标 → 本地 `favicons/` SHA-256 PNG 缓存（兼容 Fake-IP 与显式代理，14 天 TTL）→ 32 品牌内置徽章 → 默认图标。
+- **附件与图标（单文件加密资源库 `.kvres`）**：网站 Favicon、自定义/KDBX 图标与加密附件统一加密存放在与主库同级的单个 `<vault>.kvres` 虚拟文件系统文件中（由 `Vault.resource_key` 域分离密钥保护，改主密码无需重写大文件；支持追加写、崩溃回扫恢复与原子压缩；启动时自动无损迁移旧 `.kvlt.attachments/`、`custom_icons/`、`favicons/` 目录）。彻底删除条目/账户落盘后立即原子压缩物理抹除附件密文；网站图标优先顺序为：自定义/KDBX 图标 → `.kvres` 缓存 Favicon（兼容 Fake-IP 与显式代理，14 天 TTL）→ 32 品牌内置徽章 → 默认图标。
 - **本地解锁与安全防护**：PIN 解锁、系统生物识别（Touch ID / Windows Hello）、系统密钥环快捷解锁、休眠/锁屏自动锁定、剪贴板自动清空与保活、防截图（平台能力范围内）、冷启动 `.kvbak`/JSON 备份恢复、500 条脱敏日志缓冲与导出。
 
 ### 多后端同步与互操作
@@ -114,8 +114,7 @@ done
 ./target/release/keyvaultd --version              # 守护服务
 ```
 
-- 保险库：`${XDG_DATA_HOME:-~/.local/share}/keyvault/vault.kvlt`（Windows：`%APPDATA%\keyvault\vault.kvlt`）+ 3 份轮换备份
-- 加密附件：`<vault>.attachments/`；Favicon 缓存：默认保险库同级 `favicons/`（`0700` 目录 / `0600` PNG）；自定义图标：`<vault_dir>/custom_icons/`
+- 保险库与资源库（双文件结构）：`${XDG_DATA_HOME:-~/.local/share}/keyvault/vault.kvlt`（Windows：`%APPDATA%\keyvault\vault.kvlt`）+ 3 份轮换备份，以及同级加密资源库 `vault.kvres`（旧散落目录打开时自动无损迁移）
 - 配置：`${XDG_CONFIG_HOME:-~/.config}/keyvault/config.toml`
 - 守护与 SSH Socket：`$XDG_RUNTIME_DIR/keyvaultd.sock` / `$XDG_RUNTIME_DIR/keyvault-ssh-agent.sock`（`0600`）
 

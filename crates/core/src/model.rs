@@ -586,12 +586,34 @@ pub struct Vault {
     /// 可选加密持久化的生成器历史（Wave C P2-8；默认空且跳过序列化）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gen_history: Vec<GenHistoryEntry>,
+    /// 资源库（`.kvres`）256-bit 对称密钥（64 位小写 hex；随主库整体加密落盘，
+    /// 改主密码或换加密算法时无需重写 `.kvres`；旧库缺省自动补生）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<SecretString>,
 }
 
 impl Vault {
     /// 生成新的 UUID 字符串（条目 / 文件夹 / 账户通用）。
     pub fn new_uuid() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    /// 解析资源库 `.kvres` 的 32 字节对称密钥（缺失或格式非法返回 `None`）。
+    pub fn resource_key_bytes(&self) -> Option<[u8; 32]> {
+        let raw = self.resource_key.as_ref()?.as_str().trim();
+        let bytes = hex::decode(raw).ok()?;
+        bytes.try_into().ok()
+    }
+
+    /// 返回既有资源库密钥；缺失或无效时随机生成并写入 `self.resource_key`，
+    /// 返回 `(key, newly_created)`。
+    pub fn ensure_resource_key(&mut self) -> ([u8; 32], bool) {
+        if let Some(key) = self.resource_key_bytes() {
+            return (key, false);
+        }
+        let key = crate::crypto::random_key();
+        self.resource_key = Some(SecretString::new(hex::encode(key)));
+        (key, true)
     }
 
     /// 按 ID 查找条目。

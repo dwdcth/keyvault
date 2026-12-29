@@ -223,6 +223,7 @@ impl KeyVaultApp {
         crate::views::modals_auth_request::clear_on_lock();
         crate::favicons::clear_on_lock();
         crate::brand_icons::clear_on_lock();
+        crate::respack_store::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();
         crate::remote_sync_ui::clear_on_lock();
         // Wave10 审查修复：reprompt 门 / 2FA 待决 / 体检 busy / relay 在途。

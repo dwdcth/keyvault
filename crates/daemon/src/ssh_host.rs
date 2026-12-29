@@ -137,6 +137,7 @@ mod tests {
             sync_state: Default::default(),
             passkeys: Vec::new(),
             gen_history: Vec::new(),
+            resource_key: None,
         }
     }
 

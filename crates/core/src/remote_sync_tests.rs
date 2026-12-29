@@ -49,6 +49,7 @@ fn make_vault(items: Vec<VaultItem>) -> Vault {
         }],
         folders: vec![Folder { id: "f-1".into(), name: "工作".into(), parent_id: None }],
         items, sends: vec![], sync_state: Default::default(), passkeys: vec![], gen_history: vec![],
+        resource_key: None,
     }
 }
 

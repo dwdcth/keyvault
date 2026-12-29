@@ -261,6 +261,13 @@ pub fn random_salt() -> [u8; SALT_LEN] {
     salt
 }
 
+/// 生成 32 字节随机对称密钥（如资源库 `.kvres` 独立主密钥）。
+pub fn random_key() -> [u8; KEY_LEN] {
+    let mut key = [0u8; KEY_LEN];
+    rand::rng().fill(&mut key);
+    key
+}
+
 /// 常量时间字节比较（防时序侧信道，长度不等直接返回 false）。
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     constant_time_eq::constant_time_eq(a, b)
