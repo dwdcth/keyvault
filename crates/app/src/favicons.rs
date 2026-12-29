@@ -17,6 +17,10 @@ use cpui::{Bitmap, Waker};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
+#[path = "favicons_batch.rs"]
+mod batch;
+pub use batch::{batch_progress, cancel_batch, collect_vault_hosts, start_batch, take_batch_finished};
+
 const MAX_BODY_BYTES: u64 = 128 * 1024;
 const MAX_IMAGE_DIM: u32 = 512;
 const MAX_ICO_PREFERRED_DIM: u32 = 256;
@@ -150,6 +154,7 @@ pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Arc<Bi
 
 /// 清空内存缓存、待抓队列与磁盘缓存目录，并递增 [`epoch`]。
 pub fn clear_cache() {
+    batch::cancel_batch();
     {
         let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         state.clear_gen = state.clear_gen.wrapping_add(1);
@@ -166,6 +171,7 @@ pub fn clear_cache() {
 
 /// 锁定时释放内存 `Ready` 位图并中止待抓队列（保留磁盘缓存与 `Missing` 退避）。
 pub fn clear_on_lock() {
+    batch::cancel_batch();
     let dropped_any = {
         let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         state.clear_gen = state.clear_gen.wrapping_add(1);
@@ -370,16 +376,29 @@ fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::bloc
 }
 
 fn fetch_host_favicon(start_gen: u64, host: &str) -> Option<(Vec<u8>, Bitmap)> {
+    fetch_domain_candidates(start_gen, host)
+        .or_else(|| batch::parent_domain_of(host).and_then(|apex| fetch_domain_candidates(start_gen, &apex)))
+}
+
+fn fetch_domain_candidates(start_gen: u64, domain: &str) -> Option<(Vec<u8>, Bitmap)> {
     let candidates = [
-        format!("https://{host}/favicon.ico"),
-        format!("https://{host}/apple-touch-icon.png"),
-        format!("https://{host}/favicon.png"),
+        format!("https://{domain}/favicon.ico"),
+        format!("https://{domain}/apple-touch-icon.png"),
+        format!("https://{domain}/favicon.png"),
     ];
     for candidate in &candidates {
         if !is_live(start_gen) {
             return None;
         }
         if let Some(decoded) = fetch_and_decode_from_url(start_gen, candidate) {
+            return Some(decoded);
+        }
+    }
+    for link_url in batch::discover_html_icon_urls(start_gen, domain) {
+        if !is_live(start_gen) {
+            return None;
+        }
+        if let Some(decoded) = fetch_and_decode_from_url(start_gen, &link_url) {
             return Some(decoded);
         }
     }
@@ -480,7 +499,7 @@ fn decode_favicon_bytes(bytes: &[u8]) -> Option<(Vec<u8>, Bitmap)> {
     let png = if bytes.starts_with(PNG_SIG) {
         bytes.to_vec()
     } else if bytes.starts_with(ICO_SIG) {
-        extract_png_from_ico(bytes)?
+        extract_png_from_ico(bytes).or_else(|| batch::extract_bmp_ico_as_png(bytes))?
     } else {
         return None;
     };

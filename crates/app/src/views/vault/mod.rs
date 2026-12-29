@@ -367,19 +367,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
             });
         }
-    } else if app.vault_selected.is_some() && ui.available_width() >= 1100.0 {
-        // 宽屏（≥1100px）主从横向分栏：表格与分页栏在左、详情在右固定栏。
+    } else {
+        // 统一父级层级（始终在 row -> column 内），避免首次点击选中切入宽屏分栏时 ui.table Id 变化导致双击失效。
+        let split_open = app.vault_selected.is_some() && ui.available_width() >= 1100.0;
         ui.row().w_fill().gap(14).children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
-                item_table(app, ui, page_rows, row_h, true, &mut bulk_sel);
+                item_table(app, ui, page_rows, row_h, split_open, &mut bulk_sel);
                 jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
             });
-            ui.column().w(430).children(|ui| detail::render(app, ui, &mut detail_jump));
+            if split_open {
+                ui.column().w(430).children(|ui| detail::render(app, ui, &mut detail_jump));
+            }
         });
-    } else {
-        item_table(app, ui, page_rows, row_h, false, &mut bulk_sel);
-        jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
-        if app.vault_selected.is_some() {
+        if !split_open && app.vault_selected.is_some() {
             detail::render(app, ui, &mut detail_jump);
         }
     }
@@ -431,45 +431,45 @@ fn item_table(
     let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 340.0);
 
     let selected_id = app.vault_selected.clone();
+    let mut row_selected = selected_id
+        .as_deref()
+        .and_then(|sel| rows.iter().position(|r| r.id == sel));
+    let row_selected_before = row_selected;
     let accent = ui.theme().accent;
     let selected_set: std::collections::HashSet<&str> = bulk_sel.iter().map(String::as_str).collect();
     let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(r.id.as_str())).collect();
     let mut pending_action: Option<RowAction> = None;
-    let _ = ui.table(cols, rows.len()).h(table_h).show(|row, idx| {
-        let r = &rows[idx];
-        let is_selected = selected_id.as_deref() == Some(r.id.as_str());
-        if r.deleted { row.tooltip("回收站条目 · 可快捷恢复"); }
-        row.cell(|ui| {
-            if bulk::checkbox(ui, &r.id, checked[idx]) != checked[idx] {
-                pending_action = Some(RowAction::ToggleBulk(r.id.clone()));
-            }
-        });
-        row.cell(|ui| {
-            ui.key(("row_sel", r.id.as_str()), |ui| {
-                let mut st = Style::row().w_fill().gap(7).items_center().px(4).py(2).rounded(4);
-                if is_selected { st = st.bg(accent.alpha(0.10)); }
-                let (_, resp) = ui.container(st).children_with_response(|ui| {
-                    if is_selected {
-                        ui.container(Style::row().w(3).h(14).rounded(999).bg(accent)).children(|_| {});
-                    }
-                    if let Some(bmp) = &r.favicon {
-                        ui.image(bmp.as_ref()).size(16, 16);
-                    } else {
-                        ui.icon(r.icon).size(14).text_color(r.icon_color);
-                    }
-                    let txt = ui.text(r.name.as_str()).text_sm().truncate().w_fill();
-                    if is_selected { let _ = txt.font_semibold(); }
-                });
-                if resp.double_clicked() {
-                    pending_action = Some(RowAction::Edit {
-                        id: r.id.clone(),
-                        reprompt: r.reprompt,
-                    });
-                } else if resp.clicked() {
-                    pending_action = Some(RowAction::Select(r.id.clone()));
+    let table = ui
+        .table(cols, rows.len())
+        .h(table_h)
+        .row_height(row_h)
+        .selected(&mut row_selected)
+        .show(|row, idx| {
+            let r = &rows[idx];
+            let is_selected = selected_id.as_deref() == Some(r.id.as_str());
+            if r.deleted { row.tooltip("回收站条目 · 可快捷恢复"); }
+            row.cell(|ui| {
+                if bulk::checkbox(ui, &r.id, checked[idx]) != checked[idx] {
+                    pending_action = Some(RowAction::ToggleBulk(r.id.clone()));
                 }
             });
-        });
+            // 可激活表格行内严禁使用 children_with_response / .selectable()，交由 Kind::Row 统一命中悬停、选中与双击/Enter。
+            row.cell(|ui| {
+                ui.key(("row_sel", r.id.as_str()), |ui| {
+                    ui.row().w_fill().gap(7).items_center().children(|ui| {
+                        if is_selected {
+                            ui.container(Style::row().w(3).h(14).rounded(999).bg(accent)).children(|_| {});
+                        }
+                        if let Some(bmp) = &r.favicon {
+                            ui.image(bmp.as_ref()).size(16, 16);
+                        } else {
+                            ui.icon(r.icon).size(14).text_color(r.icon_color);
+                        }
+                        let txt = ui.text(r.name.as_str()).text_sm().truncate().w_fill();
+                        if is_selected { let _ = txt.font_semibold(); }
+                    });
+                });
+            });
         if !split_open {
             row.text(r.kind_label).text_sm().muted();
         }
@@ -497,72 +497,24 @@ fn item_table(
         row.cell(|ui| {
             ui.row().gap(2).items_center().justify_center().children(|ui| {
                 ui.key(("row_edit", r.id.as_str()), |ui| {
-                    if ui
-                        .button("")
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .icon(IconName::Edit)
-                        .tooltip("编辑条目")
-                        .clicked()
-                    {
-                        pending_action = Some(RowAction::Edit {
-                            id: r.id.clone(),
-                            reprompt: r.reprompt,
-                        });
+                    if ui.button("").ghost().small().icon_only().icon(IconName::Edit).tooltip("编辑条目").clicked() {
+                        pending_action = Some(RowAction::Edit { id: r.id.clone(), reprompt: r.reprompt });
                     }
                 });
                 ui.key(("row_cp_user", r.id.as_str()), |ui| {
-                    if ui
-                        .button("")
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .icon(IconName::User)
-                        .tooltip("复制用户名")
-                        .disabled(!r.has_username)
-                        .clicked()
-                    {
+                    if ui.button("").ghost().small().icon_only().icon(IconName::User).tooltip("复制用户名").disabled(!r.has_username).clicked() {
                         pending_action = Some(RowAction::CopyUsername(r.id.clone()));
                     }
                 });
                 ui.key(("row_cp_pw", r.id.as_str()), |ui| {
-                    if ui
-                        .button("")
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .icon(IconName::Key)
-                        .tooltip("复制密码")
-                        .disabled(!r.has_password)
-                        .clicked()
-                    {
-                        pending_action = Some(RowAction::CopyPassword {
-                            id: r.id.clone(),
-                            reprompt: r.reprompt,
-                        });
+                    if ui.button("").ghost().small().icon_only().icon(IconName::Key).tooltip("复制密码").disabled(!r.has_password).clicked() {
+                        pending_action = Some(RowAction::CopyPassword { id: r.id.clone(), reprompt: r.reprompt });
                     }
                 });
                 ui.key(("row_del", r.id.as_str()), |ui| {
-                    let (icon, tip) = if r.deleted {
-                        (IconName::Refresh, "恢复条目")
-                    } else {
-                        (IconName::Trash, "移入回收站")
-                    };
-                    if ui
-                        .button("")
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .icon(icon)
-                        .tooltip(tip)
-                        .clicked()
-                    {
-                        pending_action = Some(if r.deleted {
-                            RowAction::Restore(r.id.clone())
-                        } else {
-                            RowAction::Trash(r.id.clone())
-                        });
+                    let (icon, tip) = if r.deleted { (IconName::Refresh, "恢复条目") } else { (IconName::Trash, "移入回收站") };
+                    if ui.button("").ghost().small().icon_only().icon(icon).tooltip(tip).clicked() {
+                        pending_action = Some(if r.deleted { RowAction::Restore(r.id.clone()) } else { RowAction::Trash(r.id.clone()) });
                     }
                 });
             });
@@ -570,6 +522,26 @@ fn item_table(
     });
     if let Some(action) = pending_action {
         row_actions::dispatch(app, ui, action, bulk_sel);
+    } else if let Some(idx) = table.activated()
+        && let Some(r) = rows.get(idx)
+    {
+        if app.vault_selected.as_deref() != Some(r.id.as_str()) {
+            app.vault_selected = Some(r.id.clone());
+            app.vault_reveal_pw = false;
+        }
+        if !r.deleted {
+            row_actions::dispatch(
+                app,
+                ui,
+                RowAction::Edit { id: r.id.clone(), reprompt: r.reprompt },
+                bulk_sel,
+            );
+        }
+    } else if row_selected != row_selected_before
+        && let Some(idx) = row_selected
+        && let Some(r) = rows.get(idx)
+    {
+        row_actions::dispatch(app, ui, RowAction::Select(r.id.clone()), bulk_sel);
     }
 }
 

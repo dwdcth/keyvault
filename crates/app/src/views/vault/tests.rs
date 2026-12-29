@@ -102,3 +102,155 @@ fn pickers_filter_totp_and_passkey_only() {
             .all(|id| item_has_passkey(vault, by_id[id.as_str()]))
     );
 }
+
+// ===== 离屏 Offscreen 整行选中 / 双击打开回归测试 =====
+
+struct TableHarness {
+    app: KeyVaultApp,
+    rows: Vec<RowView>,
+    row_h: f32,
+    bulk_sel: Vec<String>,
+}
+
+impl cpui::App for TableHarness {
+    fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+        item_table(
+            &mut self.app,
+            ui,
+            &self.rows,
+            self.row_h,
+            false,
+            &mut self.bulk_sel,
+        );
+    }
+}
+
+fn make_table_harness(deleted_row0: bool, reprompt_row1: bool) -> (cpui::Offscreen, cpui::Context, TableHarness) {
+    let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+    app.vault_selected = None;
+    app.modal_edit_open = false;
+    let theme = crate::theme::build_theme(false, app.set_accent, false);
+    let row_h = theme.row_height;
+    let items: Vec<(String, String, String)> = {
+        let vault = app.vault.as_mut().expect("demo vault");
+        vault.items[0].deleted = deleted_row0;
+        vault.items[1].reprompt = reprompt_row1;
+        vault.items[1].deleted = false;
+        vault.items[..2]
+            .iter()
+            .map(|it| (it.id.clone(), it.name.clone(), it.username.clone()))
+            .collect()
+    };
+    let rows = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, name, username))| RowView {
+            id,
+            name,
+            icon: IconName::Key,
+            icon_color: theme.muted_foreground,
+            favicon: None,
+            kind_label: "登录",
+            username: if username.is_empty() { "—".to_owned() } else { username },
+            url: "https://example.com".to_owned(),
+            has_username: true,
+            has_password: true,
+            favorite: false,
+            reprompt: i == 1 && reprompt_row1,
+            star_color: theme.muted_foreground,
+            updated: "刚刚".to_owned(),
+            deleted: i == 0 && deleted_row0,
+        })
+        .collect();
+    let target = cpui::Offscreen::new(1000.0, 400.0, 1.0).expect("offscreen");
+    let ctx = cpui::Context::new(theme);
+    let harness = TableHarness {
+        app,
+        rows,
+        row_h,
+        bulk_sel: Vec::new(),
+    };
+    (target, ctx, harness)
+}
+
+fn send_click(target: &mut cpui::Offscreen, ctx: &mut cpui::Context, h: &mut TableHarness, x: f32, y: f32) {
+    // 悬停帧 → 按下帧 → 抬起帧。
+    ctx.input = cpui::Input::default();
+    ctx.input.pointer = Some((x, y));
+    let _ = ctx.frame(target, h);
+
+    ctx.input = cpui::Input::default();
+    ctx.input.pointer = Some((x, y));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    let _ = ctx.frame(target, h);
+
+    ctx.input = cpui::Input::default();
+    ctx.input.pointer = Some((x, y));
+    ctx.input.released = true;
+    let _ = ctx.frame(target, h);
+}
+
+fn send_double_click(target: &mut cpui::Offscreen, ctx: &mut cpui::Context, h: &mut TableHarness, x: f32, y: f32) {
+    send_click(target, ctx, h, x, y);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    send_click(target, ctx, h, x, y);
+    ctx.input = cpui::Input::default();
+    ctx.input.pointer = Some((x, y));
+    let _ = ctx.frame(target, h);
+}
+
+/// 单击用户名列应选中整行但不触发编辑弹窗。
+#[test]
+fn table_single_click_username_col_selects_without_opening_edit() {
+    let (mut target, mut ctx, mut h) = make_table_harness(false, false);
+    let _ = ctx.frame(&mut target, &mut h);
+    let y1 = 2.0 + h.row_h + 1.0 + h.row_h * 1.5;
+    send_click(&mut target, &mut ctx, &mut h, 420.0, y1);
+    assert_eq!(h.app.vault_selected.as_deref(), Some(h.rows[1].id.as_str()));
+    assert!(!h.app.modal_edit_open, "单击不得打开编辑弹窗");
+}
+
+/// 双击名称列应打开对应条目编辑弹窗。
+#[test]
+fn table_double_click_name_col_opens_edit() {
+    let (mut target, mut ctx, mut h) = make_table_harness(false, false);
+    let _ = ctx.frame(&mut target, &mut h);
+    let y0 = 2.0 + h.row_h + 1.0 + h.row_h * 0.5;
+    send_double_click(&mut target, &mut ctx, &mut h, 155.0, y0);
+    assert!(h.app.modal_edit_open, "双击名称列应打开编辑弹窗");
+    assert_eq!(h.app.edit_draft.editing_id.as_deref(), Some(h.rows[0].id.as_str()));
+}
+
+/// 双击用户名列（非名称列）也应触发整行激活打开编辑弹窗。
+#[test]
+fn table_double_click_username_col_opens_edit() {
+    let (mut target, mut ctx, mut h) = make_table_harness(false, false);
+    let _ = ctx.frame(&mut target, &mut h);
+    let y1 = 2.0 + h.row_h + 1.0 + h.row_h * 1.5;
+    send_double_click(&mut target, &mut ctx, &mut h, 420.0, y1);
+    assert!(h.app.modal_edit_open, "双击用户名列应整行触发打开编辑弹窗");
+    assert_eq!(h.app.edit_draft.editing_id.as_deref(), Some(h.rows[1].id.as_str()));
+}
+
+/// 双击回收站条目应仅选中，不得直接打开编辑弹窗。
+#[test]
+fn table_double_click_trash_row_does_not_open_edit() {
+    let (mut target, mut ctx, mut h) = make_table_harness(true, false);
+    let _ = ctx.frame(&mut target, &mut h);
+    let y0 = 2.0 + h.row_h + 1.0 + h.row_h * 0.5;
+    send_double_click(&mut target, &mut ctx, &mut h, 420.0, y0);
+    assert_eq!(h.app.vault_selected.as_deref(), Some(h.rows[0].id.as_str()));
+    assert!(!h.app.modal_edit_open, "回收站条目双击不得打开编辑弹窗");
+}
+
+/// 双击开启了 reprompt 的条目须被主密码重验拦截，不得直接打开编辑弹窗。
+#[test]
+fn table_double_click_reprompt_row_is_guarded() {
+    let (mut target, mut ctx, mut h) = make_table_harness(false, true);
+    let _ = ctx.frame(&mut target, &mut h);
+    let y1 = 2.0 + h.row_h + 1.0 + h.row_h * 1.5;
+    send_double_click(&mut target, &mut ctx, &mut h, 420.0, y1);
+    assert_eq!(h.app.vault_selected.as_deref(), Some(h.rows[1].id.as_str()));
+    assert!(!h.app.modal_edit_open, "reprompt 条目双击不得绕过主密码重验");
+}

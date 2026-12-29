@@ -266,6 +266,9 @@ pub struct AppConfig {
     /// 开机自启（Wave 10）。
     #[serde(default)]
     pub launch_at_login: bool,
+    /// 开机自启后静默驻留托盘（`--background`，不弹主窗释放渲染内存）。
+    #[serde(default = "default_true")]
+    pub launch_minimized: bool,
     /// 附件上传大小上限（MiB；Wave 10 防 OOM）。
     #[serde(default = "default_attachment_max_mb")]
     pub attachment_max_mb: u32,
@@ -592,6 +595,7 @@ impl Default for AppConfig {
             allow_screenshots: false,
             lock_after_reboot: false,
             launch_at_login: false,
+            launch_minimized: true,
             attachment_max_mb: default_attachment_max_mb(),
             language: default_language(),
             auto_type_hotkey: default_auto_type_hotkey(),

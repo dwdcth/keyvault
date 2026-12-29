@@ -56,11 +56,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     match section {
         Section::General => {
+            // 启动与桌面集成置顶（开机自启 / 静默驻留托盘 / 语言 / 更新检查）。
+            super::settings_desktop::render_desktop_card(app, ui);
             render_appearance(app, ui);
             render_hotkeys(app, ui);
             render_tools(app, ui);
-            // 桌面集成（Wave 10 Track E：语言 / 自启 / 更新检查 / Auto-Type 热键）。
-            super::settings_desktop::render(app, ui);
+            super::settings_desktop::render_autotype_card(app, ui);
         }
         Section::Security => {
             render_security(app, ui);
@@ -392,7 +393,7 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.switch(&mut app.set_close_tray, "关闭窗口时驻留托盘").changed();
         });
 
-        ui.text("「自动锁定」选择「关闭窗口时」后立即生效并停表（驻留托盘时清空内存明文）；其余设置点击页头「保存设置」写入 config.toml。")
+        ui.text("关闭主窗驻留托盘时自动销毁渲染器与字体缓存、清空 UI 缓存并向系统归还堆内存；「自动锁定」选「关闭窗口时」则同时清空明文。其余设置点击页头「保存设置」写入 config.toml。")
             .text_sm()
             .muted();
     });

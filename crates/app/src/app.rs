@@ -277,6 +277,10 @@ pub struct KeyVaultApp {
     pub tool_probe_started: bool,
     /// 是否应退出。
     pub should_quit: bool,
+    /// 主窗关闭驻留托盘后待执行堆回收（待 `Runner::remove` 销毁渲染器后在 `update` 触发）。
+    pub trim_heap_pending: bool,
+    /// `--background` 静默启动驻留态（首窗打开前或无托盘回退前阻止误退）。
+    pub background_hold: bool,
     /// 是否需要重新打开主窗。
     pub reopen_main: bool,
     /// 重开主窗的 Wayland activation token。
@@ -413,6 +417,8 @@ impl KeyVaultApp {
             tx,
             tool_probe_started: false,
             should_quit: false,
+            trim_heap_pending: false,
+            background_hold: false,
             reopen_main: false,
             reopen_main_token: None,
             clipboard_deadline: None,
@@ -543,6 +549,11 @@ impl KeyVaultApp {
             tag: None,
             account: None,
         }
+    }
+
+    /// 立即清空过滤结果缓存（关窗驻留或锁定时释放内存）。
+    pub(crate) fn clear_filtered_cache(&self) {
+        *self.filtered_cache.borrow_mut() = None;
     }
 
     /// 过滤 + 排序后的条目 ID 列表（表格渲染顺序：更新时间倒序）。

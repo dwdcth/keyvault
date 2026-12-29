@@ -41,6 +41,8 @@ serde_json = { workspace = true }
 zeroize = { workspace = true }
 # Wave 10 Track E：更新检查（GitHub Releases，显式触发；workspace 已锁 rustls 变体）。
 reqwest = { workspace = true }
+# Favicon BMP-in-ICO 帧转码为 PNG 缓存文件（与 dev-dependencies 共用 workspace 锁版本）。
+png = { workspace = true }
 
 # 系统生物识别解锁（复用 Cargo.lock 已有版本，零新增外部 crate 下载）。
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -52,5 +54,4 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI", "Win32_System_Com"] }
 
 [dev-dependencies]
-png = { workspace = true }
 tempfile = { workspace = true }

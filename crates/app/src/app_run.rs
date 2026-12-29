@@ -762,16 +762,7 @@ impl App for KeyVaultApp {
             self.lock_now();
             self.push_toast(ToastTone::Warning, "已自动锁定", "长时间无操作");
         }
-        if self.reopen_main && !self.should_quit {
-            self.reopen_main = false;
-            let token = self.reopen_main_token.take();
-            app.open_window(Window::MAIN, self.main_window_options());
-            app.focus_window_with_token(Window::MAIN, token.as_deref());
-            platform::activate_app_foreground();
-        }
-        let quit_now = self.should_quit
-            || app.windows().is_empty() && (!self.set_close_tray || self.tray.is_none());
-        if quit_now {
+        if self.drive_tray_window_lifecycle(app) {
             crate::browser::stop_bridge(self);
             crate::ssh_agent_ui::stop(self);
             self.save_cfg();
@@ -781,13 +772,7 @@ impl App for KeyVaultApp {
 
     fn close_requested(&mut self, window: Window) -> bool {
         if window == Window::MAIN {
-            if self.cfg.lock_on_close && !self.locked && !crate::views::daemon_vault::is_active() {
-                self.lock_now();
-            }
-            self.save_cfg();
-            if !self.set_close_tray {
-                self.should_quit = true;
-            }
+            self.on_main_window_closed();
         }
         true
     }

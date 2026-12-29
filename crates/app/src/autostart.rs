@@ -57,13 +57,20 @@ pub fn autostart_path_at(root: &Path) -> PathBuf {
     }
 }
 
-/// Linux `.desktop` 自启条目内容（P0-4 加固：Exec 一律双引号包裹并按
-/// Desktop Entry 规范转义——`\` `"` `` ` `` `$` 反斜杠转义、`%` → `%%`
-/// 字段代码转义；路径含 CR/LF 直接 `Err` 拒绝写入，防 Exec 头注入。
-/// 纯函数可单测）。cfg 覆盖 linux+macOS：`set_enabled_at` 经 `cfg!` 运行时
-/// 分支引用两平台内容函数，两边都必须可编译。
+/// 平台相关的自启项位置说明（供设置页提示）。
+pub fn target_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "~/Library/LaunchAgents/io.keyvault.app.plist"
+    } else if cfg!(windows) {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    } else {
+        "~/.config/autostart/keyvault.desktop"
+    }
+}
+
+/// Linux `.desktop` 自启条目内容（支持可选 `--background` 静默托盘参数）。
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn desktop_entry_content(exe: &str) -> Result<String, String> {
+pub fn desktop_entry_content_with(exe: &str, background: bool) -> Result<String, String> {
     if exe.chars().any(|c| c == '\r' || c == '\n') {
         return Err(format!("可执行路径含换行符，拒绝写入自启条目：{exe:?}"));
     }
@@ -80,11 +87,12 @@ pub fn desktop_entry_content(exe: &str) -> Result<String, String> {
         }
     }
     exec.push('"');
+    let bg_arg = if background { " --background" } else { "" };
     Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=KeyVault\n\
-         Exec={exec}\n\
+         Exec={exec}{bg_arg}\n\
          Icon=keyvault\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n\
@@ -93,16 +101,27 @@ pub fn desktop_entry_content(exe: &str) -> Result<String, String> {
     ))
 }
 
-/// macOS LaunchAgent plist 内容（`exe` 做 XML 转义；纯函数可单测；cfg
-/// 说明同 [`desktop_entry_content`]）。
+/// Linux `.desktop` 自启条目内容（默认静默托盘启动 `--background`）。
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn launch_agent_plist(exe: &str) -> String {
+#[allow(dead_code)]
+pub fn desktop_entry_content(exe: &str) -> Result<String, String> {
+    desktop_entry_content_with(exe, true)
+}
+
+/// macOS LaunchAgent plist 内容（限定 Aqua 图形会话，支持可选 `--background`）。
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub fn launch_agent_plist_with(exe: &str, background: bool) -> String {
     let escaped = exe
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;");
+    let bg_entry = if background {
+        "\t\t<string>--background</string>\n"
+    } else {
+        ""
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -110,9 +129,12 @@ pub fn launch_agent_plist(exe: &str) -> String {
          <dict>\n\
          \t<key>Label</key>\n\
          \t<string>{LAUNCH_AGENT_ID}</string>\n\
+         \t<key>LimitLoadToSessionType</key>\n\
+         \t<string>Aqua</string>\n\
          \t<key>ProgramArguments</key>\n\
          \t<array>\n\
          \t\t<string>{escaped}</string>\n\
+         {bg_entry}\
          \t</array>\n\
          \t<key>RunAtLoad</key>\n\
          \t<true/>\n\
@@ -121,17 +143,24 @@ pub fn launch_agent_plist(exe: &str) -> String {
     )
 }
 
+/// macOS LaunchAgent plist 内容（默认静默托盘启动 `--background`）。
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[allow(dead_code)]
+pub fn launch_agent_plist(exe: &str) -> String {
+    launch_agent_plist_with(exe, true)
+}
+
 /// 在指定家目录下启用 / 禁用自启（Linux / macOS 文件实现；幂等）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn set_enabled_at(root: &Path, enabled: bool) -> Result<(), String> {
+pub fn set_enabled_at_with(root: &Path, enabled: bool, background: bool) -> Result<(), String> {
     let path = autostart_path_at(root);
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("无法定位当前可执行文件：{e}"))?;
         let content = if cfg!(target_os = "macos") {
-            launch_agent_plist(&exe.to_string_lossy())
+            launch_agent_plist_with(&exe.to_string_lossy(), background)
         } else {
-            desktop_entry_content(&exe.to_string_lossy())?
+            desktop_entry_content_with(&exe.to_string_lossy(), background)?
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("创建自启目录失败：{e}"))?;
@@ -149,6 +178,13 @@ pub fn set_enabled_at(root: &Path, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 在指定家目录下启用 / 禁用自启（默认静默托盘启动）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub fn set_enabled_at(root: &Path, enabled: bool) -> Result<(), String> {
+    set_enabled_at_with(root, enabled, true)
+}
+
 /// 查询自启是否已启用（Linux / macOS：自启文件存在）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)] // 测试与设置页回显用
@@ -156,16 +192,22 @@ pub fn is_enabled_at(root: &Path) -> bool {
     autostart_path_at(root).is_file()
 }
 
-/// 启用 / 禁用开机自启（真实家目录 / 注册表；设置开关调用，即时生效）。
+/// 启用 / 禁用开机自启（可指定是否静默驻留托盘；即时生效）。
 #[cfg(windows)]
-pub fn set_enabled(enabled: bool) -> Result<(), String> {
-    win_reg_set(enabled)
+pub fn set_enabled_with(enabled: bool, background: bool) -> Result<(), String> {
+    win_reg_set(enabled, background)
 }
 
 #[cfg(not(windows))]
-pub fn set_enabled(enabled: bool) -> Result<(), String> {
+pub fn set_enabled_with(enabled: bool, background: bool) -> Result<(), String> {
     let home = home()?;
-    set_enabled_at(&home, enabled)
+    set_enabled_at_with(&home, enabled, background)
+}
+
+/// 启用 / 禁用开机自启（真实家目录 / 注册表；默认静默托盘启动）。
+#[allow(dead_code)]
+pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    set_enabled_with(enabled, true)
 }
 
 /// 查询开机自启当前状态。
@@ -192,15 +234,16 @@ fn reg_exe() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-fn win_reg_set(enabled: bool) -> Result<(), String> {
+fn win_reg_set(enabled: bool, background: bool) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let status = if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("无法定位当前可执行文件：{e}"))?;
-        // P0-4：Run 键值必须带引号——含空格的安装路径（如
-        // `C:\Program Files\...`）不带引号时被 shell 按首个空格截断，
-        // 自启失效。参数走数组不拼 shell，引号是 reg.exe 的数据语义。
-        let quoted_value = format!("\"{}\"", exe.display());
+        let quoted_value = if background {
+            format!("\"{}\" --background", exe.display())
+        } else {
+            format!("\"{}\"", exe.display())
+        };
         Command::new(reg_exe())
             .args(["add", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/t", "REG_SZ"])
             .arg("/d")
@@ -248,10 +291,10 @@ mod tests {
         let plain = desktop_entry_content("/usr/bin/keyvault-app").expect("普通路径");
         assert!(plain.contains("Type=Application\n"));
         assert!(plain.contains("Name=KeyVault\n"));
-        assert!(plain.contains("Exec=\"/usr/bin/keyvault-app\"\n"));
+        assert!(plain.contains("Exec=\"/usr/bin/keyvault-app\" --background\n"));
         assert!(plain.contains("X-GNOME-Autostart-enabled=true\n"));
         let spaced = desktop_entry_content("/opt/My Apps/keyvault app").expect("空格路径");
-        assert!(spaced.contains("Exec=\"/opt/My Apps/keyvault app\"\n"), "空格路径需引号：{spaced}");
+        assert!(spaced.contains("Exec=\"/opt/My Apps/keyvault app\" --background\n"), "空格路径需引号：{spaced}");
     }
 
     /// P0-4：Exec 规范转义（`\` `"` `` ` `` `$` 加反斜杠、`%` → `%%`）与
@@ -262,7 +305,7 @@ mod tests {
         let exec_line = evil.lines().find(|l| l.starts_with("Exec=")).expect("Exec 行");
         assert_eq!(
             exec_line,
-            "Exec=\"/opt/a\\\\b\\\"c\\`d\\$e%%f\"",
+            "Exec=\"/opt/a\\\\b\\\"c\\`d\\$e%%f\" --background",
             "反斜杠/引号/反引号/美元转义、百分号加倍：{evil}"
         );
         // CR / LF 一律拒绝（防追加伪造条目行）。
@@ -281,8 +324,18 @@ mod tests {
             xml.contains("<string>/Applications/Key Vault.app/Contents/MacOS/keyvault-app</string>"),
             "普通路径不应误转义：{xml}"
         );
+        assert!(xml.contains("<string>--background</string>"), "自启应带静默驻留参数：{xml}");
+        assert!(xml.contains("<key>LimitLoadToSessionType</key>"), "应限定图形会话：{xml}");
+        assert!(xml.contains("<string>Aqua</string>"), "应限定 Aqua 会话：{xml}");
         let evil = launch_agent_plist("/a&<>\"'");
         assert!(evil.contains("&amp;&lt;&gt;&quot;&apos;"), "特殊字符必须转义：{evil}");
+
+        let win_desktop = desktop_entry_content_with("/usr/bin/keyvault-app", false).expect("有窗口");
+        assert!(win_desktop.contains("Exec=\"/usr/bin/keyvault-app\"\n"));
+        assert!(!win_desktop.contains("--background"));
+        let win_plist = launch_agent_plist_with("/Applications/KeyVault.app/Contents/MacOS/keyvault-app", false);
+        assert!(!win_plist.contains("--background"));
+        assert!(win_plist.contains("<string>Aqua</string>"));
     }
 
     /// 文件型启停往返（tempdir 假家目录；真实 ~/.config 绝不触碰）：

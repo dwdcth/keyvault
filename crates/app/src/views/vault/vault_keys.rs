@@ -62,8 +62,9 @@ pub(super) fn handle(
     // 选中条目快捷操作（仅对当前可见列表内的条目生效，全部严格沿用 reprompt 门控）。
     if let Some(id) = app.vault_selected.clone()
         && all_ids.contains(&id.as_str())
-        && let Some((reprompt, has_user, has_pw, totp, primary_url)) = app.item(Some(&id)).map(|it| {
+        && let Some((deleted, reprompt, has_user, has_pw, totp, primary_url)) = app.item(Some(&id)).map(|it| {
             (
+                it.deleted,
                 it.reprompt,
                 !it.username.is_empty(),
                 !it.password.as_str().is_empty(),
@@ -72,7 +73,7 @@ pub(super) fn handle(
             )
         })
     {
-        if ui.key_pressed(Key::Enter) || ui.shortcut_pressed(Shortcut::command('e')) {
+        if (ui.key_pressed(Key::Enter) && !deleted) || ui.shortcut_pressed(Shortcut::command('e')) {
             row_actions::dispatch(app, ui, RowAction::Edit { id, reprompt }, bulk_sel);
             return;
         }

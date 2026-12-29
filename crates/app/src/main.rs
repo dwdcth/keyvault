@@ -81,8 +81,20 @@ fn main() -> Result<(), cpui::Error> {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let app = KeyVaultApp::new(instance, cfg, cfg_path, vault_path);
-    cpui::run(app.main_window_options(), app)
+    let mut app = KeyVaultApp::new(instance, cfg, cfg_path, vault_path);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if has_background_flag(&args) {
+        app.background_hold = true;
+        cpui::run_in_background(app.main_window_options(), app)
+    } else {
+        cpui::run(app.main_window_options(), app)
+    }
+}
+
+/// 是否以静默托盘模式启动（`--background` / `--minimized`）。
+fn has_background_flag<S: AsRef<str>>(args: &[S]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_ref(), "--background" | "--minimized"))
 }
 
 /// 解析 `--prompt <id>` 参数（存在即返回审批 ID；无则 `None` 走正常启动）。
@@ -114,4 +126,17 @@ pub fn desktop_file_content() -> String {
          Categories=Utility;Security;\n\
          StartupWMClass={APP_ID}\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_background_flag;
+
+    #[test]
+    fn background_flag_matches_expected_args() {
+        assert!(!has_background_flag::<&str>(&[]));
+        assert!(!has_background_flag(&["--prompt", "id-1"]));
+        assert!(has_background_flag(&["--background"]));
+        assert!(has_background_flag(&["--minimized"]));
+    }
 }

@@ -49,7 +49,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let kh_o = key_hint("O");
         let kh_d = key_hint("D");
         cheat_row(ui, &kh_f, "聚焦页内搜索框");
-        cheat_row(ui, "Tab", "在搜索框内采纳首条过滤补全");
+        cheat_row(ui, "Tab", "在搜索框内采纳高亮过滤补全（↑/↓ 切换）");
         cheat_row(ui, "↑ / ↓ 或 j / k", "上下选中条目（支持自动跨页）");
         cheat_row(ui, "[ / ] · PgUp / PgDn", "切换上一页 / 下一页");
         cheat_row(ui, &kh_e, "编辑当前选中条目");
@@ -59,7 +59,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         cheat_row(ui, &sh_t, "复制动态验证码（TOTP）");
         cheat_row(ui, &kh_o, "在默认浏览器中打开网址");
         cheat_row(ui, &kh_d, "复制为新条目草稿");
-        cheat_row(ui, "Delete / Backspace", "移入回收站或确认彻底删除");
+        cheat_row(ui, "Delete", "移入回收站或确认彻底删除");
         cheat_row(ui, "Esc", "清空搜索 / 清空多选 / 关闭详情");
 
         ui.separator();

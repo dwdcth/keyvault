@@ -206,12 +206,23 @@ pub fn derive_key(password: &str, salt: &[u8], params: &KdfParams) -> Result<[u8
     Ok(out)
 }
 
-/// 将 glibc 临时 heap arena（如 Argon2id 64 MiB 工作区或锁定后释放的明文对象）归还内核。
-/// 仅在 `linux` + `gnu` 下调用 `libc::malloc_trim(0)`；其他平台为空操作。
+/// 将临时堆内存（如 Argon2id 64 MiB 工作区、关窗或锁定后释放的对象）归还操作系统：
+/// - Linux (glibc)：`libc::malloc_trim(0)`
+/// - macOS：`malloc_zone_pressure_relief(NULL, 0)`（libSystem）
+/// - 其他平台：空操作
 pub fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }
 
@@ -475,6 +486,11 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(&[], &[]));
+    }
+
+    #[test]
+    fn trim_heap_is_safe_to_call() {
+        trim_heap();
     }
 
     #[test]

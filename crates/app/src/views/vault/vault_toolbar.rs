@@ -397,6 +397,28 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     let mut folder_sel = app.vault_folder.clone().unwrap_or_default();
     let mut open_folder_mgr = false;
     let mut open_presets = false;
+    let mut download_favicons = false;
+    let mut cancel_favicons = false;
+    if let Some(summary) = crate::favicons::take_batch_finished() {
+        let title = if summary.cancelled {
+            "已停止下载网站图标"
+        } else {
+            "网站图标下载完成"
+        };
+        let body = format!(
+            "新增 {} · 已有缓存 {} · 未找到 {}",
+            summary.downloaded, summary.cached, summary.failed
+        );
+        app.push_toast(
+            if summary.cancelled {
+                crate::toast_state::ToastTone::Info
+            } else {
+                crate::toast_state::ToastTone::Success
+            },
+            title,
+            body,
+        );
+    }
 
     // 预计算补全候选 & 检查搜索框上帧焦点：聚焦态 ↑/↓ 切换高亮、Tab 采纳高亮项、Esc 清空搜索。
     let was_focused: bool = ui.local_mut("vault_search_focused", || false, |v| *v);
@@ -561,6 +583,28 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
                 Some(folder_sel.clone())
             };
         }
+        // 一键批量下载网站图标（位于「全部文件夹」右侧，后台执行并自动缓存）。
+        if let Some(prog) = crate::favicons::batch_progress() {
+            if ui
+                .button(format!("图标 {}/{}", prog.done, prog.total))
+                .outline()
+                .small()
+                .icon(IconName::Close)
+                .tooltip("正在后台下载网站图标，点击停止")
+                .clicked()
+            {
+                cancel_favicons = true;
+            }
+        } else if ui
+            .button("下载图标")
+            .outline()
+            .small()
+            .icon(IconName::Image)
+            .tooltip("联网为全部条目下载网站图标并缓存到本地（已缓存的自动跳过）")
+            .clicked()
+        {
+            download_favicons = true;
+        }
         // 任意筛选生效时提供一键重置按钮。
         let any_filter = !app.vault_search.is_empty()
             || app.vault_filter_kind != ItemKindTag::All
@@ -599,6 +643,35 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     }
     if open_presets && !ui.is_dialog_open(modals_presets::DIALOG_ID) {
         ui.open_dialog(modals_presets::DIALOG_ID);
+    }
+    if cancel_favicons {
+        crate::favicons::cancel_batch();
+    } else if download_favicons {
+        let hosts = app
+            .vault
+            .as_ref()
+            .map(crate::favicons::collect_vault_hosts)
+            .unwrap_or_default();
+        if hosts.is_empty() {
+            app.push_toast(
+                crate::toast_state::ToastTone::Info,
+                "没有可下载的网址",
+                "当前密码库中没有可抓取图标的公网 HTTP/HTTPS 站点",
+            );
+        } else {
+            if !app.cfg.display.favicon_enabled {
+                app.cfg.display.favicon_enabled = true;
+                app.save_cfg();
+            }
+            let total = hosts.len();
+            if crate::favicons::start_batch(hosts, ui.waker()) > 0 {
+                app.push_toast(
+                    crate::toast_state::ToastTone::Info,
+                    "开始下载网站图标",
+                    format!("共 {total} 个站点，后台下载中，图标将陆续显示"),
+                );
+            }
+        }
     }
 
     // ===== 寄存当前过滤（过滤方案保存时快照用；每帧刷新）=====

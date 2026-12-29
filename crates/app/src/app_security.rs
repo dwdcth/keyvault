@@ -133,6 +133,73 @@ impl KeyVaultApp {
         keyvault_core::crypto::trim_heap();
     }
 
+    /// 释放纯 UI 派生缓存（不清空加密库数据；关窗驻留时调用，下次开窗自动重建）。
+    pub(crate) fn clear_ui_caches(&self) {
+        self.clear_filtered_cache();
+        crate::views::vault::clear_preview();
+        crate::views::vault::clear_rows_cache();
+        crate::favicons::clear_on_lock();
+    }
+
+    /// 主窗关闭收尾：按需锁定、释放 UI 缓存、保存配置并登记待触发堆回收。
+    pub(crate) fn on_main_window_closed(&mut self) {
+        if self.cfg.lock_on_close && !self.locked && !crate::views::daemon_vault::is_active() {
+            self.lock_now();
+        }
+        self.clear_ui_caches();
+        self.save_cfg();
+        if !self.set_close_tray {
+            self.should_quit = true;
+            self.trim_heap_pending = false;
+        } else {
+            self.trim_heap_pending = true;
+        }
+    }
+
+    /// 同步托盘驻留态：无窗驻留时隐藏 macOS Dock 图标并执行待处理的堆回收；
+    /// 有窗时恢复 Dock 图标并清除待回收标志。
+    pub(crate) fn sync_tray_residence(&mut self, windows_empty: bool, quit_now: bool) {
+        if !windows_empty {
+            self.trim_heap_pending = false;
+            platform::set_dock_visible(true);
+        } else if !quit_now {
+            platform::set_dock_visible(false);
+            if self.trim_heap_pending {
+                self.trim_heap_pending = false;
+                keyvault_core::crypto::trim_heap();
+            }
+        }
+    }
+
+    /// 驱动后台启动驻留、主窗重开、Dock 图标显隐、堆回收及退出判定。
+    pub(crate) fn drive_tray_window_lifecycle(&mut self, app: &mut cpui::AppControl<'_>) -> bool {
+        let mut opened_this_tick = false;
+        if self.background_hold {
+            if !app.windows().is_empty() {
+                self.background_hold = false;
+            } else if self.tray_tried && self.tray.is_none() {
+                self.background_hold = false;
+                self.reopen_main = true;
+            }
+        }
+        if self.reopen_main && !self.should_quit {
+            self.reopen_main = false;
+            opened_this_tick = true;
+            let token = self.reopen_main_token.take();
+            platform::set_dock_visible(true);
+            app.open_window(cpui::Window::MAIN, self.main_window_options());
+            app.focus_window_with_token(cpui::Window::MAIN, token.as_deref());
+            platform::activate_app_foreground();
+        }
+        // `AppControl::open_window` 为队列请求，当前 tick 内 `app.windows()` 仍为空。
+        let windows_empty = app.windows().is_empty() && !opened_this_tick;
+        let quit_now = self.should_quit
+            || windows_empty
+                && ((!self.set_close_tray && !self.background_hold) || self.tray.is_none());
+        self.sync_tray_residence(windows_empty, quit_now);
+        quit_now
+    }
+
     /// 迟到的云端完成消息是否应被忽略（Wave 8 P0-9）。
     ///
     /// 后台同步 / 推送线程完成时锁定纪元可能已推进或保险库已被锁定——此时到达的
@@ -271,5 +338,31 @@ mod tests {
         let mut demo = make_demo_app(Tab::Vault, false);
         demo.vault_file = None;
         assert!(demo.save_vault().is_err());
+    }
+
+    #[test]
+    fn on_main_window_closed_clears_ui_caches_and_arms_heap_trim_without_locking() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut app = fresh_app(dir.path().join("v.kvlt"));
+        app.try_create("主密码").expect("创建");
+        app.cfg.lock_on_close = false;
+        app.set_close_tray = true;
+        let _ = app.filtered_item_ids();
+        app.on_main_window_closed();
+        assert!(!app.locked, "未开启关闭即锁定时应保持解锁");
+        assert!(!app.should_quit);
+        assert!(app.trim_heap_pending);
+        app.sync_tray_residence(true, false);
+        assert!(!app.trim_heap_pending);
+    }
+
+    #[test]
+    fn on_main_window_closed_without_tray_requests_quit() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut app = fresh_app(dir.path().join("v.kvlt"));
+        app.set_close_tray = false;
+        app.on_main_window_closed();
+        assert!(app.should_quit);
+        assert!(!app.trim_heap_pending);
     }
 }

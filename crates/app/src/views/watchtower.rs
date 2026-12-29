@@ -657,16 +657,29 @@ fn drill_card(
         if drill_rows.is_empty() {
             empty_state(ui, IconName::Success, "这一项没有发现问题", "继续保持");
         } else {
+            let mut drill_sel = ui.local_mut(
+                "wt_drill_sel",
+                || (None::<Check>, None::<usize>),
+                |(prev_check, sel)| {
+                    if *prev_check != Some(check) {
+                        *prev_check = Some(check);
+                        *sel = None;
+                    }
+                    sel.filter(|&i| i < drill_rows.len())
+                },
+            );
             let cols = [
                 TableColumn::new("名称").w_fill(),
                 TableColumn::new("详情").w_fill(),
                 TableColumn::new("更新").w(110),
             ];
             let table_h = ((drill_rows.len() as f32) * row_h + 40.0).clamp(160.0, 320.0);
-            // `.show()` 闭包内不触碰 `app`：行点击延迟收集。
-            let _ = ui
+            // `.show()` 闭包内不触碰 `app`：行点击与双击/Enter 延迟收集。
+            let table = ui
                 .table(&cols, drill_rows.len())
                 .h(table_h)
+                .row_height(row_h)
+                .selected(&mut drill_sel)
                 .show(|row, idx| {
                     let r = &drill_rows[idx];
                     // 名称 + 行内「忽略」（P2-4：写入 cfg 忽略名单并重扫）。
@@ -691,6 +704,17 @@ fn drill_card(
                     row.text(r.2.as_str()).text_sm().muted().truncate();
                     row.text(r.3.as_str()).text_sm().muted();
                 });
+            if pending_jump.is_none()
+                && pending_ignore.is_none()
+                && let Some(i) = table.activated()
+            {
+                pending_jump = Some(i);
+            }
+            ui.local_mut(
+                "wt_drill_sel",
+                || (None::<Check>, None::<usize>),
+                |s| *s = (Some(check), drill_sel),
+            );
         }
     });
     // 退出容器闭包后统一派发。

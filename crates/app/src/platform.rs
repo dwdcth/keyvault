@@ -429,6 +429,35 @@ fn macos_app_bundle_for(exe: &Path) -> Option<PathBuf> {
         .then(|| bundle_dir.to_path_buf())
 }
 
+/// 在 macOS 上动态切换 Dock 图标显示状态（`Regular = 0` / `Accessory = 1`）。
+///
+/// 仅在策略变化时调用 `setActivationPolicy:`，避免无意义 AppKit 调用；
+/// 其他平台为空操作。
+pub fn set_dock_visible(visible: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+
+        let target: isize = if visible { 0 } else { 1 };
+        // SAFETY: 仅在主事件循环调用公开 AppKit 接口。
+        unsafe {
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if ns_app.is_null() {
+                return;
+            }
+            let current: isize = msg_send![ns_app, activationPolicy];
+            if current != target {
+                let _: Bool = msg_send![ns_app, setActivationPolicy: target];
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = visible;
+    }
+}
+
 /// 强制将应用前置激活（macOS 14+/15+ 协作式激活策略下绕过 `NSApp.activate`
 /// 被后台策略忽略的问题；其余平台为 no-op，已由 `focus_window_with_token` 处理）。
 pub fn activate_app_foreground() {
@@ -449,13 +478,16 @@ pub fn activate_app_foreground() {
             if ns_app.is_null() {
                 return;
             }
+            let prev_policy: isize = msg_send![ns_app, activationPolicy];
+            if prev_policy != 0 {
+                // 从托盘 Accessory 态切回常规激活策略，确保 Dock 图标与菜单栏恢复。
+                let _: Bool = msg_send![ns_app, setActivationPolicy: 0_isize];
+            }
             let active: Bool = msg_send![ns_app, isActive];
-            if active.as_bool() {
+            if prev_policy == 0 && active.as_bool() {
                 true
             } else {
-                // 恢复常规激活策略（防托盘/隐藏后降级），解除 Cmd+H 隐藏态，
-                // 并与 KeePassXC `AppKitImpl.mm:114` 一致传入 AllWindows | IgnoringOtherApps。
-                let _: Bool = msg_send![ns_app, setActivationPolicy: 0_isize];
+                // 解除 Cmd+H 隐藏态，并与 KeePassXC `AppKitImpl.mm:114` 一致传入 AllWindows | IgnoringOtherApps。
                 let _: () = msg_send![ns_app, unhide: std::ptr::null::<AnyObject>()];
                 let running: *mut AnyObject =
                     msg_send![class!(NSRunningApplication), currentApplication];
@@ -590,5 +622,11 @@ mod tests {
             macos_app_bundle_for(Path::new("/tmp/Contents/MacOS/keyvault-app")),
             None
         );
+    }
+
+    #[test]
+    fn set_dock_visible_is_safe_to_call() {
+        set_dock_visible(false);
+        set_dock_visible(true);
     }
 }

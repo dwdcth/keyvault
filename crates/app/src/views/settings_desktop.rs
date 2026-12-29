@@ -14,18 +14,83 @@ use crate::platform;
 use crate::theme::card_style;
 use crate::update_check;
 
-/// 桌面集成卡片 + Auto-Type 卡片。
-pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    render_desktop_card(app, ui);
-    render_autotype_card(app, ui);
-}
-
-/// 卡片 1：语言 / 开机自启 / 更新检查。
-fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+/// 卡片 1：开机自动启动 / 语言 / 更新检查（置顶于「常规」子页）。
+pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // Unix 上首帧按真实自启文件同步一次外部状态（纯 Path::is_file，不拉起子进程）。
+    #[cfg(unix)]
+    {
+        let synced = ui.local_mut("autostart_synced", || false, |s| {
+            let prev = *s;
+            *s = true;
+            prev
+        });
+        if !synced {
+            let real = autostart::is_enabled();
+            if real != app.cfg.launch_at_login {
+                app.cfg.launch_at_login = real;
+            }
+        }
+    }
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading(tr("桌面集成"));
+        ui.heading("启动与桌面集成");
+
+        // 开机自动启动（即时生效 + 失败回滚 + 状态徽章 + 静默驻留开关）。
+        let mut autostart_on = app.cfg.launch_at_login;
+        let mut minimized_on = app.cfg.launch_minimized;
+        ui.row().w_fill().gap(8).items_start().children(|ui| {
+            ui.container(cpui::Style::row().w(156).gap(6).items_center()).children(|ui| {
+                ui.text(tr("开机自启")).text_sm().muted();
+                if autostart_on {
+                    ui.badge("已启用").success();
+                } else {
+                    ui.badge("未启用").tone(cpui::Tone::Neutral);
+                }
+            });
+            ui.column().w_fill().gap(6).children(|ui| {
+                if ui.switch(&mut autostart_on, tr("登录系统时自动启动 KeyVault")).changed() {
+                    match autostart::set_enabled_with(autostart_on, minimized_on) {
+                        Ok(()) => {
+                            app.cfg.launch_at_login = autostart_on;
+                            app.save_cfg();
+                            if autostart_on {
+                                let mode = if minimized_on { "静默驻留托盘" } else { "打开主窗口" };
+                                app.toast_ok("开机自启已开启", format!("登录后将自动{mode}"));
+                            } else {
+                                app.toast_ok("开机自启已关闭", "已移除系统登录自启项");
+                            }
+                        }
+                        Err(e) => {
+                            app.toast_err(tr("操作失败"), e);
+                        }
+                    }
+                }
+                if ui.switch(&mut minimized_on, "开机后静默驻留托盘（不弹主窗，释放渲染内存）").changed() {
+                    if app.cfg.launch_at_login {
+                        match autostart::set_enabled_with(true, minimized_on) {
+                            Ok(()) => {
+                                app.cfg.launch_minimized = minimized_on;
+                                app.save_cfg();
+                                let mode = if minimized_on { "静默驻留托盘" } else { "打开主窗口" };
+                                app.toast_ok("自启方式已更新", format!("下次登录将{mode}"));
+                            }
+                            Err(e) => {
+                                app.toast_err(tr("操作失败"), e);
+                            }
+                        }
+                    } else {
+                        app.cfg.launch_minimized = minimized_on;
+                        app.save_cfg();
+                    }
+                }
+                ui.text(format!("自启项位置：{}", autostart::target_hint()))
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w_fill();
+            });
+        });
 
         // 语言下拉（changed 即生效 + 持久化；选项标签用各自语言原生名）。
         let mut lang_val = app.cfg.language.clone();
@@ -44,26 +109,6 @@ fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .text_sm()
                     .muted();
             });
-        });
-
-        // 开机自启（文件 / 注册表操作即时生效；失败回滚不持久化，
-        // 下一帧开关回弹到 cfg 真值）。
-        let mut autostart_on = app.cfg.launch_at_login;
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.container(cpui::Style::row().w(156).items_center()).children(|ui| {
-                ui.text(tr("开机自启")).text_sm().muted();
-            });
-            if ui.switch(&mut autostart_on, tr("登录系统时自动启动 KeyVault")).changed() {
-                match autostart::set_enabled(autostart_on) {
-                    Ok(()) => {
-                        app.cfg.launch_at_login = autostart_on;
-                        app.save_cfg();
-                    }
-                    Err(e) => {
-                        app.toast_err(tr("操作失败"), e);
-                    }
-                }
-            }
         });
 
         // 更新检查（默认不联网；仅按钮显式触发）。
@@ -133,7 +178,7 @@ fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 }
 
 /// 卡片 2：Auto-Type 说明与热键配置。
-fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     // 热键草稿（local 承载；种子 = 当前 cfg 值，首帧初始化后不再重置）。
