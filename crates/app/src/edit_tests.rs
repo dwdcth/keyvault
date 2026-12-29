@@ -59,6 +59,7 @@
             archived_at: None,
             password_history: Vec::new(),
             uri_match_modes: [("https://a.example.com".to_owned(), 1u8)].into_iter().collect(),
+            custom_icon: None,
         }
     }
 

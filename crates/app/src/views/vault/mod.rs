@@ -13,6 +13,7 @@ use keyvault_core::model::{ItemKindTag, Vault, VaultItem};
 use keyvault_core::watchtower::Check;
 
 use crate::app::{KeyVaultApp, Tab};
+use crate::i18n::{is_en, tr};
 use crate::theme::{empty_state, fmt_rel_time};
 
 mod attachments;
@@ -32,6 +33,7 @@ mod vault_sort;
 mod vault_toolbar;
 
 pub(crate) use attachments::clear_preview;
+pub(crate) use attachments::preview as attachments_preview;
 pub(crate) use row_actions::open_duplicate;
 pub(crate) use rows_cache::clear_rows_cache;
 pub(crate) use vault_toolbar::queue_account_filter;
@@ -79,8 +81,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         empty_state(
             ui,
             IconName::FolderOpen,
-            "保险库未打开",
-            "解锁后即可浏览全部条目",
+            tr("保险库未打开"),
+            tr("解锁后即可浏览全部条目"),
         );
         return;
     };
@@ -148,9 +150,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         minute_bucket: chrono::Utc::now().timestamp().div_euclid(60),
         fav_enabled,
         fav_epoch: crate::favicons::epoch(),
+        is_en: crate::i18n::is_en(),
         colors: (muted_fg, accent, danger),
     };
-    let rows: std::sync::Arc<Vec<RowView>> = if let Some(cached) = rows_cache::get(&cache_key) {
+    let cached = if let Some(cached) = rows_cache::get(&cache_key) {
         cached
     } else {
         // 条目索引：单次 O(N) 建 `HashMap`，仅缓存未命中时构建。
@@ -198,7 +201,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             },
         );
         let waker = ui.waker();
-        let built = std::sync::Arc::new(
+        let built = rows_cache::CachedRows {
+            rows: std::sync::Arc::new(
             ids.iter()
                 .filter_map(|id| {
                     let item = *by_id.get(id.as_str())?;
@@ -207,12 +211,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         name: item.name.clone(),
                         icon: kind_icon(item.kind_tag()),
                         icon_color: if item.deleted { danger } else { muted_fg },
-                        favicon: (!item.deleted)
-                            .then(|| item.primary_url())
-                            .flatten()
-                            .and_then(|u| {
-                                crate::favicons::get_or_queue(fav_enabled, u, waker.clone())
-                            }),
+                        favicon: crate::brand_icons::resolve_icon(app, item, waker.clone()),
                         kind_label: item.kind_tag().label(),
                         username: if item.username.is_empty() {
                             "—".to_owned()
@@ -230,10 +229,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     })
                 })
                 .collect(),
-        );
-        rows_cache::put(cache_key, std::sync::Arc::clone(&built));
+            ),
+            highlight_terms: rows_cache::highlight_terms(&cache_key.search),
+        };
+        rows_cache::put(cache_key, built.clone());
         built
     };
+    let rows = cached.rows;
+    let highlight_terms = cached.highlight_terms;
 
     let filters_active = !app.vault_search.is_empty()
         || app.vault_filter_kind != ItemKindTag::All
@@ -294,12 +297,16 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         )
         .children(|ui| {
             ui.icon(IconName::Warning).size(16).text_color(warn);
-            ui.text(format!("检测到 {conflict_n} 条同步冲突待处理"))
+            ui.text(if is_en() {
+                format!("{conflict_n} sync conflicts require attention")
+            } else {
+                format!("检测到 {conflict_n} 条同步冲突待处理")
+            })
                 .text_sm()
                 .font_semibold()
                 .w_fill()
                 .truncate();
-            if ui.button("立即处理").primary().small().clicked() {
+            if ui.button(tr("立即处理")).primary().small().clicked() {
                 app.sync_conflicts.open = true;
             }
         });
@@ -316,8 +323,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // ===== 回收站模式提示 =====
     if show_trash {
-        ui.alert("正在查看回收站；条目可在详情面板恢复或彻底删除。")
-            .title("回收站模式")
+        ui.alert(tr("正在查看回收站；条目可在详情面板恢复或彻底删除。"))
+            .title(tr("回收站模式"))
             .warning();
     }
 
@@ -328,27 +335,27 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             empty_state(
                 ui,
                 IconName::Trash,
-                "回收站是空的",
-                "删除的条目会先进入这里，可随时恢复",
+                tr("回收站是空的"),
+                tr("删除的条目会先进入这里，可随时恢复"),
             );
         } else if filters_active {
             empty_state(
                 ui,
                 IconName::Filter,
-                "没有符合条件的条目",
-                "调整搜索词或过滤器再试试",
+                tr("没有符合条件的条目"),
+                tr("调整搜索词或过滤器再试试"),
             );
         } else {
             empty_state(
                 ui,
                 IconName::FolderOpen,
-                "密码库为空",
-                "新建第一个条目，或从其他密码管理工具导入",
+                tr("密码库为空"),
+                tr("新建第一个条目，或从其他密码管理工具导入"),
             );
             // 空库快捷操作引导：新建条目 / 跳账户页导入。
             ui.row().gap(10).justify_center().children(|ui| {
                 if ui
-                    .button("新建条目")
+                    .button(tr("新建条目"))
                     .primary()
                     .small()
                     .icon(IconName::Plus)
@@ -357,7 +364,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     app.open_edit(None);
                 }
                 if ui
-                    .button("导入已有库")
+                    .button(tr("导入已有库"))
                     .outline()
                     .small()
                     .icon(IconName::Download)
@@ -372,7 +379,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let split_open = app.vault_selected.is_some() && ui.available_width() >= 1100.0;
         ui.row().w_fill().gap(14).children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
-                item_table(app, ui, page_rows, row_h, split_open, &mut bulk_sel);
+                item_table_hl(app, ui, page_rows, row_h, split_open, &mut bulk_sel, &highlight_terms);
                 jump_focused = pagination::render_bar(ui, &mut page_state, rows.len(), &page_range, &page_ids, &mut bulk_sel);
             });
             if split_open {
@@ -402,6 +409,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 ///
 /// 延迟收集铁律：`.show()` 闭包内严禁 `&mut app`，所有行交互收集为
 /// [`RowAction`] 后在闭包外统一经 [`row_actions::dispatch`] 执行。
+#[cfg(test)]
 fn item_table(
     app: &mut KeyVaultApp,
     ui: &mut Ui<'_>,
@@ -410,22 +418,34 @@ fn item_table(
     split_open: bool,
     bulk_sel: &mut Vec<String>,
 ) {
+    item_table_hl(app, ui, rows, row_h, split_open, bulk_sel, &[]);
+}
+
+fn item_table_hl(
+    app: &mut KeyVaultApp,
+    ui: &mut Ui<'_>,
+    rows: &[RowView],
+    row_h: f32,
+    split_open: bool,
+    bulk_sel: &mut Vec<String>,
+    highlight_terms: &[String],
+) {
     let cols_full = [
         TableColumn::new("").w(34).align(Align::Center),
-        TableColumn::new("名称").w_fill(),
-        TableColumn::new("类型").w(78),
-        TableColumn::new("用户名").w(136),
+        TableColumn::new(tr("名称")).w_fill(),
+        TableColumn::new(tr("类型")).w(78),
+        TableColumn::new(tr("用户名")).w(136),
         TableColumn::new("URL").w(190),
-        TableColumn::new("收藏").w(44).align(Align::Center),
-        TableColumn::new("更新").w(88),
-        TableColumn::new("操作").w(128).align(Align::Center),
+        TableColumn::new(tr("收藏")).w(44).align(Align::Center),
+        TableColumn::new(tr("更新")).w(88),
+        TableColumn::new(tr("操作")).w(128).align(Align::Center),
     ];
     let cols_split = [
         TableColumn::new("").w(34).align(Align::Center),
-        TableColumn::new("名称").w_fill(),
-        TableColumn::new("用户名").w(116),
-        TableColumn::new("收藏").w(42).align(Align::Center),
-        TableColumn::new("操作").w(124).align(Align::Center),
+        TableColumn::new(tr("名称")).w_fill(),
+        TableColumn::new(tr("用户名")).w(116),
+        TableColumn::new(tr("收藏")).w(42).align(Align::Center),
+        TableColumn::new(tr("操作")).w(124).align(Align::Center),
     ];
     let cols: &[TableColumn] = if split_open { &cols_split } else { &cols_full };
     let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 340.0);
@@ -435,7 +455,7 @@ fn item_table(
         .as_deref()
         .and_then(|sel| rows.iter().position(|r| r.id == sel));
     let row_selected_before = row_selected;
-    let accent = ui.theme().accent;
+    let (fg, muted_fg, accent) = (ui.theme().foreground, ui.theme().muted_foreground, ui.theme().accent);
     let selected_set: std::collections::HashSet<&str> = bulk_sel.iter().map(String::as_str).collect();
     let checked: Vec<bool> = rows.iter().map(|r| selected_set.contains(r.id.as_str())).collect();
     let mut pending_action: Option<RowAction> = None;
@@ -447,7 +467,7 @@ fn item_table(
         .show(|row, idx| {
             let r = &rows[idx];
             let is_selected = selected_id.as_deref() == Some(r.id.as_str());
-            if r.deleted { row.tooltip("回收站条目 · 可快捷恢复"); }
+            if r.deleted { row.tooltip(tr("回收站条目 · 可快捷恢复")); }
             row.cell(|ui| {
                 if bulk::checkbox(ui, &r.id, checked[idx]) != checked[idx] {
                     pending_action = Some(RowAction::ToggleBulk(r.id.clone()));
@@ -465,21 +485,20 @@ fn item_table(
                         } else {
                             ui.icon(r.icon).size(14).text_color(r.icon_color);
                         }
-                        let txt = ui.text(r.name.as_str()).text_sm().truncate().w_fill();
-                        if is_selected { let _ = txt.font_semibold(); }
+                        rows_cache::render_highlighted(ui, r.name.as_str(), highlight_terms, fg, accent, false, is_selected);
                     });
                 });
             });
         if !split_open {
-            row.text(r.kind_label).text_sm().muted();
+            row.text(tr(r.kind_label)).text_sm().muted();
         }
-        row.text(r.username.as_str()).text_sm().truncate();
+        row.cell(|ui| rows_cache::render_highlighted(ui, r.username.as_str(), highlight_terms, fg, accent, false, false));
         if !split_open {
-            row.text(r.url.as_str()).text_sm().mono().muted().truncate();
+            row.cell(|ui| rows_cache::render_highlighted(ui, r.url.as_str(), highlight_terms, muted_fg, accent, true, false));
         }
         row.cell(|ui| {
             ui.key(("row_star", r.id.as_str()), |ui| {
-                let tip = if r.favorite { "取消收藏" } else { "加入收藏" };
+                let tip = if r.favorite { tr("取消收藏") } else { tr("加入收藏") };
                 let (_, resp) = ui
                     .container(Style::row().p(4).rounded(4))
                     .children_with_response(|ui| {
@@ -497,22 +516,22 @@ fn item_table(
         row.cell(|ui| {
             ui.row().gap(2).items_center().justify_center().children(|ui| {
                 ui.key(("row_edit", r.id.as_str()), |ui| {
-                    if ui.button("").ghost().small().icon_only().icon(IconName::Edit).tooltip("编辑条目").clicked() {
+                    if ui.button("").ghost().small().icon_only().icon(IconName::Edit).tooltip(tr("编辑条目")).clicked() {
                         pending_action = Some(RowAction::Edit { id: r.id.clone(), reprompt: r.reprompt });
                     }
                 });
                 ui.key(("row_cp_user", r.id.as_str()), |ui| {
-                    if ui.button("").ghost().small().icon_only().icon(IconName::User).tooltip("复制用户名").disabled(!r.has_username).clicked() {
+                    if ui.button("").ghost().small().icon_only().icon(IconName::User).tooltip(tr("复制用户名")).disabled(!r.has_username).clicked() {
                         pending_action = Some(RowAction::CopyUsername(r.id.clone()));
                     }
                 });
                 ui.key(("row_cp_pw", r.id.as_str()), |ui| {
-                    if ui.button("").ghost().small().icon_only().icon(IconName::Key).tooltip("复制密码").disabled(!r.has_password).clicked() {
+                    if ui.button("").ghost().small().icon_only().icon(IconName::Key).tooltip(tr("复制密码")).disabled(!r.has_password).clicked() {
                         pending_action = Some(RowAction::CopyPassword { id: r.id.clone(), reprompt: r.reprompt });
                     }
                 });
                 ui.key(("row_del", r.id.as_str()), |ui| {
-                    let (icon, tip) = if r.deleted { (IconName::Refresh, "恢复条目") } else { (IconName::Trash, "移入回收站") };
+                    let (icon, tip) = if r.deleted { (IconName::Refresh, tr("恢复条目")) } else { (IconName::Trash, tr("移入回收站")) };
                     if ui.button("").ghost().small().icon_only().icon(icon).tooltip(tip).clicked() {
                         pending_action = Some(if r.deleted { RowAction::Restore(r.id.clone()) } else { RowAction::Trash(r.id.clone()) });
                     }

@@ -11,6 +11,7 @@ use cpui::{IconName, Tone, Ui};
 use crate::app::KeyVaultApp;
 use crate::browser;
 use crate::browser::passkeys::{PasskeyCandidate, PendingPasskeyKind};
+use crate::i18n::{is_en, tr};
 
 const PASSKEY_DIALOG: &str = "browser_passkey";
 
@@ -32,18 +33,18 @@ pub fn render_pair(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let id_key = pending.id_key.clone();
     let key = pending.key.clone();
     ui.dialog("browser_pair")
-        .title("浏览器配对请求")
+        .title(tr("浏览器配对请求"))
         .children(|ui| {
             // 说明文案。
-            ui.text("一个浏览器扩展正在请求关联 KeyVault，批准后可向本保险库请求登录凭据。")
+            ui.text(tr("一个浏览器扩展正在请求关联 KeyVault，批准后可向本保险库请求登录凭据。"))
                 .text_sm()
                 .muted()
                 .w_fill();
 
             // 密钥两行（base64，mono 截断）：识别公钥 = 浏览器永久身份，
             // 会话公钥 = 本次连接的临时密钥。
-            key_row(ui, "识别公钥", &id_key);
-            key_row(ui, "会话公钥", &key);
+            key_row(ui, tr("识别公钥"), &id_key);
+            key_row(ui, tr("会话公钥"), &key);
 
             // 底部按钮行：拒绝（danger）/ 批准（primary）。
             // dialog children 闭包允许 `&mut app`（非 table 闭包）；
@@ -51,21 +52,21 @@ pub fn render_pair(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 下一帧起本函数早退，弹窗自动关闭。
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
                 if ui
-                    .button("拒绝")
+                    .button(tr("拒绝"))
                     .danger()
                     .small()
                     .icon(IconName::Ban)
-                    .tooltip("拒绝本次配对")
+                    .tooltip(tr("拒绝本次配对"))
                     .clicked()
                 {
                     browser::resolve_pending_pairing(app, false);
                 }
                 if ui
-                    .button("批准")
+                    .button(tr("批准"))
                     .primary()
                     .small()
                     .icon(IconName::ShieldCheck)
-                    .tooltip("批准并关联")
+                    .tooltip(tr("批准并关联"))
                     .clicked()
                 {
                     browser::resolve_pending_pairing(app, true);
@@ -97,7 +98,7 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 selected,
                 ..
             } => (
-                "通行密钥登录确认",
+                tr("通行密钥登录确认"),
                 true,
                 rp_id.clone(),
                 String::new(),
@@ -115,7 +116,7 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 user_display_name,
                 ..
             } => (
-                "创建通行密钥",
+                tr("创建通行密钥"),
                 false,
                 rp_id.clone(),
                 rp_name.clone(),
@@ -139,12 +140,12 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     ui.dialog(PASSKEY_DIALOG).title(title).children(|ui| {
         if is_get {
-            ui.text("浏览器正在请求使用以下通行密钥完成身份验证，请核对站点域名后确认。")
+            ui.text(tr("浏览器正在请求使用以下通行密钥完成身份验证，请核对站点域名后确认。"))
                 .text_sm()
                 .muted()
                 .w_fill();
-            key_row(ui, "站点 (RP ID)", &rp_id);
-            key_row(ui, "来源 (Origin)", &origin);
+            key_row(ui, tr("站点 (RP ID)"), &rp_id);
+            key_row(ui, tr("来源 (Origin)"), &origin);
 
             if candidates.len() > 4 {
                 ui.scroll().w_fill().h(180.0).gap(6).children(|ui| {
@@ -157,11 +158,11 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
 
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                if ui.button("取消（改用浏览器）").outline().small().clicked() {
+                if ui.button(tr("取消（改用浏览器）")).outline().small().clicked() {
                     decision = Some(false);
                 }
                 if ui
-                    .button("确认登录")
+                    .button(tr("确认登录"))
                     .primary()
                     .small()
                     .icon(IconName::ShieldCheck)
@@ -171,26 +172,26 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
             });
         } else {
-            ui.text("浏览器正在请求为以下站点创建并保存新的通行密钥。")
+            ui.text(tr("浏览器正在请求为以下站点创建并保存新的通行密钥。"))
                 .text_sm()
                 .muted()
                 .w_fill();
-            key_row(ui, "站点 (RP ID)", &rp_id);
+            key_row(ui, tr("站点 (RP ID)"), &rp_id);
             if !rp_name.is_empty() && rp_name != rp_id {
-                key_row(ui, "站点名称", &rp_name);
+                key_row(ui, tr("站点名称"), &rp_name);
             }
-            key_row(ui, "来源 (Origin)", &origin);
-            key_row(ui, "用户名", &user_name);
+            key_row(ui, tr("来源 (Origin)"), &origin);
+            key_row(ui, tr("用户名"), &user_name);
             if !user_display_name.is_empty() && user_display_name != user_name {
-                key_row(ui, "显示名", &user_display_name);
+                key_row(ui, tr("显示名"), &user_display_name);
             }
 
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                if ui.button("取消").outline().small().clicked() {
+                if ui.button(tr("取消")).outline().small().clicked() {
                     decision = Some(false);
                 }
                 if ui
-                    .button("创建并保存")
+                    .button(tr("创建并保存"))
                     .primary()
                     .small()
                     .icon(IconName::ShieldCheck)
@@ -228,7 +229,7 @@ fn render_candidates(
         {
             format!("{} ({})", cand.user_name, cand.user_display_name)
         } else if cand.user_name.is_empty() {
-            "（未命名凭据）".to_owned()
+            tr("（未命名凭据）").to_owned()
         } else {
             cand.user_name.clone()
         };
@@ -243,7 +244,12 @@ fn render_candidates(
                     *picked = Some(idx);
                 }
                 ui.badge(cand.alg_label).tone(Tone::Neutral);
-                ui.text(format!("签名 {} 次", cand.sign_count)).text_sm().muted();
+                let cnt_txt = if is_en() {
+                    format!("Signed {} times", cand.sign_count)
+                } else {
+                    format!("签名 {} 次", cand.sign_count)
+                };
+                ui.text(cnt_txt).text_sm().muted();
             });
         });
     }

@@ -5,10 +5,50 @@
 //! - 剪贴板三件套：复制即启动自动清空倒计时；
 //! - `touch_auto_lock`：用户活跃时推迟自动锁定截止时刻。
 
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::app::KeyVaultApp;
 use crate::platform;
+
+/// 剪贴板保活重申周期（秒）。
+const CLIPBOARD_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 剪贴板保活记录（仅在启用 `clipboard_keep_alive` 时驻留，Drop 自动擦除）。
+struct ClipKeepAlive {
+    secret: Zeroizing<String>,
+    hash: [u8; 32],
+    last_refresh: Instant,
+}
+
+static CLIP_KEEP_ALIVE: Mutex<Option<ClipKeepAlive>> = Mutex::new(None);
+
+fn lock_keep_alive() -> std::sync::MutexGuard<'static, Option<ClipKeepAlive>> {
+    CLIP_KEEP_ALIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn should_refresh_keep_alive(
+    enabled: bool,
+    deadline: Option<Instant>,
+    last_refresh: Instant,
+    now: Instant,
+) -> bool {
+    enabled
+        && deadline.is_some_and(|dl| now < dl)
+        && now.saturating_duration_since(last_refresh) >= CLIPBOARD_KEEP_ALIVE_INTERVAL
+}
+
+fn clipboard_matches_secret(current: &str, expected_hash: &[u8; 32]) -> bool {
+    let actual = sha256_bytes(current.as_bytes());
+    keyvault_core::crypto::constant_time_eq(&actual, expected_hash)
+}
 
 impl KeyVaultApp {
     /// 剪贴板清空秒数（设置草稿优先）。
@@ -19,9 +59,19 @@ impl KeyVaultApp {
     /// 复制文本到剪贴板并启动自动清空倒计时。
     pub fn copy_secret(&mut self, text: &str, label: &str) {
         if platform::copy_text(text) {
+            let now = Instant::now();
             self.clipboard_deadline =
-                Some(Instant::now() + std::time::Duration::from_secs(self.clipboard_secs()));
+                Some(now + Duration::from_secs(self.clipboard_secs()));
             self.clipboard_label = label.to_owned();
+            if self.cfg.clipboard_keep_alive {
+                *lock_keep_alive() = Some(ClipKeepAlive {
+                    secret: Zeroizing::new(text.to_owned()),
+                    hash: sha256_bytes(text.as_bytes()),
+                    last_refresh: now,
+                });
+            } else {
+                self.drop_clipboard_keep_alive();
+            }
             self.toast_ok(
                 "已复制",
                 format!("{label} 已进入剪贴板，{} 秒后自动清空", self.clipboard_secs()),
@@ -31,8 +81,60 @@ impl KeyVaultApp {
         }
     }
 
+    /// 丢弃剪贴板保活驻留副本（Drop 自动擦除内存）。
+    pub(crate) fn drop_clipboard_keep_alive(&self) {
+        *lock_keep_alive() = None;
+    }
+
+    /// 剪贴板保活轮询（P2-13）：到期前每 10 秒核验 SHA-256 哈希；
+    /// 仍为本应用复制的秘密则重申所有权，一旦内容变化或读取失败立即丢弃。
+    pub fn poll_clipboard_keep_alive(&mut self) {
+        let now = Instant::now();
+        if !self.cfg.clipboard_keep_alive
+            || self.clipboard_deadline.is_none_or(|dl| now >= dl)
+        {
+            self.drop_clipboard_keep_alive();
+            return;
+        }
+        let candidate = {
+            let guard = lock_keep_alive();
+            let Some(entry) = guard.as_ref() else {
+                return;
+            };
+            if !should_refresh_keep_alive(
+                self.cfg.clipboard_keep_alive,
+                self.clipboard_deadline,
+                entry.last_refresh,
+                now,
+            ) {
+                return;
+            }
+            (entry.secret.clone(), entry.hash)
+        };
+        let (secret, expected_hash) = candidate;
+        let refreshed = arboard::Clipboard::new().ok().and_then(|mut cb| {
+            let current = Zeroizing::new(cb.get_text().ok()?);
+            if !clipboard_matches_secret(&current, &expected_hash) {
+                return None;
+            }
+            cb.set_text(secret.as_str().to_owned()).ok()?;
+            Some(())
+        });
+        let mut guard = lock_keep_alive();
+        if let Some(entry) = guard.as_mut()
+            && entry.hash == expected_hash
+        {
+            if refreshed.is_some() {
+                entry.last_refresh = now;
+            } else {
+                *guard = None;
+            }
+        }
+    }
+
     /// 立即清空剪贴板。
     pub fn clear_clipboard_now(&mut self) {
+        self.drop_clipboard_keep_alive();
         platform::clear_clipboard();
         self.clipboard_deadline = None;
         self.clipboard_label.clear();
@@ -51,6 +153,7 @@ impl KeyVaultApp {
 
     /// 解锁成功后的统一收尾：刷新托盘、重置自动锁定并唤醒等待中的浏览器请求。
     pub(crate) fn on_vault_unlocked(&mut self) {
+        crate::generator_state::load_history_from_vault(self);
         self.refresh_tray();
         self.touch_auto_lock();
         crate::browser::notify_unlocked(self);
@@ -119,13 +222,17 @@ impl KeyVaultApp {
         crate::views::modals_account_edit::clear_on_lock();
         crate::views::modals_auth_request::clear_on_lock();
         crate::favicons::clear_on_lock();
+        crate::brand_icons::clear_on_lock();
         crate::views::daemon_vault::clear_on_lock();
         crate::remote_sync_ui::clear_on_lock();
         // Wave10 审查修复：reprompt 门 / 2FA 待决 / 体检 busy / relay 在途。
         crate::views::modals_reprompt::clear_on_lock();
         crate::views::modals_twofa::clear_on_lock();
+        crate::views::modals::modals_edit_extra::clear_on_lock();
         crate::views::watchtower::clear_on_lock();
+        crate::autotype::window::clear_last_target();
         crate::views::generator_relay::clear_pending();
+        crate::views::lock::clear_on_lock();
         // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。
         self.lock_epoch += 1;
         self.clear_clipboard_now();
@@ -139,6 +246,7 @@ impl KeyVaultApp {
         crate::views::vault::clear_preview();
         crate::views::vault::clear_rows_cache();
         crate::favicons::clear_on_lock();
+        crate::brand_icons::clear_on_lock();
     }
 
     /// 主窗关闭收尾：按需锁定、释放 UI 缓存、保存配置并登记待触发堆回收。
@@ -364,5 +472,24 @@ mod tests {
         app.on_main_window_closed();
         assert!(app.should_quit);
         assert!(!app.trim_heap_pending);
+    }
+
+    #[test]
+    fn clipboard_keep_alive_predicates_and_hash_match() {
+        let now = std::time::Instant::now();
+        let dl = Some(now + std::time::Duration::from_secs(30));
+        let old = now - std::time::Duration::from_secs(10);
+        let fresh = now - std::time::Duration::from_secs(9);
+
+        assert!(super::should_refresh_keep_alive(true, dl, old, now));
+        assert!(!super::should_refresh_keep_alive(false, dl, old, now));
+        assert!(!super::should_refresh_keep_alive(true, Some(now), old, now));
+        assert!(!super::should_refresh_keep_alive(true, None, old, now));
+        assert!(!super::should_refresh_keep_alive(true, dl, fresh, now));
+
+        let hash = super::sha256_bytes(b"hunter2");
+        assert!(super::clipboard_matches_secret("hunter2", &hash));
+        assert!(!super::clipboard_matches_secret("user-copied-text", &hash));
+        assert!(!super::clipboard_matches_secret("", &hash));
     }
 }

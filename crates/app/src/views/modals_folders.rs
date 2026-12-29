@@ -13,6 +13,7 @@ use cpui::{IconName, Side, Tone, Ui};
 use keyvault_core::model::{Folder, Vault};
 
 use crate::app::{KeyVaultApp, ToastTone};
+use crate::i18n::{is_en, tr};
 
 /// 管理面板 sheet key（全局 dialog 命名空间）。
 pub(crate) const SHEET_ID: &str = "folders_manage";
@@ -63,29 +64,32 @@ fn wake_ui() {
     }
 }
 
-/// 远端 CRUD 卸载到 UiBus 后台线程（P1-10：此前 `create_folder` 等同步
-/// HTTP 直接卡 UI 渲染帧；无 Bitwarden 会话 = 纯本地账户，静默跳过）。
+/// 远端 CRUD 卸载到 UiBus 后台线程（401 自动续期重试一次；无会话则静默跳过）。
 fn spawn_remote_op(app: &KeyVaultApp, op: RemoteOp, local_id: &str, name: &str) {
-    let (Some(bus), Some(client)) = (app.bus.clone(), app.bw_session.clone()) else {
+    let (Some(bus), Some(mut client)) = (app.bus.clone(), app.bw_session.clone()) else {
         return;
     };
-    let local_id = local_id.to_owned();
-    let name = name.to_owned();
+    let (local_id, name, epoch, account_id) =
+        (local_id.to_owned(), name.to_owned(), app.lock_epoch, app.bw_session_account.clone());
+    let initial_refresh = client.refresh_token().map(str::to_owned);
     bus.spawn(move |_bus| {
         let done = match op {
-            RemoteOp::Create => match client.create_folder(&name) {
+            RemoteOp::Create => match client.retry_on_401(|c| c.create_folder(&name)) {
                 Ok(remote_id) => RemoteDone { op, local_id, remote_id: Some(remote_id), error: None },
                 Err(e) => RemoteDone { op, local_id, remote_id: None, error: Some(e.to_string()) },
             },
-            RemoteOp::Rename => match client.rename_folder(&local_id, &name) {
+            RemoteOp::Rename => match client.retry_on_401(|c| c.rename_folder(&local_id, &name)) {
                 Ok(()) => RemoteDone { op, local_id, remote_id: None, error: None },
                 Err(e) => RemoteDone { op, local_id, remote_id: None, error: Some(e.to_string()) },
             },
-            RemoteOp::Delete => match client.delete_folder(&local_id) {
+            RemoteOp::Delete => match client.retry_on_401(|c| c.delete_folder(&local_id)) {
                 Ok(()) => RemoteDone { op, local_id, remote_id: None, error: None },
                 Err(e) => RemoteDone { op, local_id, remote_id: None, error: Some(e.to_string()) },
             },
         };
+        if let Some(acc) = account_id && client.refresh_token() != initial_refresh.as_deref() {
+            crate::views::accounts_sync::record_rotated_session(epoch, acc, client);
+        }
         REMOTE_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
         wake_ui();
     });
@@ -100,10 +104,13 @@ fn apply_remote_outcomes(app: &mut KeyVaultApp) {
         let RemoteDone { op, local_id, remote_id, error } = done;
         match (error, remote_id) {
             (Some(err), _) => {
-                app.toast_err(
-                    format!("远端文件夹{}失败", op.label()),
-                    format!("本地改动已生效；远端未同步：{err}"),
-                );
+                let (title, body) = if is_en() {
+                    let verb = match op { RemoteOp::Create => "create", RemoteOp::Rename => "rename", RemoteOp::Delete => "delete" };
+                    (format!("Failed to {verb} remote folder"), format!("Local change saved; remote not synced: {err}"))
+                } else {
+                    (format!("远端文件夹{}失败", op.label()), format!("本地改动已生效；远端未同步：{err}"))
+                };
+                app.toast_err(title, body);
             }
             (None, Some(remote_id)) => {
                 // Create 成功：远端 UUID 回写本地 id（三处同步改写）。
@@ -176,7 +183,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 远端回报消费在 sheet 之外——面板已关时远端 UUID 回写同样要落地。
     apply_remote_outcomes(app);
     ui.sheet(SHEET_ID)
-        .title("文件夹管理")
+        .title(tr("文件夹管理"))
         .side(Side::Right)
         .size(480.0)
         .children(|ui| {
@@ -197,7 +204,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 selected_section(app, ui, &mut st);
             }
             ui.spacer();
-            ui.text("删除 / 合并会把条目迁移到目标文件夹，不会删除条目本身。")
+            ui.text(tr("删除 / 合并会把条目迁移到目标文件夹，不会删除条目本身。"))
                 .text_sm()
                 .muted();
             ui.local_mut("folders_ui", FoldersUi::default, |s| *s = st);
@@ -208,9 +215,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn tree_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
     let Some(vault) = app.vault.as_ref() else { return };
     let rows = flatten(vault);
-    ui.text("文件夹树").text_sm().font_semibold();
+    ui.text(tr("文件夹树")).text_sm().font_semibold();
     if rows.is_empty() {
-        ui.text("尚无文件夹；在下方新建第一个。").text_sm().muted();
+        ui.text(tr("尚无文件夹；在下方新建第一个。")).text_sm().muted();
         return;
     }
     ui.scroll().w_fill().h(180.0).children(|ui| {
@@ -222,7 +229,7 @@ fn tree_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
                     ui.text(format!("{}{}", "    ".repeat(*depth), if *depth == 0 { "" } else { "└ " }))
                         .text_sm();
                     let selected = st.sel == id;
-                    let name = if folder.name.is_empty() { "（未命名）" } else { folder.name.as_str() };
+                    let name = if folder.name.is_empty() { tr("（未命名）") } else { folder.name.as_str() };
                     let btn = if selected {
                         ui.button(name).small().primary()
                     } else {
@@ -231,7 +238,8 @@ fn tree_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
                     if btn.w_fill().clicked() {
                         pending_sel = Some(id.clone());
                     }
-                    ui.badge(format!("{count} 项")).tone(Tone::Neutral);
+                    let cnt_txt = if is_en() { format!("{count} items") } else { format!("{count} 项") };
+                    ui.badge(cnt_txt).tone(Tone::Neutral);
                 });
             });
         }
@@ -254,14 +262,14 @@ fn tree_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
 
 /// 新建区（名称 + 父级下拉）。
 fn new_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
-    ui.text("新建文件夹").text_sm().font_semibold();
+    ui.text(tr("新建文件夹")).text_sm().font_semibold();
     let parent_opts = parent_options(app, None);
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text_input(&mut st.name_buf)
-            .placeholder("文件夹名称")
+            .placeholder(tr("文件夹名称"))
             .w_fill();
         ui.select(&mut st.new_parent, &parent_opts).w(140).changed();
-        if ui.button("新建").primary().small().icon(IconName::FolderPlus).clicked() {
+        if ui.button(tr("新建")).primary().small().icon(IconName::FolderPlus).clicked() {
             create_folder(app, st);
         }
     });
@@ -277,14 +285,14 @@ fn selected_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) 
         .map(|f| f.name.clone())
         .unwrap_or_default();
     ui.separator();
-    ui.text(format!("操作：「{}」", if name.is_empty() { "未命名" } else { &name }))
-        .text_sm()
-        .font_semibold();
+    let shown = if name.is_empty() { tr("未命名") } else { &name };
+    let op_hdr = if is_en() { format!("Actions: \"{shown}\"") } else { format!("操作：「{shown}」") };
+    ui.text(op_hdr).text_sm().font_semibold();
     // 重命名（P1-10：改用独立的 rename_buf，不再与新建框共用草稿）。
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text("重命名").text_sm().muted().w(64);
+        ui.text(tr("重命名")).text_sm().muted().w(64);
         ui.text_input(&mut st.rename_buf).w_fill();
-        if ui.button("改名").outline().small().icon(IconName::Edit).clicked() {
+        if ui.button(tr("改名")).outline().small().icon(IconName::Edit).clicked() {
             rename_folder(app, st);
         }
     });
@@ -292,35 +300,35 @@ fn selected_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) 
     // 调整父级（选项排除自身与后代，防成环）。
     let reparent_opts = parent_options(app, Some(&sel));
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text("父级").text_sm().muted().w(64);
+        ui.text(tr("父级")).text_sm().muted().w(64);
         ui.select(&mut st.reparent, &reparent_opts).w_fill().changed();
-        if ui.button("调整").outline().small().icon(IconName::ChevronUp).clicked() {
+        if ui.button(tr("调整")).outline().small().icon(IconName::ChevronUp).clicked() {
             reparent_folder(app, st);
         }
     });
     // 合并到（目标排除自身与后代）。
     let merge_opts = parent_options(app, Some(&sel));
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text("合并到").text_sm().muted().w(64);
+        ui.text(tr("合并到")).text_sm().muted().w(64);
         ui.select(&mut st.merge_into, &merge_opts).w_fill().changed();
-        if ui.button("合并").outline().small().icon(IconName::GitMerge).clicked() {
+        if ui.button(tr("合并")).outline().small().icon(IconName::GitMerge).clicked() {
             merge_folder(app, st);
         }
     });
     // 删除（二次确认）。
     if !st.confirm_delete {
         ui.row().w_fill().gap(8).children(|ui| {
-            if ui.button("删除文件夹").danger().small().icon(IconName::Trash).clicked() {
+            if ui.button(tr("删除文件夹")).danger().small().icon(IconName::Trash).clicked() {
                 st.confirm_delete = true;
             }
         });
     } else {
-        ui.alert("确认删除该文件夹？其中的条目与子文件夹将上移一层。").warning();
+        ui.alert(tr("确认删除该文件夹？其中的条目与子文件夹将上移一层。")).warning();
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            if ui.button("取消").outline().small().clicked() {
+            if ui.button(tr("取消")).outline().small().clicked() {
                 st.confirm_delete = false;
             }
-            if ui.button("确认删除").danger().small().clicked() {
+            if ui.button(tr("确认删除")).danger().small().clicked() {
                 delete_folder(app, st);
                 st.confirm_delete = false;
             }
@@ -331,7 +339,7 @@ fn selected_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) 
 /// 父级下拉选项：根 + 全部文件夹；`exclude_and_below` 给出时排除自身与
 /// 其全部后代（调整父级 / 合并目标防成环）。
 fn parent_options(app: &KeyVaultApp, exclude_and_below: Option<&str>) -> Vec<(String, String)> {
-    let mut opts = vec![(String::new(), "（根目录）".to_owned())];
+    let mut opts = vec![(String::new(), tr("（根目录）").to_owned())];
     let Some(vault) = app.vault.as_ref() else { return opts };
     if let Some(ex) = exclude_and_below {
         let banned = descendants(vault, ex);
@@ -432,7 +440,7 @@ fn would_cycle(vault: &Vault, id: &str, new_parent: &str) -> bool {
 fn create_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     let name = st.name_buf.trim().to_owned();
     if name.is_empty() {
-        app.push_toast(ToastTone::Warning, "名称不能为空", "请填写文件夹名称");
+        app.push_toast(ToastTone::Warning, tr("名称不能为空"), tr("请填写文件夹名称"));
         return;
     }
     let parent = (!st.new_parent.is_empty()).then(|| st.new_parent.clone());
@@ -449,13 +457,14 @@ fn create_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     st.name_buf.clear();
     // 远端创建异步卸载；返回的远端 UUID 经 apply_remote_outcomes 回写。
     spawn_remote_op(app, RemoteOp::Create, &id, &name);
-    persist(app, &format!("已新建「{name}」"));
+    let msg = if is_en() { format!("Created \"{name}\"") } else { format!("已新建「{name}」") };
+    persist(app, &msg);
 }
 
 fn rename_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     let name = st.rename_buf.trim().to_owned();
     if name.is_empty() {
-        app.push_toast(ToastTone::Warning, "名称不能为空", "请填写文件夹名称");
+        app.push_toast(ToastTone::Warning, tr("名称不能为空"), tr("请填写文件夹名称"));
         return;
     }
     let sel = st.sel.clone();
@@ -473,7 +482,8 @@ fn rename_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
         });
     if renamed {
         spawn_remote_op(app, RemoteOp::Rename, &sel, &name);
-        persist(app, &format!("已重命名为「{name}」"));
+        let msg = if is_en() { format!("Renamed to \"{name}\"") } else { format!("已重命名为「{name}」") };
+        persist(app, &msg);
     }
 }
 
@@ -481,7 +491,7 @@ fn reparent_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     let (sel, target) = (st.sel.clone(), st.reparent.clone());
     let Some(vault) = app.vault.as_ref() else { return };
     if would_cycle(vault, &sel, &target) {
-        app.push_toast(ToastTone::Warning, "不能成环", "目标不能是自身或其子文件夹");
+        app.push_toast(ToastTone::Warning, tr("不能成环"), tr("目标不能是自身或其子文件夹"));
         return;
     }
     let parent = (!target.is_empty()).then_some(target);
@@ -490,39 +500,55 @@ fn reparent_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     {
         f.parent_id = parent;
     }
-    persist(app, "已调整父级");
+    persist(app, tr("已调整父级"));
 }
 
 fn merge_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     let (src, dst) = (st.sel.clone(), st.merge_into.clone());
     if src.is_empty() || dst.is_empty() || src == dst {
-        app.push_toast(ToastTone::Warning, "请选择合并目标", "目标须为其他文件夹");
+        app.push_toast(ToastTone::Warning, tr("请选择合并目标"), tr("目标须为其他文件夹"));
         return;
     }
     let Some(vault) = app.vault.as_ref() else { return };
     if descendants(vault, &src).contains(&dst) {
-        app.push_toast(ToastTone::Warning, "不能合并到子文件夹", "请选择平级或上层文件夹");
+        app.push_toast(ToastTone::Warning, tr("不能合并到子文件夹"), tr("请选择平级或上层文件夹"));
         return;
     }
+    let is_bidir = app.bw_session.is_some()
+        && app.bw_session_account.as_deref().is_some_and(|acc| {
+            vault.sync_mode(acc) == keyvault_core::model::SyncMode::Bidirectional
+        });
     merge_folder_impl(app, &src, &dst);
     st.sel = dst;
-    if app.bw_session.is_some() {
-        app.push_toast(
-            ToastTone::Info,
-            "合并仅本地生效",
-            "Bitwarden 远端文件夹结构请在下次同步后核对（条目归属未打脏标记）",
-        );
+    if is_bidir {
+        spawn_remote_op(app, RemoteOp::Delete, &src, "");
+        persist(app, tr("合并完成：条目已标记同步，远端源文件夹已排入删除"));
+    } else {
+        if app.bw_session.is_some() {
+            app.push_toast(
+                ToastTone::Info,
+                tr("仅本地生效"),
+                tr("当前账户为只读模式，未删除远端文件夹"),
+            );
+        }
+        persist(app, tr("合并完成：条目与子文件夹已迁移"));
     }
-    persist(app, "合并完成：条目与子文件夹已迁移");
 }
 
-/// 合并实现：src 条目 → dst；src 子文件夹挂到 dst 下；删除 src。
+/// 合并实现：src 条目 → dst（更新 `updated_at` 并打脏标记）；src 子文件夹挂到 dst 下；删除 src。
 fn merge_folder_impl(app: &mut KeyVaultApp, src: &str, dst: &str) {
     let Some(vault) = app.vault.as_mut() else { return };
+    let now = chrono::Utc::now();
+    let mut moved_ids = Vec::new();
     for item in &mut vault.items {
         if item.folder_id.as_deref() == Some(src) {
             item.folder_id = Some(dst.to_owned());
+            item.updated_at = now;
+            moved_ids.push(item.id.clone());
         }
+    }
+    for id in moved_ids {
+        keyvault_core::bitwarden::sync::mark_dirty(vault, &id);
     }
     for f in &mut vault.folders {
         if f.parent_id.as_deref() == Some(src) {
@@ -554,15 +580,15 @@ fn delete_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     }
     st.sel.clear();
     spawn_remote_op(app, RemoteOp::Delete, &sel, "");
-    persist(app, "文件夹已删除（条目上移一层）");
+    persist(app, tr("文件夹已删除（条目上移一层）"));
 }
 
 /// 落盘 + 刷新 + 远端提示。
 fn persist(app: &mut KeyVaultApp, ok_msg: &str) {
     if let Err(e) = app.save_vault() {
-        app.toast_err("保存失败", e.to_string());
+        app.toast_err(tr("保存失败"), e.to_string());
     } else {
-        app.toast_ok("文件夹", ok_msg.to_owned());
+        app.toast_ok(tr("文件夹"), ok_msg.to_owned());
     }
 }
 
@@ -605,6 +631,7 @@ mod tests {
             archived_at: None,
             password_history: Vec::new(),
             uri_match_modes: Default::default(),
+            custom_icon: None,
         }
     }
 
@@ -650,11 +677,20 @@ mod tests {
         assert!(descendants(&v, "f3").is_empty());
     }
 
-    /// 合并：条目迁移 + 子文件夹上挂 + 源删除（经 app 包装调用纯实现）。
+    /// 合并：条目迁移 + 标记脏位 + 子文件夹上挂 + 源删除。
     #[test]
     fn merge_moves_items_and_children() {
         let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
-        app.vault = Some(vault());
+        let mut v = vault();
+        v.sync_state.mappings.insert(
+            "i1".to_owned(),
+            keyvault_core::model::CipherMapping {
+                cipher_id: "c1".to_owned(),
+                revision_date: chrono::Utc::now(),
+                dirty: false,
+            },
+        );
+        app.vault = Some(v);
         merge_folder_impl(&mut app, "f1", "f3");
         let v = app.vault.as_ref().unwrap();
         assert!(v.folders.iter().all(|f| f.id != "f1"), "源文件夹已删除");
@@ -662,6 +698,7 @@ mod tests {
         assert_eq!(f2.parent_id.as_deref(), Some("f3"), "子文件夹挂到目标下");
         assert_eq!(v.item("i1").unwrap().folder_id.as_deref(), Some("f3"));
         assert_eq!(v.item("i2").unwrap().folder_id.as_deref(), Some("f2"));
+        assert!(v.sync_state.mappings.get("i1").is_some_and(|m| m.dirty), "迁移条目应打脏标记");
     }
 
     /// 删除：条目与子文件夹上移一层（无父 → 根）。

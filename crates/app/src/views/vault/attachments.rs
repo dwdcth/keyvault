@@ -33,17 +33,19 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use cpui::{FileDialog, IconName, Style, Ui};
+use cpui::{FileDialog, IconName, Ui};
 use keyvault_core::model::AttachmentMeta;
+use zeroize::Zeroize as _;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::fmt_bytes;
+
+#[path = "attachments_preview.rs"]
+pub(crate) mod preview;
 
 /// label 列宽（与 `detail.rs` 的 `LABEL_W` 约定一致）。
 const LABEL_W: f32 = 84.0;
-
-/// 内联文本预览滚动区高度（逻辑像素）。
-const PREVIEW_BOX_H: f32 = 160.0;
 
 /// 待导出目标（`"attach_save"` 单键 + 模块级 pending 槽）。
 struct ExportTarget {
@@ -54,11 +56,11 @@ struct ExportTarget {
 /// 待导出目标槽（单线程 UI 帧内使用；Mutex 仅用于安全内部可变性）。
 static PENDING_EXPORT: Mutex<Option<ExportTarget>> = Mutex::new(None);
 
-/// 预览态缓存：文本 `Some(text)` / 二进制 `None`。
+/// 预览态缓存（文本 / 图片位图 / ZIP / PDF / 十六进制转储）。
 struct PreviewState {
     item_id: String,
     attachment_id: String,
-    text: Option<String>,
+    content: preview::PreviewContent,
 }
 
 /// 预览态槽（模块级，按条目 + 附件双 ID 归属）。
@@ -146,28 +148,36 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // ===== 标题行：附件 + 空态/计数 + 上传入口 =====
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("附件").text_sm().muted().w(LABEL_W);
+        ui.text(tr("附件")).text_sm().muted().w(LABEL_W);
         if attachments.is_empty() {
-            ui.text("暂无附件").text_sm().muted().w_fill();
+            ui.text(tr("暂无附件")).text_sm().muted().w_fill();
         } else {
-            ui.text(format!("{} 个附件", attachments.len()))
+            ui.text(if is_en() {
+                if attachments.len() == 1 {
+                    "1 attachment".to_owned()
+                } else {
+                    format!("{} attachments", attachments.len())
+                }
+            } else {
+                format!("{} 个附件", attachments.len())
+            })
                 .text_sm()
                 .muted()
                 .w_fill();
         }
         if can_operate {
             if ui
-                .button("上传附件")
+                .button(tr("上传附件"))
                 .outline()
                 .small()
                 .icon(IconName::Upload)
-                .tooltip("选择文件并加密存入独立附件目录")
+                .tooltip(tr("选择文件并加密存入独立附件目录"))
                 .clicked()
             {
                 actions.push(Action::Upload);
             }
         } else {
-            ui.text("缺少主密码或保险库文件，附件操作不可用")
+            ui.text(tr("缺少主密码或保险库文件，附件操作不可用"))
                 .text_sm()
                 .muted();
         }
@@ -229,7 +239,7 @@ fn attachment_row(
             } else {
                 IconName::Eye
             })
-            .tooltip(if previewing { "收起预览" } else { "预览附件" })
+            .tooltip(if previewing { tr("收起预览") } else { tr("预览附件") })
             .clicked()
         {
             actions.push(Action::TogglePreview {
@@ -243,7 +253,7 @@ fn attachment_row(
             .small()
             .icon_only()
             .icon(IconName::Download)
-            .tooltip("导出附件")
+            .tooltip(tr("导出附件"))
             .clicked()
         {
             actions.push(Action::Download {
@@ -258,7 +268,7 @@ fn attachment_row(
             .small()
             .icon_only()
             .icon(IconName::Trash)
-            .tooltip("删除附件")
+            .tooltip(tr("删除附件"))
             .clicked()
         {
             actions.push(Action::Delete {
@@ -268,27 +278,9 @@ fn attachment_row(
     });
 }
 
-/// 内联预览块：文本 → 只读滚动区；二进制 → 提示文案。
+/// 内联预览块：按附件内容分派至多格式预览渲染器（P2-19）。
 fn preview_block(ui: &mut Ui<'_>, t: &cpui::Theme, pv: &PreviewState) {
-    match &pv.text {
-        Some(text) => {
-            let box_style = Style::column()
-                .w_fill()
-                .p(10)
-                .gap(4)
-                .bg(t.muted)
-                .border(1, t.border)
-                .rounded(t.radius_sm);
-            ui.container(box_style).children(|ui| {
-                ui.scroll().w_fill().h(PREVIEW_BOX_H).children(|ui| {
-                    ui.text(text).text_sm().mono().w_fill().selectable();
-                });
-            });
-        }
-        None => {
-            ui.text("二进制附件（不支持预览）").text_sm().muted();
-        }
-    }
+    preview::render_preview(ui, t, &pv.content);
 }
 
 /// 文件对话框结果轮询：上传（`attach_upload`）与导出（`attach_save`）。
@@ -315,7 +307,7 @@ fn dispatch(app: &mut KeyVaultApp, ui: &mut Ui<'_>, item_id: &str, action: Actio
         Action::Upload => {
             ui.show_file_dialog(
                 "attach_upload",
-                FileDialog::open_file().title("选择要加密上传的附件"),
+                FileDialog::open_file().title(tr("选择要加密上传的附件")),
             );
         }
         Action::Download {
@@ -326,7 +318,7 @@ fn dispatch(app: &mut KeyVaultApp, ui: &mut Ui<'_>, item_id: &str, action: Actio
             ui.show_file_dialog(
                 "attach_save",
                 FileDialog::save_file()
-                    .title("导出解密后的附件")
+                    .title(tr("导出解密后的附件"))
                     .file_name(safe_dialog_name(&name)),
             );
         }
@@ -351,20 +343,23 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
         return;
     }
     let Some((key, vault_path)) = attachment_key_and_path(app) else {
-        app.toast_err("上传失败", "附件密钥不可用（缺少主密码或保险库文件）");
+        app.toast_err(tr("上传失败"), tr("附件密钥不可用（缺少主密码或保险库文件）"));
         return;
     };
     let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => {
-            app.toast_err("上传失败", format!("读取文件失败: {e}"));
+            app.toast_err(
+                tr("上传失败"),
+                if is_en() { format!("Failed to read file: {e}") } else { format!("读取文件失败: {e}") },
+            );
             return;
         }
     };
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "附件".to_owned());
+        .unwrap_or_else(|| tr("附件").to_owned());
     let mime = guess_mime(&name);
     // P1-14：走用户配置的附件上限（设置页「附件上传上限」），不再固定
     // core 默认 16 MiB——`attachment_max_mb` 配置此前不生效。
@@ -376,7 +371,7 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
     ) {
         Ok(m) => m,
         Err(e) => {
-            app.toast_err("上传失败", e.to_string());
+            app.toast_err(tr("上传失败"), e.to_string());
             return;
         }
     };
@@ -385,7 +380,7 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
     }
     match app.save_vault() {
         Ok(()) => app.toast_ok(
-            "附件已上传",
+            tr("附件已上传"),
             format!("{} · {}", meta.name, fmt_bytes(meta.size_bytes)),
         ),
         Err(e) => {
@@ -397,7 +392,10 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
             }
             let vault_path = storage_vault_path(app);
             let _ = keyvault_core::attachments::delete(&vault_path, &meta);
-            app.toast_err("上传已回滚", format!("保存保险库失败：{e}"));
+            app.toast_err(
+                tr("上传已回滚"),
+                if is_en() { format!("Failed to save vault: {e}") } else { format!("保存保险库失败：{e}") },
+            );
         }
     }
 }
@@ -412,30 +410,33 @@ fn handle_save_chosen(
         return;
     };
     let Some((key, vault_path)) = attachment_key_and_path(app) else {
-        app.toast_err("导出失败", "附件密钥不可用（缺少主密码或保险库文件）");
+        app.toast_err(tr("导出失败"), tr("附件密钥不可用（缺少主密码或保险库文件）"));
         return;
     };
     let Some(meta) = app
         .item(Some(&target.item_id))
         .and_then(|it| it.attachments.iter().find(|a| a.id == target.attachment_id).cloned())
     else {
-        app.toast_err("导出失败", "附件不存在（可能已被删除）");
+        app.toast_err(tr("导出失败"), tr("附件不存在（可能已被删除）"));
         return;
     };
     let data = match keyvault_core::attachments::read(&vault_path, &key, &meta) {
         Ok(d) => d,
         Err(e) => {
-            app.toast_err("导出失败", e.to_string());
+            app.toast_err(tr("导出失败"), e.to_string());
             return;
         }
     };
     // 解密后的附件是敏感明文：Unix 下以 0600 权限创建写出（Wave 8）。
     match write_secret_file(&dest, &data) {
         Ok(()) => app.toast_ok(
-            "附件已导出",
+            tr("附件已导出"),
             format!("{} → {}", meta.name, dest.display()),
         ),
-        Err(e) => app.toast_err("导出失败", format!("写入文件失败: {e}")),
+        Err(e) => app.toast_err(
+            tr("导出失败"),
+            if is_en() { format!("Failed to write file: {e}") } else { format!("写入文件失败: {e}") },
+        ),
     }
 }
 
@@ -476,20 +477,22 @@ fn toggle_preview(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) {
         .item(Some(item_id))
         .and_then(|it| it.attachments.iter().find(|a| a.id == attachment_id).cloned())
     else {
-        app.toast_err("预览失败", "附件不存在（可能已被删除）");
+        app.toast_err(tr("预览失败"), tr("附件不存在（可能已被删除）"));
         return;
     };
     let Some((key, vault_path)) = attachment_key_and_path(app) else {
-        app.toast_err("预览失败", "附件密钥不可用（缺少主密码或保险库文件）");
+        app.toast_err(tr("预览失败"), tr("附件密钥不可用（缺少主密码或保险库文件）"));
         return;
     };
-    match keyvault_core::attachments::read_preview(&vault_path, &key, &meta) {
-        Ok(text) => {
+    match keyvault_core::attachments::read(&vault_path, &key, &meta) {
+        Ok(mut data) => {
+            let content = preview::build_preview(&meta.name, &meta.mime, &data);
+            data.zeroize();
             let mut slot = lock_preview();
             *slot = Some(PreviewState {
                 item_id: item_id.to_owned(),
                 attachment_id: attachment_id.to_owned(),
-                text,
+                content,
             });
         }
         Err(e) => {
@@ -497,7 +500,7 @@ fn toggle_preview(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) {
                 let mut slot = lock_preview();
                 *slot = None;
             }
-            app.toast_err("预览失败", e.to_string());
+            app.toast_err(tr("预览失败"), e.to_string());
         }
     }
 }
@@ -515,7 +518,7 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
         .item(Some(item_id))
         .and_then(|it| it.attachments.iter().find(|a| a.id == attachment_id).cloned())
     else {
-        app.toast_err("删除失败", "附件不存在");
+        app.toast_err(tr("删除失败"), tr("附件不存在"));
         return;
     };
     // 1) 先移除元数据（保留克隆以便保存失败时回滚）。
@@ -527,7 +530,10 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
         if let Some(item) = app.item_mut(item_id) {
             item.attachments.push(meta);
         }
-        app.toast_err("删除失败", format!("保存保险库失败：{e}"));
+        app.toast_err(
+            tr("删除失败"),
+            if is_en() { format!("Failed to save vault: {e}") } else { format!("保存保险库失败：{e}") },
+        );
         return;
     }
     // 2) 落盘成功后再删密文文件；失败仅提示（留下无害的孤儿密文）。
@@ -542,10 +548,21 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
         }
     }
     match keyvault_core::attachments::delete(&vault_path, &meta) {
-        Ok(()) => app.toast_ok("附件已删除", format!("{} 的密文文件已移除", meta.name)),
+        Ok(()) => app.toast_ok(
+            tr("附件已删除"),
+            if is_en() {
+                format!("Encrypted file for {} removed", meta.name)
+            } else {
+                format!("{} 的密文文件已移除", meta.name)
+            },
+        ),
         Err(e) => app.toast_err(
-            "附件已从保险库移除",
-            format!("密文文件删除失败（将在磁盘残留，无危害）：{e}"),
+            tr("附件已从保险库移除"),
+            if is_en() {
+                format!("Failed to delete encrypted file (harmless orphan remains on disk): {e}")
+            } else {
+                format!("密文文件删除失败（将在磁盘残留，无危害）：{e}")
+            },
         ),
     }
 }

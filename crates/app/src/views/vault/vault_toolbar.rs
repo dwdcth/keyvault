@@ -10,8 +10,10 @@ use keyvault_core::model::ItemKindTag;
 use keyvault_core::watchtower::Check;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::views::modals_folders;
 use crate::views::modals_presets;
+use crate::views::watchtower::WT_FILTERS;
 
 use super::{VaultFilters, VaultStamp, KINDS};
 
@@ -64,16 +66,16 @@ pub(super) fn render_kpi_strip(
         && wt_filter.is_empty();
     let weak_active = !app.vault_show_trash && wt_filter == "weak";
     ui.row().w_fill().gap(12).children(|ui| {
-        if kpi_btn(ui, IconName::ShieldCheck, "条目总数", total, "全部类型 · 跨账户", Tone::Accent, all_active, "点击查看全部条目") {
+        if kpi_btn(ui, IconName::ShieldCheck, tr("条目总数"), total, tr("全部类型 · 跨账户"), Tone::Accent, all_active, tr("点击查看全部条目")) {
             clicked = Some(KpiClick::All);
         }
-        if kpi_btn(ui, IconName::Star, "收藏", favorites, "常用快速访问", Tone::Warning, app.vault_favorites_only && !app.vault_show_trash, "点击切换收藏过滤") {
+        if kpi_btn(ui, IconName::Star, tr("收藏"), favorites, tr("常用快速访问"), Tone::Warning, app.vault_favorites_only && !app.vault_show_trash, tr("点击切换收藏过滤")) {
             clicked = Some(KpiClick::Favorites);
         }
-        if kpi_btn(ui, IconName::Trash, "回收站", trash, "可恢复 / 可彻底删除", Tone::Neutral, app.vault_show_trash, "点击切换回收站") {
+        if kpi_btn(ui, IconName::Trash, tr("回收站"), trash, tr("可恢复 / 可彻底删除"), Tone::Neutral, app.vault_show_trash, tr("点击切换回收站")) {
             clicked = Some(KpiClick::Trash);
         }
-        if kpi_btn(ui, IconName::Warning, "弱密码", weak, "zxcvbn 检出", Tone::Danger, weak_active, "点击筛选弱密码") {
+        if kpi_btn(ui, IconName::Warning, tr("弱密码"), weak, tr("zxcvbn 检出"), Tone::Danger, weak_active, tr("点击筛选弱密码")) {
             clicked = Some(KpiClick::Weak);
         }
     });
@@ -168,8 +170,8 @@ pub(super) fn apply_kpi_click(
             if weak_count_zero {
                 app.push_toast(
                     crate::toast_state::ToastTone::Info,
-                    "密码状态良好",
-                    "当前未检出弱密码",
+                    tr("密码状态良好"),
+                    tr("当前未检出弱密码"),
                 );
             } else {
                 app.vault_show_trash = false;
@@ -182,18 +184,6 @@ pub(super) fn apply_kpi_click(
         }
     }
 }
-
-/// 体检维度下拉（key ↔ `Check`）。
-const WT_FILTERS: [(&str, Check, &str); 8] = [
-    ("", Check::WeakPassword, "体检：全部"),
-    ("weak", Check::WeakPassword, "弱密码"),
-    ("dup", Check::DuplicatePassword, "重复密码"),
-    ("tfa", Check::MissingTfa, "未开 2FA"),
-    ("insecure", Check::InsecureUrl, "不安全链接"),
-    ("expiring", Check::ExpiringSoon, "即将过期"),
-    ("dupitem", Check::DuplicateItem, "重复条目"),
-    ("incomplete", Check::Incomplete, "信息不全"),
-];
 
 /// 体检 key → `Check`（空 / 未知 → `None` = 不限）。
 pub(super) fn wt_check(key: &str) -> Option<Check> {
@@ -226,6 +216,21 @@ fn toggle_archived_token(query: &str) -> String {
         .join(" ")
 }
 
+/// 消费方案弹窗内点击「应用」产生的待写回字段，同层写回 `vault_filter_local`。
+fn consume_pending_preset(ui: &mut Ui<'_>, local: &mut VaultFilters) {
+    let Some(a) = modals_presets::take_pending_apply() else { return; };
+    local.tag = a.tag;
+    local.account = a.account;
+    local.passkey_only = a.passkey_only;
+    local.totp_only = a.totp_only;
+    local.wt_filter = a.wt_filter;
+    local.sort_key = a.sort_key;
+    local.sort_desc = a.sort_desc;
+    let snap = local.clone();
+    ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = snap);
+    ui.request_repaint_after(std::time::Duration::from_millis(16));
+}
+
 /// 过滤胶囊行：类型 chips + 「★ 收藏」+ 「Passkey」+ 「TOTP」+ 「归档」+「回收站」。
 pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut pending_kind: Option<ItemKindTag> = None;
@@ -236,14 +241,16 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut pending_archived = false;
     let mut local: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    consume_pending_preset(ui, &mut local);
     let passkey_on = local.passkey_only;
     let totp_on = local.totp_only;
     ui.flow().gap(6).children(|ui| {
         // 类型 chips：选中 primary、未选中 outline。
         for kind in KINDS {
-            let label = kind.label();
+            let key_label = kind.label();
+            let label = tr(key_label);
             let selected = app.vault_filter_kind == kind;
-            ui.key(label, |ui| {
+            ui.key(key_label, |ui| {
                 let chip = if selected {
                     ui.button(label).small().primary()
                 } else {
@@ -258,9 +265,9 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let fav_on = app.vault_favorites_only;
         ui.key("chip_favorites", |ui| {
             let chip = if fav_on {
-                ui.button("★ 收藏").small().primary()
+                ui.button(tr("★ 收藏")).small().primary()
             } else {
-                ui.button("★ 收藏").small().outline()
+                ui.button(tr("★ 收藏")).small().outline()
             };
             if chip.clicked() {
                 pending_fav = true;
@@ -292,9 +299,9 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let archived_on = query_has_archived(&app.vault_search);
         ui.key("chip_archived", |ui| {
             let chip = if archived_on {
-                ui.button("归档").small().primary()
+                ui.button(tr("归档")).small().primary()
             } else {
-                ui.button("归档").small().outline()
+                ui.button(tr("归档")).small().outline()
             };
             if chip.clicked() {
                 pending_archived = true;
@@ -304,9 +311,9 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let trash_on = app.vault_show_trash;
         ui.key("chip_trash", |ui| {
             let chip = if trash_on {
-                ui.button("回收站").small().danger()
+                ui.button(tr("回收站")).small().danger()
             } else {
-                ui.button("回收站").small().outline()
+                ui.button(tr("回收站")).small().outline()
             };
             if chip.clicked() {
                 pending_trash = true;
@@ -345,6 +352,7 @@ pub(super) fn chips_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     let mut local: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    consume_pending_preset(ui, &mut local);
 
     // ===== 下拉选项聚合（签名一致时直接复用缓存，免每帧全量字符串聚合）=====
     let stamp = app
@@ -352,7 +360,7 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         .as_ref()
         .map(super::vault_stamp)
         .unwrap_or_else(VaultStamp::empty);
-    let (folder_opts, tag_opts, account_opts) = local
+    let (mut folder_opts, mut tag_opts, mut account_opts) = local
         .opts_cache
         .as_ref()
         .filter(|c| c.stamp == stamp)
@@ -386,6 +394,9 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         tags: tag_opts.clone(),
         accounts: account_opts.clone(),
     });
+    if let Some(first) = folder_opts.first_mut() { first.1 = tr("全部文件夹").to_owned(); }
+    if let Some(first) = tag_opts.first_mut() { first.1 = tr("全部标签").to_owned(); }
+    if let Some(first) = account_opts.first_mut() { first.1 = tr("全部账户").to_owned(); }
     // 当前值已不在选项中（标签被改 / 账户被删）→ 静默重置为「全部」。
     if !local.tag.is_empty() && !tag_opts.iter().any(|(v, _)| v == &local.tag) {
         local.tag.clear();
@@ -401,14 +412,15 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     let mut cancel_favicons = false;
     if let Some(summary) = crate::favicons::take_batch_finished() {
         let title = if summary.cancelled {
-            "已停止下载网站图标"
+            tr("已停止下载网站图标")
         } else {
-            "网站图标下载完成"
+            tr("网站图标下载完成")
         };
-        let body = format!(
-            "新增 {} · 已有缓存 {} · 未找到 {}",
-            summary.downloaded, summary.cached, summary.failed
-        );
+        let body = if is_en() {
+            format!("New {} · Cached {} · Not found {}", summary.downloaded, summary.cached, summary.failed)
+        } else {
+            format!("新增 {} · 已有缓存 {} · 未找到 {}", summary.downloaded, summary.cached, summary.failed)
+        };
         app.push_toast(
             if summary.cancelled {
                 crate::toast_state::ToastTone::Info
@@ -459,16 +471,18 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     // ===== P1-12：工具栏拆两行——单行 11 个控件在 1000px 窗宽下溢出 =====
     // 第 1 行：充分拉伸的搜索框 + 清空 + 排序 + 升降序 + 语法帮助。
     let mut search_focused = false;
-    let search_tip = format!(
-        "高级语法（AND 组合，{} 或 / 聚焦，Tab 采纳补全）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、email:、field:、attachment:、has:totp / has:attachment / has:passkey、is:fav / is:trash / is:archived / is:reprompt、-前缀取反",
-        crate::views::keyboard::key_hint("F")
-    );
+    let hk_f = crate::views::keyboard::key_hint("F");
+    let search_tip = if is_en() {
+        format!("Advanced syntax (AND combined, {hk_f} or / to focus, Tab accepts): user:alice, site:example.com, name:\"My Bank\", tag:dev, folder:work, type:login, email:, field:, attachment:, has:totp / has:attachment / has:passkey, is:fav / is:trash / is:archived / is:reprompt, -prefix to negate")
+    } else {
+        format!("高级语法（AND 组合，{hk_f} 或 / 聚焦，Tab 采纳补全）：user:alice、site:example.com、name:\"My Bank\"、tag:dev、folder:工作、type:login、email:、field:、attachment:、has:totp / has:attachment / has:passkey、is:fav / is:trash / is:archived / is:reprompt、-前缀取反")
+    };
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         let muted = ui.theme().muted_foreground;
         ui.icon(IconName::Search).size(16).text_color(muted);
         let search_resp = ui
             .text_input(&mut app.vault_search)
-            .placeholder("搜索或 user: / site: / field: / -排除词 / is:archived …")
+            .placeholder(tr("搜索或 user: / site: / field: / -排除词 / is:archived …"))
             .tooltip(&search_tip)
             .w_fill()
             .response();
@@ -483,7 +497,7 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
                 .small()
                 .icon_only()
                 .icon(IconName::Close)
-                .tooltip("清空搜索（Esc）")
+                .tooltip(tr("清空搜索（Esc）"))
                 .clicked()
         {
             app.vault_search.clear();
@@ -491,12 +505,13 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         // 排序：键下拉 + 升降序切换（P1-9）。
         ui.key("sort_key", |ui| {
             let mut key = super::vault_sort::SortKey::parse(&local.sort_key);
-            if ui.select(&mut key, &super::vault_sort::SortKey::OPTS).w(122).changed() {
+            let sort_opts = super::vault_sort::SortKey::OPTS.map(|(k, l)| (k, tr(l)));
+            if ui.select(&mut key, &sort_opts).w(122).changed() {
                 local.sort_key = key.key().to_owned();
             }
         });
         ui.key("sort_dir", |ui| {
-            let label = if local.sort_desc { "降序" } else { "升序" };
+            let label = if local.sort_desc { tr("降序") } else { tr("升序") };
             let icon = if local.sort_desc { IconName::ArrowDown } else { IconName::ArrowUp };
             if ui.button(label).small().outline().icon(icon).clicked() {
                 local.sort_desc = !local.sort_desc;
@@ -505,9 +520,9 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         // 高级语法帮助。
         let help_on = local.help_open;
         let help_button = if help_on {
-            ui.button("收起语法").small().primary()
+            ui.button(tr("收起语法")).small().primary()
         } else {
-            ui.button("语法帮助").small().outline()
+            ui.button(tr("语法帮助")).small().outline()
         };
         if help_button.icon(IconName::Help).clicked() {
             local.help_open = !local.help_open;
@@ -520,7 +535,7 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         // 体检维度（P1-10：Watchtower 报告作为过滤维度）。
         let wt_opts: Vec<(String, String)> = WT_FILTERS
             .iter()
-            .map(|(k, _, label)| (k.to_string(), label.to_string()))
+            .map(|(k, _, label)| (k.to_string(), tr(label).to_string()))
             .collect();
         ui.key("wt_filter", |ui| {
             ui.select(&mut local.wt_filter, &wt_opts).w(132).changed();
@@ -528,15 +543,15 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         // 过滤方案（P1-10）：一键应用已保存组合；「…」打开管理弹窗。
         let presets = modals_presets::list(app);
         let mut preset_opts: Vec<(String, String)> =
-            vec![(String::new(), "方案：无".to_owned())];
+            vec![(String::new(), tr("方案：无").to_owned())];
         preset_opts.extend(
             presets
                 .iter()
-                .map(|p| (p.name.clone(), format!("方案：{}", p.name))),
+                .map(|p| (p.name.clone(), if is_en() { format!("Preset: {}", p.name) } else { format!("方案：{}", p.name) })),
         );
         let mut preset_sel = String::new();
         ui.key("preset_sel", |ui| {
-            if ui.select(&mut preset_sel, &preset_opts).w(130).changed()
+            if ui.select(&mut preset_sel, &preset_opts).w(148).changed()
                 && !preset_sel.is_empty()
                 && let Some(p) = presets.iter().find(|p| p.name == preset_sel)
             {
@@ -556,18 +571,18 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
             .small()
             .icon_only()
             .icon(IconName::Layers)
-            .tooltip("管理过滤方案（保存 / 应用 / 删除）")
+            .tooltip(tr("管理过滤方案（保存 / 应用 / 删除）"))
             .clicked()
         {
             open_presets = true;
         }
         // 文件夹管理入口（P1-7）。
         if ui
-            .button("文件夹")
+            .button(tr("文件夹"))
             .outline()
             .small()
             .icon(IconName::FolderOpen)
-            .tooltip("管理文件夹（新建 / 重命名 / 合并 / 删除）")
+            .tooltip(tr("管理文件夹（新建 / 重命名 / 合并 / 删除）"))
             .clicked()
         {
             open_folder_mgr = true;
@@ -586,21 +601,21 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         // 一键批量下载网站图标（位于「全部文件夹」右侧，后台执行并自动缓存）。
         if let Some(prog) = crate::favicons::batch_progress() {
             if ui
-                .button(format!("图标 {}/{}", prog.done, prog.total))
+                .button(if is_en() { format!("Icons {}/{}", prog.done, prog.total) } else { format!("图标 {}/{}", prog.done, prog.total) })
                 .outline()
                 .small()
                 .icon(IconName::Close)
-                .tooltip("正在后台下载网站图标，点击停止")
+                .tooltip(tr("正在后台下载网站图标，点击停止"))
                 .clicked()
             {
                 cancel_favicons = true;
             }
         } else if ui
-            .button("下载图标")
+            .button(tr("下载图标"))
             .outline()
             .small()
             .icon(IconName::Image)
-            .tooltip("联网为全部条目下载网站图标并缓存到本地（已缓存的自动跳过）")
+            .tooltip(tr("联网为全部条目下载网站图标并缓存到本地（已缓存的自动跳过）"))
             .clicked()
         {
             download_favicons = true;
@@ -618,11 +633,11 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
             || !local.wt_filter.is_empty();
         if any_filter
             && ui
-                .button("重置筛选")
+                .button(tr("重置筛选"))
                 .ghost()
                 .small()
                 .icon(IconName::RotateCcw)
-                .tooltip("清空搜索词与全部筛选条件")
+                .tooltip(tr("清空搜索词与全部筛选条件"))
                 .clicked()
         {
             app.vault_search.clear();
@@ -655,8 +670,8 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         if hosts.is_empty() {
             app.push_toast(
                 crate::toast_state::ToastTone::Info,
-                "没有可下载的网址",
-                "当前密码库中没有可抓取图标的公网 HTTP/HTTPS 站点",
+                tr("没有可下载的网址"),
+                tr("当前密码库中没有可抓取图标的公网 HTTP/HTTPS 站点"),
             );
         } else {
             if !app.cfg.display.favicon_enabled {
@@ -667,8 +682,8 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
             if crate::favicons::start_batch(hosts, ui.waker()) > 0 {
                 app.push_toast(
                     crate::toast_state::ToastTone::Info,
-                    "开始下载网站图标",
-                    format!("共 {total} 个站点，后台下载中，图标将陆续显示"),
+                    tr("开始下载网站图标"),
+                    if is_en() { format!("Downloading icons for {total} sites in the background") } else { format!("共 {total} 个站点，后台下载中，图标将陆续显示") },
                 );
             }
         }
@@ -704,7 +719,7 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
                 .rounded(radius),
         )
         .children(|ui| {
-            ui.text("高级搜索语法（多条件 AND 组合；双引号可含空格值；- 前缀取反）")
+            ui.text(tr("高级搜索语法（多条件 AND 组合；双引号可含空格值；- 前缀取反）"))
                 .text_sm()
                 .font_semibold();
             for line in [
@@ -723,9 +738,9 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
                 "is:fav is:trash is:archived is:reprompt   状态限定",
                 "-关键词 -user:x -has:totp   否定前缀（取反）",
             ] {
-                ui.text(line).text_sm().mono().muted();
+                ui.text(tr(line)).text_sm().mono().muted();
             }
-            ui.text("普通关键词按空白拆分（每词都要命中）、大小写不敏感；未知前缀按普通关键词处理。")
+            ui.text(tr("普通关键词按空白拆分（每词都要命中）、大小写不敏感；未知前缀按普通关键词处理。"))
                 .text_sm()
                 .muted();
         });

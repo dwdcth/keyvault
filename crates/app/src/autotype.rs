@@ -5,13 +5,15 @@
 //! `wtype -` stdin、macOS 走 `osascript -` stdin、Windows 走 Win32 `SendInput`
 //! （`KEYEVENTF_UNICODE`）；载荷以 [`Zeroizing<String>`] 承载且 `Debug` 遮蔽。
 
-use std::collections::HashSet;
 use std::time::Duration;
 
-use keyvault_core::model::{ItemKind, Vault, VaultItem};
+use keyvault_core::model::VaultItem;
 use zeroize::Zeroizing;
 
 use crate::app::{KeyVaultApp, ToastTone};
+
+#[path = "autotype_window.rs"]
+pub mod window;
 
 /// 默认登录条目自动输入序列。
 const DEFAULT_SEQUENCE: &str = "{USERNAME}{TAB}{PASSWORD}{ENTER}";
@@ -163,75 +165,6 @@ pub fn resolve_steps(tokens: &[Token], item: &VaultItem) -> Vec<TypeStep> {
     steps
 }
 
-/// 按活动窗口标题匹配条目（大小写不敏感；跳过已删除与已锁定账户条目）。
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn match_item_for_window<'a>(vault: &'a Vault, title: &str) -> Option<&'a VaultItem> {
-    let title_lower = title.trim().to_lowercase();
-    if title_lower.is_empty() {
-        return None;
-    }
-    let locked_accounts: HashSet<&str> = vault
-        .accounts
-        .iter()
-        .filter(|acc| acc.locked)
-        .map(|acc| acc.id.as_str())
-        .collect();
-    vault
-        .items
-        .iter()
-        .filter(|item| !item.deleted && !locked_accounts.contains(item.account_id.as_str()))
-        .filter_map(|item| {
-            let (tier, match_len) = window_match_score(item, &title_lower)?;
-            let is_login = matches!(item.kind, ItemKind::Login(_));
-            Some(((tier, match_len, is_login, !item.username.is_empty(), item.updated_at), item))
-        })
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, item)| item)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn window_match_score(item: &VaultItem, title_lower: &str) -> Option<(u8, usize)> {
-    let mut best: Option<(u8, usize)> = None;
-    let name = item.name.trim().to_lowercase();
-    if !name.is_empty() {
-        if title_lower == name {
-            best = best.max(Some((3, name.len())));
-        } else if title_lower.contains(&name) {
-            best = best.max(Some((2, name.len())));
-        }
-    }
-    for raw_url in &item.urls {
-        if let Some(host) = extract_host_lower(raw_url) {
-            if title_lower.contains(&host) {
-                best = best.max(Some((2, host.len())));
-            }
-            if let Some(stripped) = host.strip_prefix("www.")
-                && stripped.contains('.')
-                && title_lower.contains(stripped)
-            {
-                best = best.max(Some((2, stripped.len())));
-            }
-        }
-    }
-    best
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn extract_host_lower(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok().or_else(|| {
-        if !trimmed.contains("://") && !trimmed.contains(' ') && trimmed.contains('.') {
-            url::Url::parse(&format!("https://{trimmed}")).ok()
-        } else {
-            None
-        }
-    })?;
-    parsed.host_str().filter(|h| !h.is_empty()).map(|h| h.to_ascii_lowercase())
-}
-
 /// 条目生效序列：自定义字段 `auto-type-sequence` 优先，否则内置默认
 /// （逻辑见 `autotype_ui::effective_sequence`）。
 fn sequence_for_item(item: &VaultItem) -> String {
@@ -297,13 +230,17 @@ pub fn trigger(app: &mut KeyVaultApp, item_id: &str) {
         return;
     }
     let name = item.name.clone();
-    app.push_toast(
-        ToastTone::Info,
-        "即将自动输入",
-        format!("将在 {SETTLE_DELAY_MS}ms 后自动输入「{name}」，请切换至目标输入框"),
-    );
+    let target = window::take_last_target();
+    let body = if target.is_some() {
+        format!("正在切回目标窗口并自动输入「{name}」")
+    } else {
+        format!("将在 {SETTLE_DELAY_MS}ms 后自动输入「{name}」，请切换至目标输入框")
+    };
+    app.push_toast(ToastTone::Info, "即将自动输入", body);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(SETTLE_DELAY_MS));
+        let refocused = target.as_ref().is_some_and(window::refocus);
+        let settle = if refocused { 80 } else { SETTLE_DELAY_MS };
+        std::thread::sleep(Duration::from_millis(settle));
         if let Err(err) = execute_steps(&steps) {
             eprintln!("[keyvault] 自动输入失败：{err}");
         }
@@ -682,8 +619,8 @@ fn execute_steps(_steps: &[TypeStep]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
-    use keyvault_core::model::{Account, AccountKind, LoginData, SecretString};
+    use chrono::DateTime;
+    use keyvault_core::model::{ItemKind, LoginData, SecretString};
 
     fn make_item(id: &str, account_id: &str, name: &str, urls: Vec<&str>, ts: i64) -> VaultItem {
         let at = DateTime::from_timestamp(ts, 0).expect("timestamp");
@@ -695,18 +632,8 @@ mod tests {
             attachments: Vec::new(), kind: ItemKind::Login(LoginData::default()),
             folder_id: None, favorite: false, deleted: false, deleted_at: None,
             expires_at: None, password_changed_at: None, created_at: at, updated_at: at,
-        reprompt: false,
-        archived_at: None,
-        password_history: Vec::new(),
-        uri_match_modes: Default::default(),
-        }
-    }
-
-    fn make_account(id: &str, locked: bool) -> Account {
-        let at = Utc::now();
-        Account {
-            id: id.to_owned(), label: id.to_owned(), kind: AccountKind::Local,
-            color_seed: 0, locked, created_at: at, updated_at: at, last_sync_at: None,
+            reprompt: false, archived_at: None, password_history: Vec::new(),
+            uri_match_modes: Default::default(), custom_icon: None,
         }
     }
 
@@ -778,22 +705,5 @@ mod tests {
             assert!(osa.contains(pat), "applescript 缺少：{pat}");
         }
         assert!(!osa.contains('\x07'));
-    }
-
-    #[test]
-    fn window_matching_skips_deleted_and_locked_and_prefers_best() {
-        let mut deleted = make_item("del", "open", "GitHub", vec!["https://github.com"], 999);
-        deleted.deleted = true;
-        let locked_item = make_item("lck", "locked", "GitHub", vec!["https://github.com"], 999);
-        let short_item = make_item("git", "open", "Git", vec![], 100);
-        let exact_host = make_item("gh", "open", "Code Host", vec!["https://www.github.com/login"], 200);
-        let vault = Vault {
-            accounts: vec![make_account("open", false), make_account("locked", true)],
-            items: vec![deleted, locked_item, short_item, exact_host],
-            ..Vault::default()
-        };
-        assert!(match_item_for_window(&vault, "   ").is_none());
-        assert_eq!(match_item_for_window(&vault, "Sign in · github.com - Firefox").expect("host").id, "gh");
-        assert_eq!(match_item_for_window(&vault, "CODE HOST Console").expect("name").id, "gh");
     }
 }

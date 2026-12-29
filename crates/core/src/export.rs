@@ -280,6 +280,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         };
         let note = VaultItem {
             id: "item-2".into(),
@@ -306,6 +307,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         };
         Vault {
             accounts: vec![account],
@@ -318,6 +320,7 @@ mod tests {
             sends: vec![],
             sync_state: Default::default(),
             passkeys: Vec::new(),
+            gen_history: Vec::new(),
         }
     }
 
@@ -370,6 +373,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         }
     }
 
@@ -400,6 +404,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         }
     }
 
@@ -427,6 +432,7 @@ mod tests {
                 auto_sync_interval_mins: 15,
                 bidirectional: false,
                 saved_password: Some(SecretString::new("bw-master-secret-xyz")),
+                bw_refresh_token: None,
             },
         );
         vault.sync_state.remote_sync = Some(crate::model::RemoteSyncConfig {

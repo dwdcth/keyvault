@@ -1,5 +1,5 @@
-//! 邮箱别名转发适配器·新六家（Wave 10 Track C / P1-16）：
-//! Fastmail / Forward Email / Cloudflare / ImprovMX / Mailcow / Migadu。
+//! 邮箱别名转发适配器·扩展七家（Wave 10 / Wave C P1-16）：
+//! Fastmail / Forward Email / Cloudflare / ImprovMX / Mailcow / Migadu / Stalwart。
 //!
 //! 经 `email_relay.rs` 顶部 `#[path]` 挂载为 `email_relay::extra`。
 //!
@@ -38,8 +38,12 @@ use super::RelayConfig;
 
 /// Fastmail MaskedEmail JMAP capability URI（规范冻结值）。
 const FASTMAIL_MASKED_CAPABILITY: &str = "https://www.fastmail.com/dev/maskedemail";
+/// JMAP Core capability URI。
+const JMAP_CORE_CAPABILITY: &str = "urn:ietf:params:jmap:core";
+/// Stalwart JMAP 扩展 capability URI。
+const STALWART_JMAP_CAPABILITY: &str = "urn:stalwart:jmap";
 
-/// 新六家统一入口（`email_relay::create_alias` 分发；Stalwart 在上层拦截）。
+/// 扩展七家统一入口（`email_relay::create_alias` 分发）。
 pub fn create_alias(
     cfg: &RelayConfig,
     label: Option<&str>,
@@ -59,7 +63,8 @@ pub fn create_alias(
         super::RelayProvider::ImprovMx => create_improvmx(&client, cfg),
         super::RelayProvider::Mailcow => create_mailcow(&client, cfg),
         super::RelayProvider::Migadu => create_migadu(&client, cfg),
-        _ => Err(CoreError::Format("该服务商未在新六家适配范围内".into())),
+        super::RelayProvider::Stalwart => create_alias_stalwart(&client, cfg, label),
+        _ => Err(CoreError::Format("该服务商未在扩展适配范围内".into())),
     }
 }
 
@@ -80,6 +85,12 @@ fn resolve_base(cfg: &RelayConfig) -> Result<String, CoreError> {
     let trimmed = cfg.base_url.trim().trim_end_matches('/');
     let parsed = url::Url::parse(trimmed)
         .map_err(|e| CoreError::Format(format!("API 基地址无法解析：{e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::Format(format!(
+            "API 基地址必须使用 http(s)://（当前 {scheme}）",
+            scheme = parsed.scheme()
+        )));
+    }
     if parsed.scheme() != "https" && !is_loopback_url(&parsed) {
         return Err(CoreError::Format(format!(
             "API 基地址必须使用 https://（当前 {scheme}；仅回环地址允许明文 http）",
@@ -105,21 +116,28 @@ fn is_loopback_url(parsed: &url::Url) -> bool {
 /// 全等）。Fastmail 会话响应里的 `apiUrl` 是服务端可控字段——不校验直接
 /// POST 会把 Bearer Token 发往任意地址（SSRF + 凭据泄漏）。回环 http 仅当
 /// `base` 本身是回环 http 时放行（同源判定的自然推论，测试 mock 依赖）。
-fn require_same_origin(base: &str, api_url: &str) -> Result<(), CoreError> {
+fn require_same_origin(base: &str, api_url: &str, provider_label: &str) -> Result<(), CoreError> {
     let (base, api) = (
         url::Url::parse(base.trim()),
         url::Url::parse(api_url.trim()),
     );
     let (Ok(base), Ok(api)) = (base, api) else {
-        return Err(CoreError::Format("Fastmail 会话的 apiUrl 无法解析".into()));
+        return Err(CoreError::Format(format!(
+            "{provider_label} 会话的 apiUrl 无法解析"
+        )));
     };
+    if !matches!(api.scheme(), "http" | "https") {
+        return Err(CoreError::Format(format!(
+            "{provider_label} 会话返回的 apiUrl 不是有效的 http(s) URL"
+        )));
+    }
     let origin_eq = base.scheme() == api.scheme()
         && base.host_str().is_some()
         && base.host_str() == api.host_str()
         && effective_port(&base) == effective_port(&api);
     if !origin_eq {
         return Err(CoreError::Format(format!(
-            "Fastmail 会话返回的 apiUrl（{api_url}）与 API 基地址（{base}）不同源，\
+            "{provider_label} 会话返回的 apiUrl（{api_url}）与 API 基地址（{base}）不同源，\
              已拒绝请求以防 Token 泄漏"
         )));
     }
@@ -202,7 +220,7 @@ fn create_fastmail(
     let api_url = str_field(&session, "apiUrl")
         .ok_or_else(|| CoreError::Format("Fastmail 会话缺少 apiUrl".into()))?;
     // P0-3：apiUrl 必须与 base 同源（服务端可控字段，防 SSRF + Bearer 泄漏）。
-    require_same_origin(&base, &api_url)?;
+    require_same_origin(&base, &api_url, "Fastmail")?;
     let account_id = session
         .get("primaryAccounts")
         .and_then(|p| p.get(FASTMAIL_MASKED_CAPABILITY))
@@ -435,6 +453,95 @@ fn create_migadu(client: &reqwest::blocking::Client, cfg: &RelayConfig) -> Resul
     )?;
     str_field(&response, "address")
         .ok_or_else(|| CoreError::Format("Migadu 响应缺少 address 字段".into()))
+}
+
+// ============================ Stalwart（JMAP x:MaskedEmail/set） ============================
+
+/// Stalwart 鉴权：账户名非空时用 HTTP Basic `(account, api_key)`，否则用 Bearer Token。
+fn apply_stalwart_auth(
+    request: reqwest::blocking::RequestBuilder,
+    cfg: &RelayConfig,
+) -> reqwest::blocking::RequestBuilder {
+    let account = cfg.account.trim();
+    if !account.is_empty() {
+        request.basic_auth(account, Some(cfg.api_key.as_str()))
+    } else {
+        request.bearer_auth(cfg.api_key.as_str())
+    }
+}
+
+/// Stalwart 自建 JMAP 掩码邮箱创建（两段式：`/.well-known/jmap` + `x:MaskedEmail/set`）。
+fn create_alias_stalwart(
+    client: &reqwest::blocking::Client,
+    cfg: &RelayConfig,
+    label: Option<&str>,
+) -> Result<String, CoreError> {
+    let base = resolve_base(cfg)?;
+    let session = send_json(apply_stalwart_auth(
+        client.get(format!("{base}/.well-known/jmap")),
+        cfg,
+    ))?;
+    let api_url = str_field(&session, "apiUrl")
+        .ok_or_else(|| CoreError::Format("Stalwart 会话缺少 apiUrl".into()))?;
+    // 验证 apiUrl 为 http(s) 且与 base 同源（允许测试回环 http://127.0.0.1）。
+    require_same_origin(&base, &api_url, "Stalwart")?;
+    let account_id = session
+        .get("primaryAccounts")
+        .and_then(|p| {
+            p.get(STALWART_JMAP_CAPABILITY)
+                .or_else(|| p.get(JMAP_CORE_CAPABILITY))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| CoreError::Format("Stalwart 会话缺少账户 ID".into()))?;
+
+    let mut create = json!({ "state": "enabled" });
+    let domain = cfg.domain.trim();
+    if !domain.is_empty() {
+        create["forDomain"] = json!(domain);
+    }
+    if let Some(desc) = label.filter(|l| !l.is_empty()) {
+        create["description"] = json!(desc);
+    }
+    let body = json!({
+        "using": [JMAP_CORE_CAPABILITY, STALWART_JMAP_CAPABILITY],
+        "methodCalls": [[
+            "x:MaskedEmail/set",
+            { "accountId": account_id, "create": { "k1": create } },
+            "c1"
+        ]],
+    });
+    let response = send_json(apply_stalwart_auth(client.post(api_url), cfg).json(&body))?;
+    let method = response
+        .get("methodResponses")
+        .and_then(|m| m.as_array())
+        .and_then(|list| list.first())
+        .ok_or_else(|| CoreError::Format("Stalwart 响应缺少 methodResponses".into()))?;
+    if method.get(0).and_then(|n| n.as_str()) == Some("error") {
+        let description = method
+            .get(1)
+            .and_then(|arg| str_field(arg, "description"))
+            .unwrap_or_else(|| "未知错误".into());
+        return Err(CoreError::Format(format!("Stalwart 创建失败：{description}")));
+    }
+    if let Some(not_created) = method
+        .get(1)
+        .and_then(|arg| arg.get("notCreated"))
+        .and_then(|nc| nc.get("k1"))
+    {
+        let detail = str_field(not_created, "description")
+            .or_else(|| str_field(not_created, "type"))
+            .unwrap_or_else(|| {
+                serde_json::to_string(not_created).unwrap_or_else(|_| "未知错误".into())
+            });
+        return Err(CoreError::Format(format!("Stalwart 创建失败：{detail}")));
+    }
+    method
+        .get(1)
+        .and_then(|arg| arg.get("created"))
+        .and_then(|c| c.get("k1"))
+        .and_then(|k| str_field(k, "email"))
+        .ok_or_else(|| CoreError::Format("Stalwart 响应缺少 created.k1.email".into()))
 }
 
 // 内联测试整体拆分至独立文件（行数红线；`#[path]` 挂载为

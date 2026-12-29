@@ -11,6 +11,7 @@
 use cpui::{IconName, Style, Tone, Ui};
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
 use crate::views::modals_reprompt::{guard, PendingSecret};
 
@@ -53,7 +54,7 @@ pub(super) fn render(
         header_row(app, ui, &d);
         // 用户名。
         if !d.username.is_empty() {
-            labeled_copy_row(app, ui, &d, "用户名", &d.username, "用户名");
+            labeled_copy_row(app, ui, &d, tr("用户名"), &d.username, tr("用户名"));
         }
         // 密码（显隐 / 复制 / 编辑 / 恢复 / 删除）。
         password_row(app, ui, &d);
@@ -69,9 +70,9 @@ pub(super) fn render(
             let url = u.clone();
             let mode = *mode;
             ui.key(("sec_url", idx, u.as_str()), |ui| {
-                labeled_copy_row(app, ui, &d, if idx == 0 { "其他网址" } else { "" }, &url, "网址");
+                labeled_copy_row(app, ui, &d, if idx == 0 { tr("其他网址") } else { "" }, &url, tr("网址"));
                 if let Some(label) = mode_label(mode) {
-                    ui.badge(label).tone(Tone::Neutral);
+                    ui.badge(tr(label)).tone(Tone::Neutral);
                 }
             });
         }
@@ -84,22 +85,22 @@ pub(super) fn render(
         // 标签 / 文件夹 / 账户（均支持点击快捷筛选）/ 时间元信息 / 备注。
         tags_row(ui, &d, jump);
         if let Some(fid) = &d.folder_id {
-            clickable_meta_row(ui, "文件夹", &d.folder, "筛选此文件夹", || {
+            clickable_meta_row(ui, tr("文件夹"), &d.folder, tr("筛选此文件夹"), || {
                 *jump = Some(DetailJump::Folder(fid.clone()));
             });
         } else {
-            plain_row(ui, "文件夹", &d.folder);
+            plain_row(ui, tr("文件夹"), &d.folder);
         }
         if !d.account_label.is_empty() {
             if !d.account_id.is_empty() {
-                clickable_meta_row(ui, "账户", &d.account_label, "筛选此账户", || {
+                clickable_meta_row(ui, tr("账户"), &d.account_label, tr("筛选此账户"), || {
                     *jump = Some(DetailJump::Account(d.account_id.clone()));
                 });
             } else {
-                plain_row(ui, "账户", &d.account_label);
+                plain_row(ui, tr("账户"), &d.account_label);
             }
         }
-        plain_row(ui, "更新时间", &d.updated_disp);
+        plain_row(ui, tr("更新时间"), &d.updated_disp);
         if let Some((disp, expired)) = &d.expires_disp {
             expiry_row(ui, disp, *expired);
         }
@@ -123,12 +124,12 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         let t = ui.theme();
         let muted_fg = t.muted_foreground;
-        ui.badge(d.tag.label()).primary();
+        ui.badge(tr(d.tag.label())).primary();
         if d.reprompt {
-            ui.badge("主密码重验").warning();
+            ui.badge(tr("主密码重验")).warning();
         }
         if d.archived {
-            ui.badge("已归档").warning();
+            ui.badge(tr("已归档")).warning();
         }
         ui.heading(&d.name).w_fill().truncate();
         // 收藏星（Wave 8）：激活态强调色、未收藏弱化色；整星容器可点切换。
@@ -149,7 +150,7 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Edit)
-            .tooltip("编辑条目")
+            .tooltip(tr("编辑条目"))
             .clicked()
             && guard(ui, app, &d.id, d.reprompt, PendingSecret::EditItem)
         {
@@ -161,23 +162,17 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Copy)
-            .tooltip("复制为新条目")
+            .tooltip(tr("复制为新条目"))
             .clicked()
             && guard(ui, app, &d.id, d.reprompt, PendingSecret::DuplicateItem)
         {
             super::row_actions::open_duplicate(app, &d.id);
         }
-        // 类型图标 / Favicon + 关闭按钮。
-        let fav = (!d.url.is_empty())
-            .then(|| {
-                crate::favicons::get_or_queue(
-                    app.cfg.display.favicon_enabled,
-                    &d.url,
-                    ui.waker(),
-                )
-            })
-            .flatten();
-        if let Some(bmp) = fav {
+        // 条目图标（自定义图标 → 联网 Favicon → 内置品牌徽章）+ 关闭按钮。
+        let resolved_icon = app
+            .item(Some(&d.id))
+            .and_then(|item| crate::brand_icons::resolve_icon(app, item, ui.waker()));
+        if let Some(bmp) = resolved_icon {
             ui.image(bmp.as_ref()).size(18, 18);
         } else {
             ui.icon(kind_icon(d.tag)).size(16).text_color(muted_fg);
@@ -188,7 +183,7 @@ fn header_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Close)
-            .tooltip("关闭详情")
+            .tooltip(tr("关闭详情"))
             .clicked()
         {
             app.vault_selected = None;
@@ -210,7 +205,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
         IconName::Eye
     };
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("密码").text_sm().muted().w(LABEL_W);
+        ui.text(tr("密码")).text_sm().muted().w(LABEL_W);
         ui.text(&shown).text_sm().mono().truncate().w_fill();
         // 显隐切换（P1-3：reprompt 条目先验证主密码）。
         if ui
@@ -220,9 +215,9 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .icon_only()
             .icon(eye)
             .tooltip(if revealed {
-                "隐藏明文"
+                tr("隐藏明文")
             } else {
-                "显示明文"
+                tr("显示明文")
             })
             .clicked()
             && guard(ui, app, &d.id, d.reprompt, PendingSecret::Reveal)
@@ -236,11 +231,11 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Copy)
-            .tooltip("复制密码")
+            .tooltip(tr("复制密码"))
             .clicked()
             && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyPassword)
         {
-            copy_expanding(app, &d.password, "密码", &d.id);
+            copy_expanding(app, &d.password, tr("密码"), &d.id);
         }
         if ui
             .button("")
@@ -248,7 +243,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Edit)
-            .tooltip("编辑条目")
+            .tooltip(tr("编辑条目"))
             .clicked()
             // P0-4：编辑器内可见明文（密码 / 私钥 / TOTP），reprompt 条目
             // 打开编辑同样先过门控（宽限期内直接放行）。
@@ -264,7 +259,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 .small()
                 .icon_only()
                 .icon(IconName::Refresh)
-                .tooltip("恢复条目")
+                .tooltip(tr("恢复条目"))
                 .clicked()
             {
                 super::row_actions::restore_and_save(app, &d.id);
@@ -275,7 +270,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 .small()
                 .icon_only()
                 .icon(IconName::Trash)
-                .tooltip("彻底删除")
+                .tooltip(tr("彻底删除"))
                 .clicked()
             {
                 app.modal_confirm_delete = Some(d.id.clone());
@@ -286,7 +281,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Trash)
-            .tooltip("移入回收站")
+            .tooltip(tr("移入回收站"))
             .clicked()
         {
             app.modal_confirm_delete = Some(d.id.clone());
@@ -294,9 +289,9 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
         // 归档 / 取消归档（P1-4：与回收站互斥——回收站条目不显示）。
         if !d.deleted {
             let (icon, tip) = if d.archived {
-                (IconName::Undo, "取消归档")
+                (IconName::Undo, tr("取消归档"))
             } else {
-                (IconName::Archive, "归档（列表默认隐藏）")
+                (IconName::Archive, tr("归档（列表默认隐藏）"))
             };
             if ui
                 .button("")
@@ -320,11 +315,17 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                 if toggled
                     && let Err(e) = app.save_vault()
                 {
-                    app.toast_err("保存失败", e.to_string());
+                    app.toast_err(tr("保存失败"), e.to_string());
                 }
             }
         }
     });
+}
+
+/// 倒序展示下标 → 原始正向存储下标（`detail_fields::build` 已对
+/// `password_history` 执行 `.rev()`，而 `modals_reprompt::execute` 按正向存储索引取值）。
+fn history_orig_index(hist_len: usize, rev_idx: usize) -> Option<usize> {
+    hist_len.checked_sub(1)?.checked_sub(rev_idx)
 }
 
 /// 密码历史区（P1-2）：倒序列出旧密码（遮蔽 + 相对时间 + 一键复制；
@@ -336,19 +337,27 @@ fn password_history(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         let history_color = ui.theme().muted_foreground;
         ui.icon(IconName::History).size(14).text_color(history_color);
-        ui.text(format!("密码历史（{} 条，封顶 20）", d.password_history.len()))
+        ui.text(if is_en() {
+            format!("Password history ({}, max 20)", d.password_history.len())
+        } else {
+            format!("密码历史（{} 条，封顶 20）", d.password_history.len())
+        })
             .text_sm()
             .font_semibold();
     });
-    for (idx, (when, pw)) in d.password_history.iter().enumerate() {
+    let hist_len = d.password_history.len();
+    for (rev_idx, (when, pw)) in d.password_history.iter().enumerate() {
+        let Some(orig_idx) = history_orig_index(hist_len, rev_idx) else {
+            continue;
+        };
         let shown = if app.vault_reveal_pw {
             pw.clone()
         } else {
             super::detail_fields::mask_secret(pw)
         };
-        ui.key(("pw_hist", idx), |ui| {
+        ui.key(("pw_hist", rev_idx), |ui| {
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text("历史").text_sm().muted().w(LABEL_W);
+                ui.text(tr("历史")).text_sm().muted().w(LABEL_W);
                 ui.text(&shown).text_sm().mono().truncate().w_fill();
                 ui.text(when.as_str()).text_sm().muted();
                 if ui
@@ -357,11 +366,17 @@ fn password_history(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                     .small()
                     .icon_only()
                     .icon(IconName::Copy)
-                    .tooltip("复制该历史密码")
+                    .tooltip(tr("复制该历史密码"))
                     .clicked()
-                    && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyHistory(idx))
+                    && guard(
+                        ui,
+                        app,
+                        &d.id,
+                        d.reprompt,
+                        PendingSecret::CopyHistory(orig_idx),
+                    )
                 {
-                    app.copy_secret(pw, "历史密码");
+                    app.copy_secret(pw, tr("历史密码"));
                 }
             });
         });
@@ -432,18 +447,18 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     };
     let mut want_copy = false;
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("动态验证码").text_sm().muted().w(LABEL_W);
+        ui.text(tr("动态验证码")).text_sm().muted().w(LABEL_W);
         let (_, resp) = ui
             .container(Style::row().w_fill().px(4).py(1).rounded(4))
             .children_with_response(|ui| {
                 ui.text(&display_code).text_size(22).font_bold().mono();
             });
-        ui.tooltip(&resp, "点击复制验证码");
+        ui.tooltip(&resp, tr("点击复制验证码"));
         if resp.clicked() {
             want_copy = true;
         }
         ui.progress((remaining as f64 / period).min(1.0)).w(64);
-        ui.text(format!("剩余 {remaining} 秒"))
+        ui.text(if is_en() { format!("{remaining}s left") } else { format!("剩余 {remaining} 秒") })
             .text_sm()
             .text_color(rem_color);
         if ui
@@ -452,14 +467,14 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Copy)
-            .tooltip("复制验证码")
+            .tooltip(tr("复制验证码"))
             .clicked()
         {
             want_copy = true;
         }
     });
     if want_copy && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyTotp) {
-        app.copy_secret(&code, "动态验证码");
+        app.copy_secret(&code, tr("动态验证码"));
     }
 }
 
@@ -468,7 +483,7 @@ fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     let mut want_open = false;
     let accent = ui.theme().accent;
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("网址").text_sm().muted().w(LABEL_W);
+        ui.text(tr("网址")).text_sm().muted().w(LABEL_W);
         let (_, resp) = ui
             .container(Style::row().w_fill().px(4).py(1).rounded(4))
             .children_with_response(|ui| {
@@ -479,7 +494,7 @@ fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                     .truncate()
                     .w_fill();
             });
-        ui.tooltip(&resp, "点击在浏览器中打开");
+        ui.tooltip(&resp, tr("点击在浏览器中打开"));
         if resp.clicked() {
             want_open = true;
         }
@@ -489,10 +504,10 @@ fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Copy)
-            .tooltip("复制网址")
+            .tooltip(tr("复制网址"))
             .clicked()
         {
-            app.copy_secret(&d.url, "网址");
+            app.copy_secret(&d.url, tr("网址"));
         }
         if ui
             .button("")
@@ -500,7 +515,7 @@ fn url_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .small()
             .icon_only()
             .icon(IconName::Globe)
-            .tooltip("在默认浏览器中打开")
+            .tooltip(tr("在默认浏览器中打开"))
             .clicked()
         {
             want_open = true;
@@ -519,11 +534,11 @@ pub(crate) fn open_url(app: &mut KeyVaultApp, url: &str) {
     let target = keyvault_core::url_match::resolve_override(&app.cfg.url_rules.url_overrides, url)
         .unwrap_or_else(|| url.to_owned());
     if !is_safe_external_url(&target) {
-        app.toast_err("拒绝打开链接", "仅支持 http/https 且不含控制字符的网址");
+        app.toast_err(tr("拒绝打开链接"), tr("仅支持 http/https 且不含控制字符的网址"));
         return;
     }
     if let Err(e) = spawn_browser(app, &target) {
-        app.toast_err("打开链接失败", e.to_string());
+        app.toast_err(tr("打开链接失败"), e.to_string());
     }
 }
 
@@ -581,7 +596,7 @@ pub(crate) fn spawn_browser_default(url: &str) -> std::io::Result<()> {
 pub(crate) fn spawn_browser_default(_url: &str) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Other,
-        "当前平台未实现外部打开",
+        crate::i18n::tr("当前平台未实现外部打开"),
     ))
 }
 
@@ -595,5 +610,34 @@ mod tests {
         assert_eq!(format_totp_display("12345678"), "1234 5678");
         assert_eq!(format_totp_display("12345"), "12345");
         assert_eq!(format_totp_display("12ab56"), "12ab56");
+    }
+
+    #[test]
+    fn copy_history_uses_original_forward_index() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let id = app.vault.as_ref().unwrap().items[0].id.clone();
+        let now = chrono::Utc::now();
+        {
+            let item = app.item_mut(&id).unwrap();
+            item.password_history.clear();
+            for pw in ["oldest-pw", "middle-pw", "newest-pw"] {
+                item.push_password_history(keyvault_core::model::SecretString::new(pw), now);
+            }
+        }
+        let d = super::build(&app, &id).expect("detail view");
+        assert_eq!(d.password_history.len(), 3);
+        assert_eq!(d.password_history[0].1, "newest-pw");
+        assert_eq!(d.password_history[1].1, "middle-pw");
+        assert_eq!(d.password_history[2].1, "oldest-pw");
+        for (rev_idx, (_, displayed_pw)) in d.password_history.iter().enumerate() {
+            let orig_idx =
+                super::history_orig_index(d.password_history.len(), rev_idx).expect("orig idx");
+            assert_eq!(
+                crate::views::modals_reprompt::history_password_at(&app, &id, orig_idx).as_deref(),
+                Some(displayed_pw.as_str()),
+            );
+        }
+        assert_eq!(super::history_orig_index(0, 0), None);
+        assert_eq!(super::history_orig_index(2, 2), None);
     }
 }

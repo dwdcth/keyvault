@@ -305,9 +305,14 @@ pub enum FieldKind {
     Hidden,
     /// 布尔（复选框；值语义为 `true` / `false`）。
     Boolean,
-    /// 链接字段：引用条目自身属性（Bitwarden `LinkedId`：1=用户名 2=密码 3=URI …）。
+    /// 链接字段：引用条目自身属性（全部 27 个 Bitwarden `LinkedIdType` 及旧别名 `1`/`2`/`3`，见 [`super::linked_id`]）。
     Linked(u32),
 }
+
+pub use super::linked_id::{
+    all_linked_targets, linked_id_label, linked_targets_for_kind, linked_targets_for_tag,
+    normalize_linked_id, resolve_linked_field,
+};
 
 impl FieldKind {
     /// 兼容旧库的语义归一：`hidden == true && kind == Text` 视为 [`FieldKind::Hidden`]。

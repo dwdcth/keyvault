@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use cpui::{IconName, Style, Ui};
+use crate::i18n::{is_en, tr};
 
 /// 每页条数可选档位（`0` 表示不分页、全部展示）。
 pub(super) const PAGE_SIZE_OPTS: [(usize, &str); 5] = [
@@ -115,21 +116,25 @@ pub(super) fn render_bar(
     )
     .children(|ui| {
         ui.flow().gap(8).items_center().children(|ui| {
-            ui.text(format!("显示 {shown_start}–{shown_end} / 共 {total} 条"))
-                .text_sm()
-                .muted();
+            let shown = if is_en() {
+                format!("Showing {shown_start}–{shown_end} of {total}")
+            } else {
+                format!("显示 {shown_start}–{shown_end} / 共 {total} 条")
+            };
+            ui.text(shown).text_sm().muted();
             ui.key("page_sel_toggle", |ui| {
-                let label = if all_page_selected { "取消本页" } else { "全选本页" };
+                let label = if all_page_selected { tr("取消本页") } else { tr("全选本页") };
                 if ui.button(label).ghost().small().disabled(page_ids.is_empty()).clicked() {
                     toggle_page_sel = true;
                 }
             });
             ui.key("page_size_sel", |ui| {
+                let opts: Vec<(usize, &str)> = PAGE_SIZE_OPTS.iter().map(|&(n, l)| (n, tr(l))).collect();
                 if ui
-                    .select(&mut state.page_size, &PAGE_SIZE_OPTS)
-                    .w(104)
+                    .select(&mut state.page_size, &opts)
+                    .w(112)
                     .small()
-                    .tooltip("切换每页显示条数")
+                    .tooltip(tr("切换每页显示条数"))
                     .changed()
                 {
                     state.page = 0;
@@ -146,7 +151,7 @@ pub(super) fn render_bar(
                         .small()
                         .icon_only()
                         .icon(IconName::ChevronsLeft)
-                        .tooltip("首页")
+                        .tooltip(tr("首页"))
                         .disabled(at_first)
                         .clicked()
                     {
@@ -160,14 +165,19 @@ pub(super) fn render_bar(
                         .small()
                         .icon_only()
                         .icon(IconName::ChevronLeft)
-                        .tooltip("上一页")
+                        .tooltip(tr("上一页"))
                         .disabled(at_first)
                         .clicked()
                     {
                         state.page = state.page.saturating_sub(1);
                     }
                 });
-                ui.text(format!("第 {} / {} 页", state.page + 1, pages))
+                let page_txt = if is_en() {
+                    format!("Page {} / {pages}", state.page + 1)
+                } else {
+                    format!("第 {} / {} 页", state.page + 1, pages)
+                };
+                ui.text(page_txt)
                     .text_sm()
                     .font_semibold();
                 ui.key("page_next", |ui| {
@@ -177,7 +187,7 @@ pub(super) fn render_bar(
                         .small()
                         .icon_only()
                         .icon(IconName::ChevronRight)
-                        .tooltip("下一页")
+                        .tooltip(tr("下一页"))
                         .disabled(at_last)
                         .clicked()
                     {
@@ -191,7 +201,7 @@ pub(super) fn render_bar(
                         .small()
                         .icon_only()
                         .icon(IconName::ChevronsRight)
-                        .tooltip("末页")
+                        .tooltip(tr("末页"))
                         .disabled(at_last)
                         .clicked()
                     {
@@ -201,10 +211,10 @@ pub(super) fn render_bar(
                 ui.key("page_jump", |ui| {
                     let resp = ui
                         .text_input(&mut state.jump_input)
-                        .placeholder("页码")
-                        .w(54)
+                        .placeholder(tr("页码"))
+                        .w(60)
                         .small()
-                        .tooltip("输入页码后按 Enter 跳转")
+                        .tooltip(tr("输入页码后按 Enter 跳转"))
                         .response();
                     jump_focused = resp.focused();
                     if resp.submitted() {

@@ -553,6 +553,7 @@ pub mod store;
 pub mod totp;
 pub mod url_match;
 pub mod watchtower;
+pub mod wordlist;
 pub mod yubikey;
 
 pub use error::CoreError;

@@ -51,7 +51,7 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSError"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI", "Win32_System_Com"] }
+windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI", "Win32_System_Com", "Win32_System_StationsAndDesktops", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

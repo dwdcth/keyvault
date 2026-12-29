@@ -14,8 +14,9 @@
 //! removePassword、文件 Send 直传（v2 + multipart）。
 
 use cpui::{IconName, Ui};
+use keyvault_core::bitwarden::send_extra::edit_remote_send_ex;
 use keyvault_core::bitwarden::{
-    BitwardenClient, create_remote_file_send, create_remote_send_opts, edit_remote_send,
+    BitwardenClient, create_remote_file_send, create_remote_send_opts,
     remove_remote_send_password,
 };
 use keyvault_core::sends::{delete_remote_send, list_remote_sends};
@@ -23,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::bus::{AppMsg, CloudSendOutcome};
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
 use crate::views::sends::{SendFileForm, SendRow, into_row};
 
@@ -45,27 +47,27 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         // 卡头：左分组标题 + 计数徽标 + 活跃账户徽标 + 「从云端同步」（busy 时禁用）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.heading("云端发送");
-            ui.badge(format!("{count} 条")).primary();
+            ui.heading(tr("云端发送"));
+            ui.badge(if is_en() { format!("{count} items") } else { format!("{count} 条") }).primary();
             if let Some(label) = &active_account_label {
-                ui.badge(format!("当前账户：{label}"))
-                    .tone(cpui::Tone::Success);
+                let badge = if is_en() { format!("Account: {label}") } else { format!("当前账户：{label}") };
+                ui.badge(badge).tone(cpui::Tone::Success);
             } else {
-                ui.badge("未登录云端").tone(cpui::Tone::Neutral);
+                ui.badge(tr("未登录云端")).tone(cpui::Tone::Neutral);
             }
             ui.container(cpui::Style::row().w_fill()).children(|_| {});
             sync_clicked = ui
-                .button("从云端同步")
+                .button(tr("从云端同步"))
                 .outline()
                 .small()
                 .icon(IconName::Cloud)
                 .disabled(sends_busy)
-                .tooltip("登录 Bitwarden 后拉取云端 Send 列表")
+                .tooltip(tr("登录 Bitwarden 后拉取云端 Send 列表"))
                 .clicked();
         });
         // 空态提示（引导先在账户页登录）；非空则逐行渲染。
         if rows.is_empty() {
-            ui.text("尚未拉取云端发送；登录 Bitwarden 后点「从云端同步」。")
+            ui.text(tr("尚未拉取云端发送；登录 Bitwarden 后点「从云端同步」。"))
                 .text_sm()
                 .muted();
             return;
@@ -100,15 +102,15 @@ pub fn render_cloud_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
     let mut confirmed = false;
     let mut cancelled = false;
-    ui.dialog("cloud_send_delete_confirm").title("删除云端 Send").children(|ui| {
+    ui.dialog("cloud_send_delete_confirm").title(tr("删除云端 Send")).children(|ui| {
         let danger = ui.theme().danger;
-        ui.text("将从 Bitwarden 云端永久删除该 Send，已分享的链接立即失效。")
+        ui.text(tr("将从 Bitwarden 云端永久删除该 Send，已分享的链接立即失效。"))
             .text_color(danger);
         ui.row().gap(8).children(|ui| {
-            if ui.button("确认删除").danger().icon(IconName::Trash).clicked() {
+            if ui.button(tr("确认删除")).danger().icon(IconName::Trash).clicked() {
                 confirmed = true;
             }
-            if ui.button("取消").outline().clicked() {
+            if ui.button(tr("取消")).outline().clicked() {
                 cancelled = true;
             }
         });
@@ -152,21 +154,23 @@ fn render_cloud_row(row: &SendRow, ui: &mut Ui<'_>, busy: bool, edit: &mut bool,
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.text(&row.name).text_sm().font_semibold().truncate();
                 let access_disp = match row.max_accesses {
-                    Some(max) => format!("已访问 {}/{}", row.accessed, max),
+                    Some(max) if is_en() => format!("Views {}/{max}", row.accessed),
+                    Some(max) => format!("已访问 {}/{max}", row.accessed),
+                    None if is_en() => format!("Views {}", row.accessed),
                     None => format!("已访问 {}", row.accessed),
                 };
                 ui.badge(access_disp).primary();
                 if row.disabled {
-                    ui.badge("已停用").warning();
+                    ui.badge(tr("已停用")).warning();
                 }
                 if row.expired {
-                    ui.text("已过期").text_sm().text_color(danger);
+                    ui.text(tr("已过期")).text_sm().text_color(danger);
                 } else if let Some(disp) = &row.expires_disp {
                     ui.text(disp).text_sm().muted();
                 }
             });
         });
-        let tip = if busy { "云端操作进行中…" } else { "编辑云端 Send" };
+        let tip = if busy { tr("云端操作进行中…") } else { tr("编辑云端 Send") };
         let mut edit_btn = ui
             .button("")
             .ghost()
@@ -187,9 +191,9 @@ fn render_cloud_row(row: &SendRow, ui: &mut Ui<'_>, busy: bool, edit: &mut bool,
             .icon_only()
             .icon(IconName::Trash)
             .tooltip(if busy {
-                "云端操作进行中…"
+                tr("云端操作进行中…")
             } else {
-                "删除云端 Send"
+                tr("删除云端 Send")
             });
         if busy {
             del_btn = del_btn.disabled(true);
@@ -200,14 +204,70 @@ fn render_cloud_row(row: &SendRow, ui: &mut Ui<'_>, busy: bool, edit: &mut bool,
     });
 }
 
+/// 云端 Send 编辑时的过期时间调整策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ExpiryChoice {
+    /// 保留云端现值（`None`）。
+    #[default]
+    Keep,
+    /// 清空过期时间（`Some(None)`）。
+    Clear,
+    Plus1h,
+    Plus1d,
+    Plus7d,
+    Plus30d,
+    /// 自定义日期 / RFC3339 时间戳。
+    Custom,
+}
+
+impl ExpiryChoice {
+    fn resolve(
+        self,
+        custom: &str,
+    ) -> Result<Option<Option<chrono::DateTime<chrono::Utc>>>, String> {
+        let now = chrono::Utc::now();
+        Ok(match self {
+            Self::Keep => None,
+            Self::Clear => Some(None),
+            Self::Plus1h => Some(Some(now + chrono::Duration::hours(1))),
+            Self::Plus1d => Some(Some(now + chrono::Duration::days(1))),
+            Self::Plus7d => Some(Some(now + chrono::Duration::days(7))),
+            Self::Plus30d => Some(Some(now + chrono::Duration::days(30))),
+            Self::Custom => Some(Some(parse_custom_expiry(custom)?)),
+        })
+    }
+}
+
+/// 解析自定义过期时间（支持 `YYYY-MM-DD` 与 RFC3339）。
+fn parse_custom_expiry(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(tr("请输入自定义过期时间（YYYY-MM-DD 或 RFC3339）").to_owned());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&chrono::Utc));
+    }
+    crate::edit::parse_expiry(trimmed).ok_or_else(|| {
+        if is_en() {
+            format!("\"{trimmed}\" is not a valid date; use YYYY-MM-DD or RFC3339")
+        } else {
+            format!("「{trimmed}」不是有效日期，请使用 YYYY-MM-DD 或 RFC3339")
+        }
+    })
+}
+
 /// 云端 Send 编辑草稿（`ui.local` 承载；口令留空 = 保留云端现值）。
 #[derive(Clone)]
 struct CloudEditDraft {
     id: Option<String>,
+    is_file: bool,
     name: String,
+    text: Zeroizing<String>,
     notes: String,
     password: Zeroizing<String>,
     max_accesses: String,
+    expiry_choice: ExpiryChoice,
+    custom_expiry: String,
     disabled: bool,
     hide_email: bool,
 }
@@ -216,10 +276,14 @@ impl std::fmt::Debug for CloudEditDraft {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CloudEditDraft")
             .field("id", &self.id)
+            .field("is_file", &self.is_file)
             .field("name", &self.name)
+            .field("text", &"«已遮蔽»")
             .field("notes", &self.notes)
             .field("password", &"«已遮蔽»")
             .field("max_accesses", &self.max_accesses)
+            .field("expiry_choice", &self.expiry_choice)
+            .field("custom_expiry", &self.custom_expiry)
             .field("disabled", &self.disabled)
             .field("hide_email", &self.hide_email)
             .finish()
@@ -230,10 +294,14 @@ impl Default for CloudEditDraft {
     fn default() -> Self {
         Self {
             id: None,
+            is_file: false,
             name: String::new(),
+            text: Zeroizing::new(String::new()),
             notes: String::new(),
             password: Zeroizing::new(String::new()),
             max_accesses: String::new(),
+            expiry_choice: ExpiryChoice::Keep,
+            custom_expiry: String::new(),
             disabled: false,
             hide_email: false,
         }
@@ -268,12 +336,24 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
             ui.close_dialog("cloud_send_edit");
             return;
         };
+        let is_file = source.mime == "application/octet-stream";
         draft = CloudEditDraft {
             id: Some(id.clone()),
+            is_file,
             name: source.name.clone(),
+            text: Zeroizing::new(if is_file {
+                String::new()
+            } else {
+                source.text.as_str().to_owned()
+            }),
             notes: source.notes.clone(),
             password: Zeroizing::new(String::new()),
             max_accesses: source.max_accesses.map(|m| m.to_string()).unwrap_or_default(),
+            expiry_choice: ExpiryChoice::Keep,
+            custom_expiry: source
+                .expires_at
+                .map(|at| at.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
             disabled: source.disabled,
             hide_email: false, // 云端列表不回读该位（模型冻结），以本开关为准
         };
@@ -282,37 +362,82 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
     let mut save = false;
     let mut remove_pw = false;
     let mut cancel = false;
-    ui.dialog("cloud_send_edit").title("编辑云端 Send").children(|ui| {
-        ui.scroll().w_fill().h(360.0).gap(10).children(|ui| {
-        crate::views::modals::field(ui, "名称", |ui| {
+    ui.dialog("cloud_send_edit").title(tr("编辑云端 Send")).children(|ui| {
+        ui.scroll().w_fill().h(420.0).gap(10).children(|ui| {
+        crate::views::modals::field(ui, tr("名称"), |ui| {
             ui.text_input(&mut draft.name).w_fill();
         });
-        crate::views::modals::field(ui, "附注", |ui| {
-            ui.text_input(&mut draft.notes).placeholder("（可留空）").w_fill();
+        if draft.is_file {
+            crate::views::modals::field(ui, tr("文件"), |ui| {
+                ui.text(tr("文件 Send 仅支持修改元信息，原文件与文件名保持不变。"))
+                    .text_sm()
+                    .muted();
+            });
+        } else {
+            crate::views::modals::label_row(ui, tr("正文"), |ui| {
+                ui.textarea(&mut draft.text)
+                    .placeholder(tr("编辑分享正文"))
+                    .h(96)
+                    .w_fill();
+            });
+        }
+        crate::views::modals::field(ui, tr("附注"), |ui| {
+            ui.text_input(&mut draft.notes).placeholder(tr("（可留空）")).w_fill();
         });
-        crate::views::modals::field(ui, "新口令", |ui| {
+        crate::views::modals::field(ui, tr("新口令"), |ui| {
             ui.text_input(&mut draft.password)
                 .password()
                 .revealable()
-                .placeholder("留空 = 保留云端现口令")
+                .placeholder(tr("留空 = 保留云端现口令"))
                 .w_fill();
         });
-        crate::views::modals::field(ui, "最大访问", |ui| {
+        crate::views::modals::field(ui, tr("最大访问"), |ui| {
             ui.text_input(&mut draft.max_accesses)
-                .placeholder("留空 = 不限；数字")
+                .placeholder(tr("留空 = 不限；数字"))
                 .w_fill();
         });
-        ui.switch(&mut draft.disabled, "停用该 Send（链接暂不可访问）");
-        ui.switch(&mut draft.hide_email, "隐藏我的邮箱（hideEmail，保存后生效）");
+        crate::views::modals::label_row(ui, tr("过期时间"), |ui| {
+            let choices = [
+                (ExpiryChoice::Keep, "保留"),
+                (ExpiryChoice::Clear, "清除"),
+                (ExpiryChoice::Plus1h, "+1小时"),
+                (ExpiryChoice::Plus1d, "+1天"),
+                (ExpiryChoice::Plus7d, "+7天"),
+                (ExpiryChoice::Plus30d, "+30天"),
+                (ExpiryChoice::Custom, "自定义"),
+            ];
+            ui.flow().gap(4).children(|ui| {
+                for (choice, label) in choices {
+                    let active = draft.expiry_choice == choice;
+                    ui.key(label, |ui| {
+                        let btn = if active {
+                            ui.button(tr(label)).primary().small()
+                        } else {
+                            ui.button(tr(label)).outline().small()
+                        };
+                        if btn.clicked() {
+                            draft.expiry_choice = choice;
+                        }
+                    });
+                }
+            });
+            if draft.expiry_choice == ExpiryChoice::Custom {
+                ui.text_input(&mut draft.custom_expiry)
+                    .placeholder(tr("YYYY-MM-DD 或 RFC3339"))
+                    .w_fill();
+            }
+        });
+        ui.switch(&mut draft.disabled, tr("停用该 Send（链接暂不可访问）"));
+        ui.switch(&mut draft.hide_email, tr("隐藏我的邮箱（hideEmail，保存后生效）"));
         });
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            if ui.button("移除访问口令").danger().small().clicked() {
+            if ui.button(tr("移除访问口令")).danger().small().clicked() {
                 remove_pw = true;
             }
-            if ui.button("取消").outline().small().clicked() {
+            if ui.button(tr("取消")).outline().small().clicked() {
                 cancel = true;
             }
-            if ui.button("保存").primary().small().icon(IconName::Check).clicked() {
+            if ui.button(tr("保存")).primary().small().icon(IconName::Check).clicked() {
                 save = true;
             }
         });
@@ -322,19 +447,10 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
     let dismissed = ui.dialog_dismissed("cloud_send_edit");
     let finished = cancel || dismissed || save || remove_pw;
     if save {
-        let text = app
-            .cloud_sends
-            .iter()
-            .find(|send| send.id == id)
-            .map(|send| send.text.as_str().to_owned())
-            .unwrap_or_default();
-        // P1-9：非空 max_accesses 非法输入必须报错（`.ok()` 会把「abc」
-        // 静默变成「无限制」，误放开访问上限）。
         let max = match parse_max_accesses(&draft.max_accesses) {
             Ok(max) => max,
             Err(msg) => {
-                app.toast_err("最大访问次数无效", msg);
-                // 不关弹窗、不派发：保留草稿让用户修正。
+                app.toast_err(tr("最大访问次数无效"), msg);
                 ui.local_mut("cloud_edit_draft", CloudEditDraft::default, |stored| {
                     *stored = draft;
                 });
@@ -342,21 +458,35 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
                 return;
             }
         };
+        let expires_at = match draft.expiry_choice.resolve(&draft.custom_expiry) {
+            Ok(val) => val,
+            Err(msg) => {
+                app.toast_err(tr("过期时间无效"), msg);
+                ui.local_mut("cloud_edit_draft", CloudEditDraft::default, |stored| {
+                    *stored = draft;
+                });
+                ui.local_mut("cloud_edit_target", Option::default, |t| *t = edit_target);
+                return;
+            }
+        };
+        let new_text = if draft.is_file {
+            None
+        } else {
+            let unchanged = app
+                .cloud_sends
+                .iter()
+                .find(|send| send.id == id)
+                .is_some_and(|send| send.text.as_str() == draft.text.as_str());
+            (!unchanged).then(|| draft.text.as_str().to_owned())
+        };
         let new_password =
             (!draft.password.is_empty()).then(|| draft.password.as_str().to_owned());
-        // P1-9：保留云端现值 expires_at——硬传 None 会在 PUT 载荷里清空
-        // 过期时间（远端 Send 变成永不过期）。
-        let expires_at = app
-            .cloud_sends
-            .iter()
-            .find(|send| send.id == id)
-            .and_then(|send| send.expires_at);
         dispatch_edit_send(
             app,
             id,
             draft.name.trim().to_owned(),
             draft.notes.clone(),
-            text,
+            new_text,
             new_password,
             max,
             expires_at,
@@ -385,14 +515,14 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
 fn cloud_client(app: &mut KeyVaultApp, tip: &str) -> Option<BitwardenClient> {
     let client = app.bw_session.clone();
     if client.is_none() {
-        app.push_toast(ToastTone::Info, "本地草稿模式", tip);
+        app.push_toast(ToastTone::Info, tr("本地草稿模式"), tip);
     }
     client
 }
 
 /// 从云端同步列表：`list_remote_sends` worker（`cloud_sends` 缓存回报）。
 fn dispatch_cloud_sync(app: &mut KeyVaultApp) {
-    let Some(client) = cloud_client(app, "请先在账户页登录 Bitwarden（发起一次同步）") else {
+    let Some(client) = cloud_client(app, tr("请先在账户页登录 Bitwarden（发起一次同步）")) else {
         return;
     };
     let Some(bus) = app.bus.clone() else {
@@ -419,7 +549,7 @@ pub fn dispatch_upload(app: &mut KeyVaultApp, id: String, hide_email: bool) {
         return;
     };
     let Some(mut client) =
-        cloud_client(app, "请先在账户页登录 Bitwarden（发起一次同步）后再上传云端")
+        cloud_client(app, tr("请先在账户页登录 Bitwarden（发起一次同步）后再上传云端"))
     else {
         return;
     };
@@ -437,23 +567,20 @@ pub fn dispatch_upload(app: &mut KeyVaultApp, id: String, hide_email: bool) {
 }
 
 /// 编辑云端 Send（PUT；成功后回读列表刷新缓存——`Listed` 回报）。
-///
-/// P1-9：`expires_at` 由调用方从云端快照透传（保留现值，绝不硬传 `None`
-/// 清空过期时间）。
 #[allow(clippy::too_many_arguments)]
 fn dispatch_edit_send(
     app: &mut KeyVaultApp,
     id: String,
     name: String,
     notes: String,
-    text: String,
+    new_text: Option<String>,
     new_password: Option<String>,
     max_accesses: Option<u32>,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
     disabled: bool,
     hide_email: bool,
 ) {
-    let Some(client) = cloud_client(app, "编辑云端 Send 需要先登录 Bitwarden") else {
+    let Some(client) = cloud_client(app, tr("编辑云端 Send 需要先登录 Bitwarden")) else {
         return;
     };
     let Some(bus) = app.bus.clone() else {
@@ -463,12 +590,12 @@ fn dispatch_edit_send(
     app.sends_busy = true;
     bus.spawn(move |bus| {
         // 编辑成功后立即回读列表（编辑本身无链接产出，以列表刷新作完成信号）。
-        let result = edit_remote_send(
+        let result = edit_remote_send_ex(
             &client,
             &id,
             &name,
             &notes,
-            &text,
+            new_text.as_deref(),
             new_password.as_deref(),
             max_accesses,
             expires_at,
@@ -490,14 +617,18 @@ fn parse_max_accesses(raw: &str) -> Result<Option<u32>, String> {
     }
     match trimmed.parse::<u32>() {
         Ok(n) if n > 0 => Ok(Some(n)),
-        Ok(_) => Err("最大访问次数须为正整数（0 会立即使 Send 不可访问）".to_owned()),
-        Err(_) => Err(format!("「{trimmed}」不是有效的数字，请留空（不限）或输入正整数")),
+        Ok(_) => Err(tr("最大访问次数须为正整数（0 会立即使 Send 不可访问）").to_owned()),
+        Err(_) => Err(if is_en() {
+            format!("\"{trimmed}\" is not a valid number; leave blank (unlimited) or enter a positive integer")
+        } else {
+            format!("「{trimmed}」不是有效的数字，请留空（不限）或输入正整数")
+        }),
     }
 }
 
 /// 移除云端 Send 的访问口令（remove-password + 回读列表）。
 fn dispatch_remove_send_password(app: &mut KeyVaultApp, id: String) {
-    let Some(client) = cloud_client(app, "移除口令需要先登录 Bitwarden") else {
+    let Some(client) = cloud_client(app, tr("移除口令需要先登录 Bitwarden")) else {
         return;
     };
     let Some(bus) = app.bus.clone() else {
@@ -520,7 +651,7 @@ pub fn dispatch_file_upload(app: &mut KeyVaultApp, form: SendFileForm) {
         return;
     };
     let Some(mut client) =
-        cloud_client(app, "文件发送需要先登录 Bitwarden（发起一次同步）")
+        cloud_client(app, tr("文件发送需要先登录 Bitwarden（发起一次同步）"))
     else {
         return;
     };
@@ -532,14 +663,15 @@ pub fn dispatch_file_upload(app: &mut KeyVaultApp, form: SendFileForm) {
     app.sends_busy = true;
     bus.spawn(move |bus| {
         let result: Result<CloudSendOutcome, String> = (|| {
-            let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+            let meta = std::fs::metadata(&path).map_err(|e| if is_en() { format!("Failed to read file: {e}") } else { format!("读取文件失败：{e}") })?;
             if meta.len() > max_bytes {
-                return Err(format!(
-                    "文件大小 {} 字节超过上限 {max_bytes} 字节（设置页「附件上限」可调）",
-                    meta.len()
-                ));
+                return Err(if is_en() {
+                    format!("File size {} bytes exceeds limit {max_bytes} bytes (adjust in Settings -> Attachment limit)", meta.len())
+                } else {
+                    format!("文件大小 {} 字节超过上限 {max_bytes} 字节（设置页「附件上限」可调）", meta.len())
+                });
             }
-            let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+            let bytes = std::fs::read(&path).map_err(|e| if is_en() { format!("Failed to read file: {e}") } else { format!("读取文件失败：{e}") })?;
             let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -571,7 +703,7 @@ pub fn dispatch_file_upload(app: &mut KeyVaultApp, form: SendFileForm) {
 
 /// 删除云端 Send：`delete_remote_send` worker（列表缓存由回报分支剔除）。
 fn dispatch_cloud_delete(app: &mut KeyVaultApp, id: String) {
-    let Some(client) = cloud_client(app, "云端删除需要先登录 Bitwarden") else {
+    let Some(client) = cloud_client(app, tr("云端删除需要先登录 Bitwarden")) else {
         return;
     };
     let Some(bus) = app.bus.clone() else {
@@ -605,5 +737,22 @@ mod tests {
         // 错误信息可读（含原输入）。
         let err = parse_max_accesses("abc").unwrap_err();
         assert!(err.contains("abc"), "错误文案应包含原始输入：{err}");
+    }
+
+    #[test]
+    fn expiry_choice_resolution() {
+        assert_eq!(ExpiryChoice::Keep.resolve("").unwrap(), None);
+        assert_eq!(ExpiryChoice::Clear.resolve("").unwrap(), Some(None));
+        assert!(ExpiryChoice::Plus1h.resolve("").unwrap().flatten().is_some());
+        assert!(ExpiryChoice::Custom.resolve("2030-05-01").unwrap().flatten().is_some());
+        assert!(
+            ExpiryChoice::Custom
+                .resolve("2030-05-01T12:00:00Z")
+                .unwrap()
+                .flatten()
+                .is_some()
+        );
+        assert!(ExpiryChoice::Custom.resolve("").is_err());
+        assert!(ExpiryChoice::Custom.resolve("not-a-date").is_err());
     }
 }

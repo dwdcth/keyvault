@@ -33,6 +33,8 @@ use keyvault_core::bitwarden::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::i18n::{is_en, tr};
+
 /// 验证码输入等待上限（worker 侧 recv 超时；超时后登录失败并收起弹窗）。
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -207,10 +209,11 @@ impl UiTwoFactorCallback {
                                 });
                             }
                             Err(crate::webauthn_2fa::WebAuthn2faError::Cancelled) => {
-                                set_status_for(my_id, "已取消安全密钥验证，可重试或改用其他方式。".to_owned(), false);
+                                set_status_for(my_id, tr("已取消安全密钥验证，可重试或改用其他方式。").to_owned(), false);
                             }
                             Err(err) => {
-                                set_status_for(my_id, format!("{err}（也可手动粘贴断言 JSON）"), true);
+                                let msg = if is_en() { format!("{err} (or paste assertion JSON manually)") } else { format!("{err}（也可手动粘贴断言 JSON）") };
+                                set_status_for(my_id, msg, true);
                             }
                         }
                     }
@@ -218,13 +221,13 @@ impl UiTwoFactorCallback {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         wa_started = false;
                         set_webauthn_busy(my_id, false);
-                        set_status_for(my_id, "WebAuthn 后台线程异常退出，请重试或手动粘贴断言 JSON。".to_owned(), true);
+                        set_status_for(my_id, tr("WebAuthn 后台线程异常退出，请重试或手动粘贴断言 JSON。").to_owned(), true);
                     }
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break Err("两步验证输入超时".to_owned());
+                break Err(tr("两步验证输入超时").to_owned());
             }
             let wait = if wa_started {
                 remaining.min(Duration::from_millis(50))
@@ -247,12 +250,12 @@ impl UiTwoFactorCallback {
                         })
                         .map_err(|e| e.to_string());
                     match outcome {
-                        Ok(()) => set_status_for(
-                            my_id,
-                            format!("验证码邮件已重发至 {}", prompt.email_hint.as_deref().unwrap_or(&self.email)),
-                            false,
-                        ),
-                        Err(text) => set_status_for(my_id, format!("重发失败：{text}"), true),
+                        Ok(()) => {
+                            let target = prompt.email_hint.as_deref().unwrap_or(&self.email);
+                            let msg = if is_en() { format!("Verification code resent to {target}") } else { format!("验证码邮件已重发至 {target}") };
+                            set_status_for(my_id, msg, false);
+                        }
+                        Err(text) => set_status_for(my_id, if is_en() { format!("Resend failed: {text}") } else { format!("重发失败：{text}") }, true),
                     }
                 }
                 Ok(TwoFactorReply::StartWebAuthn) => {
@@ -260,13 +263,13 @@ impl UiTwoFactorCallback {
                         continue;
                     }
                     let Some(challenge) = prompt.webauthn_challenge.clone() else {
-                        set_status_for(my_id, "服务端未返回 WebAuthn 挑战参数，请改用其他验证方式。".to_owned(), true);
+                        set_status_for(my_id, tr("服务端未返回 WebAuthn 挑战参数，请改用其他验证方式。").to_owned(), true);
                         continue;
                     };
                     webauthn_cancel.store(false, Ordering::Release);
                     wa_started = true;
                     set_webauthn_busy(my_id, true);
-                    set_status_for(my_id, "已在浏览器打开验证页，请使用安全密钥、生物识别或手机扫码完成验证…".to_owned(), false);
+                    set_status_for(my_id, tr("已在浏览器打开验证页，请使用安全密钥、生物识别或手机扫码完成验证…").to_owned(), false);
                     let req = crate::webauthn_2fa::WebAuthn2faRequest {
                         base_url: self.base_url.clone(),
                         challenge,
@@ -283,21 +286,21 @@ impl UiTwoFactorCallback {
                     {
                         wa_started = false;
                         set_webauthn_busy(my_id, false);
-                        set_status_for(my_id, "启动 WebAuthn 线程失败，请重试或手动粘贴断言 JSON。".to_owned(), true);
+                        set_status_for(my_id, tr("启动 WebAuthn 线程失败，请重试或手动粘贴断言 JSON。").to_owned(), true);
                     }
                 }
                 Ok(TwoFactorReply::Cancel) => {
                     webauthn_cancel.store(true, Ordering::Release);
-                    break Err("用户取消了两步验证".to_owned());
+                    break Err(tr("用户取消了两步验证").to_owned());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !wa_started {
-                        break Err("两步验证输入超时".to_owned());
+                        break Err(tr("两步验证输入超时").to_owned());
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     webauthn_cancel.store(true, Ordering::Release);
-                    break Err("两步验证弹窗已关闭".to_owned());
+                    break Err(tr("两步验证弹窗已关闭").to_owned());
                 }
             }
         };
@@ -418,45 +421,34 @@ pub fn render(ui: &mut Ui<'_>) {
     let mut cancelled = false;
     let mut resend = false;
     let mut start_webauthn = false;
-    ui.dialog("bw_2fa").title("两步验证").children(|ui| {
+    ui.dialog("bw_2fa").title(tr("两步验证")).children(|ui| {
         ui.scroll().w_fill().h(320.0).gap(10).children(|ui| {
         if available.len() > 1 {
             ui.segmented(&mut active_provider).children(|group| {
                 for &p in &available {
-                    group.item(p, p.label());
+                    group.item(p, tr(p.label()));
                 }
             });
         }
         match active_provider {
             TwoFactorProvider::Authenticator => {
-                ui.text("该账户已启用两步验证，请输入验证器 App 中的动态验证码。")
-                    .text_sm()
-                    .muted();
+                ui.text(tr("该账户已启用两步验证，请输入验证器 App 中的动态验证码。")).text_sm().muted();
             }
             TwoFactorProvider::Email => {
-                let target = email_hint.as_deref().unwrap_or("注册邮箱");
-                ui.text(format!("验证码已发送至 {target}，请查收邮件并输入验证码。"))
-                    .text_sm()
-                    .muted();
+                let target = email_hint.as_deref().unwrap_or(tr("注册邮箱"));
+                let msg = if is_en() { format!("Verification code sent to {target}. Check your email and enter the code.") } else { format!("验证码已发送至 {target}，请查收邮件并输入验证码。") };
+                ui.text(msg).text_sm().muted();
             }
             TwoFactorProvider::YubiKeyOtp => {
-                ui.text("请插入 YubiKey 并轻触按键，OTP（USB HID 键盘直出）将自动输入并提交。")
-                    .text_sm()
-                    .muted();
+                ui.text(tr("请插入 YubiKey 并轻触按键，OTP（USB HID 键盘直出）将自动输入并提交。")).text_sm().muted();
             }
             TwoFactorProvider::WebAuthn => {
-                ui.text("支持 USB 安全密钥、本机生物识别以及手机扫码跨设备通行密钥（caBLEv2）。")
-                    .text_sm()
-                    .muted();
+                ui.text(tr("支持 USB 安全密钥、本机生物识别以及手机扫码跨设备通行密钥（caBLEv2）。")).text_sm().muted();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if wa_busy {
                         ui.spinner();
                     }
-                    let btn_label = if wa_busy {
-                        "等待浏览器完成验证…"
-                    } else {
-                        "在浏览器中验证（安全密钥 / 手机扫码）"
-                    };
+                    let btn_label = tr(if wa_busy { "等待浏览器完成验证…" } else { "在浏览器中验证（安全密钥 / 手机扫码）" });
                     if ui
                         .button(btn_label)
                         .primary()
@@ -478,11 +470,11 @@ pub fn render(ui: &mut Ui<'_>) {
                 ui.alert(&status.text).primary();
             }
         }
-        let placeholder = match active_provider {
+        let placeholder = tr(match active_provider {
             TwoFactorProvider::Authenticator | TwoFactorProvider::Email => "6 位验证码",
             TwoFactorProvider::YubiKeyOtp => "轻触 YubiKey 自动填入 OTP（Enter 提交）",
             TwoFactorProvider::WebAuthn => "或手动粘贴 WebAuthn 断言 JSON",
-        };
+        });
         let response = ui
             .text_input(&mut code)
             .placeholder(placeholder)
@@ -493,15 +485,13 @@ pub fn render(ui: &mut Ui<'_>) {
         });
         let is_email = active_provider == TwoFactorProvider::Email;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            if is_email
-                && ui.button("重发邮件").outline().small().icon(IconName::Mail).clicked()
-            {
+            if is_email && ui.button(tr("重发邮件")).outline().small().icon(IconName::Mail).clicked() {
                 resend = true;
             }
-            if ui.button("取消").outline().small().clicked() {
+            if ui.button(tr("取消")).outline().small().clicked() {
                 cancelled = true;
             }
-            if ui.button("验证").primary().small().disabled(code.trim().is_empty()).clicked() {
+            if ui.button(tr("验证")).primary().small().disabled(code.trim().is_empty()).clicked() {
                 submitted = true;
             }
         });

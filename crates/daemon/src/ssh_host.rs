@@ -114,6 +114,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         }
     }
 
@@ -135,6 +136,7 @@ mod tests {
             sends: Vec::new(),
             sync_state: Default::default(),
             passkeys: Vec::new(),
+            gen_history: Vec::new(),
         }
     }
 

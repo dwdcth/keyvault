@@ -51,6 +51,9 @@ fn demo_cfg() -> AppConfig {
     language: "zh-CN".to_owned(),
     auto_type_hotkey: "ctrl-alt-t".to_owned(),
     display: Default::default(),
+    lock_on_sleep: true,
+    clipboard_keep_alive: false,
+    auto_type_direct_match: false,
     }
 }
 
@@ -263,6 +266,7 @@ fn export_offscreen_screenshots() {
                         saved_password: Some(keyvault_core::model::SecretString::new(
                             "demo-bw-password",
                         )),
+                        bw_refresh_token: None,
                     },
                 );
             }
@@ -407,5 +411,22 @@ fn export_offscreen_screenshots() {
         let _ = ctx.frame(&mut target, &mut app);
         save_png(target.snapshot(), &file);
         assert!(file.is_file());
+    }
+
+    // ===== 英文界面验收（Vault + Settings，Drop 守卫确保复位 zh-CN）=====
+    {
+        struct LangGuard;
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                crate::i18n::set_lang("zh-CN");
+            }
+        }
+        let _guard = LangGuard;
+        crate::i18n::set_lang("en-US");
+        let mut vault_app = make_demo_app(Tab::Vault, false);
+        vault_app.vault_search = "github".to_owned();
+        render_case_png(&mut vault_app, &out.join("vault_en_light.png"), false);
+        let mut settings_app = make_demo_app(Tab::Settings, false);
+        render_case_png(&mut settings_app, &out.join("settings_en_light.png"), false);
     }
 }

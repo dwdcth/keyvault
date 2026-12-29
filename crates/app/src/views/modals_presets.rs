@@ -14,6 +14,7 @@ use cpui::{IconName, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{KeyVaultApp, ToastTone};
+use crate::i18n::{is_en, tr};
 
 /// 管理弹窗 dialog key。
 pub(crate) const DIALOG_ID: &str = "preset_manage";
@@ -130,9 +131,9 @@ fn store_all(app: &mut KeyVaultApp, presets: Vec<FilterPreset>) {
     match save_to(&path, &presets) {
         Ok(()) => {
             PRESETS.with(|c| *c.borrow_mut() = Some(presets));
-            app.toast_ok("过滤方案已保存", path.display().to_string());
+            app.toast_ok(tr("过滤方案已保存"), path.display().to_string());
         }
-        Err(e) => app.toast_err("方案保存失败", e.to_string()),
+        Err(e) => app.toast_err(tr("方案保存失败"), e.to_string()),
     }
 }
 
@@ -216,12 +217,12 @@ fn parse_kind(key: &str) -> keyvault_core::model::ItemKindTag {
 
 /// 管理弹窗（`modals::render_all` 每帧声明；打开由工具栏按钮触发）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    ui.dialog(DIALOG_ID).title("过滤方案").children(|ui| {
+    ui.dialog(DIALOG_ID).title(tr("过滤方案")).children(|ui| {
         let presets = list(app);
         let mut apply_idx: Option<usize> = None;
         let mut remove_idx: Option<usize> = None;
         if presets.is_empty() {
-            ui.text("尚无保存的方案：设置好过滤组合后在此命名保存。")
+            ui.text(tr("尚无保存的方案：设置好过滤组合后在此命名保存。"))
                 .text_sm()
                 .muted();
         } else {
@@ -232,11 +233,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             ui.badge(p.name.as_str()).primary();
                             ui.text(summarize(p)).text_sm().muted().truncate().w_fill();
                             if ui.button("").ghost().small().icon_only().icon(IconName::Check)
-                                .tooltip("应用该方案").clicked() {
+                                .tooltip(tr("应用该方案")).clicked() {
                                 apply_idx = Some(idx);
                             }
                             if ui.button("").ghost().small().icon_only().icon(IconName::Trash)
-                                .tooltip("删除该方案").clicked() {
+                                .tooltip(tr("删除该方案")).clicked() {
                                 remove_idx = Some(idx);
                             }
                         });
@@ -253,14 +254,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut saved_preset = false;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text_input(&mut new_name)
-                .placeholder("新方案名称")
+                .placeholder(tr("新方案名称"))
                 .w_fill();
-            if ui.button("保存当前过滤").primary().small().icon(IconName::Save).clicked() {
+            if ui.button(tr("保存当前过滤")).primary().small().icon(IconName::Save).clicked() {
                 // snapshot 所需的工具栏局部状态由 thread_local 寄存
                 //（工具栏每帧刷新，见 vault_toolbar）。
                 let reg = CURRENT.with(|c| c.borrow().clone());
                 if new_name.trim().is_empty() {
-                    app.push_toast(ToastTone::Warning, "请填写方案名称", "名称不能为空");
+                    app.push_toast(ToastTone::Warning, tr("请填写方案名称"), tr("名称不能为空"));
                 } else {
                     let preset = snapshot(
                         app,
@@ -278,7 +279,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     saved_preset = true;
                 }
             }
-            if ui.button("关闭").outline().small().clicked() {
+            if ui.button(tr("关闭")).outline().small().clicked() {
                 ui.close_dialog(DIALOG_ID);
             }
         });
@@ -290,17 +291,27 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if let Some(idx) = apply_idx
             && let Some(p) = list(app).get(idx).cloned() {
                 let local = apply(app, &p);
+                let applied = AppliedLocal {
+                    tag: local.tag,
+                    account: local.account,
+                    passkey_only: local.passkey_only,
+                    totp_only: local.totp_only,
+                    wt_filter: local.wt_filter,
+                    sort_key: local.sort_key,
+                    sort_desc: local.sort_desc,
+                };
                 CURRENT.with(|c| {
                     let mut reg = c.borrow_mut();
-                    reg.tag = local.tag;
-                    reg.account = local.account;
-                    reg.passkey_only = local.passkey_only;
-                    reg.totp_only = local.totp_only;
-                    reg.wt_filter = local.wt_filter;
-                    reg.sort_key = local.sort_key;
-                    reg.sort_desc = local.sort_desc;
+                    reg.tag = applied.tag.clone();
+                    reg.account = applied.account.clone();
+                    reg.passkey_only = applied.passkey_only;
+                    reg.totp_only = applied.totp_only;
+                    reg.wt_filter = applied.wt_filter.clone();
+                    reg.sort_key = applied.sort_key.clone();
+                    reg.sort_desc = applied.sort_desc;
                 });
-                app.toast_ok("已应用方案", p.name.clone());
+                set_pending_apply(applied);
+                app.toast_ok(tr("已应用方案"), p.name.clone());
                 ui.close_dialog(DIALOG_ID);
         }
         if let Some(idx) = remove_idx
@@ -346,33 +357,65 @@ impl Default for ToolbarReg {
     }
 }
 
+/// 弹窗内点击「应用」后待写回工具栏 `vault_filter_local` 的 7 个筛选字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppliedLocal {
+    /// 标签。
+    pub tag: String,
+    /// 账户 ID。
+    pub account: String,
+    /// 仅 Passkey。
+    pub passkey_only: bool,
+    /// 仅 TOTP。
+    pub totp_only: bool,
+    /// 体检维度 key。
+    pub wt_filter: String,
+    /// 排序键。
+    pub sort_key: String,
+    /// 降序。
+    pub sort_desc: bool,
+}
+
 thread_local! {
     /// 工具栏局部过滤寄存（跨作用域：工具栏写、方案弹窗读）。
     pub(crate) static CURRENT: RefCell<ToolbarReg> = RefCell::new(ToolbarReg::default());
+    /// 弹窗内点击「应用」后的待回写载荷（跨作用域：方案弹窗写、工具栏消费）。
+    static PENDING_APPLY: RefCell<Option<AppliedLocal>> = const { RefCell::new(None) };
+}
+
+/// 写入待应用载荷（弹窗内 Apply 路径与单测复用）。
+fn set_pending_apply(applied: AppliedLocal) {
+    PENDING_APPLY.with(|p| *p.borrow_mut() = Some(applied));
+}
+
+/// 消费弹窗内点击「应用」后待写回工具栏 `vault_filter_local` 的 7 个字段。
+pub(crate) fn take_pending_apply() -> Option<AppliedLocal> {
+    PENDING_APPLY.with(|p| p.borrow_mut().take())
 }
 
 /// 方案摘要（一行展示过滤维度）。
 fn summarize(p: &FilterPreset) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !p.query.is_empty() {
-        parts.push(format!("「{}」", p.query));
+        parts.push(if is_en() { format!("\"{}\"", p.query) } else { format!("「{}」", p.query) });
     }
     if p.kind != "all" {
         parts.push(p.kind.clone());
     }
     if p.favorites_only {
-        parts.push("收藏".to_owned());
+        parts.push(tr("收藏").to_owned());
     }
     if p.show_trash {
-        parts.push("回收站".to_owned());
+        parts.push(tr("回收站").to_owned());
     }
     if !p.tag.is_empty() {
-        parts.push(format!("标签={}", p.tag));
+        parts.push(if is_en() { format!("tag={}", p.tag) } else { format!("标签={}", p.tag) });
     }
     if !p.wt_filter.is_empty() {
-        parts.push(format!("体检={}", p.wt_filter));
+        parts.push(if is_en() { format!("check={}", p.wt_filter) } else { format!("体检={}", p.wt_filter) });
     }
-    parts.push(format!("排序={}{}", p.sort_key, if p.sort_desc { "↓" } else { "↑" }));
+    let arrow = if p.sort_desc { "↓" } else { "↑" };
+    parts.push(if is_en() { format!("sort={}{arrow}", p.sort_key) } else { format!("排序={}{arrow}", p.sort_key) });
     parts.join(" · ")
 }
 
@@ -429,5 +472,24 @@ mod tests {
         assert_eq!(parse_kind("login"), ItemKindTag::Login);
         assert_eq!(parse_kind("bankaccount"), ItemKindTag::BankAccount);
         assert_eq!(parse_kind("nonsense"), ItemKindTag::All);
+    }
+
+    /// 弹窗内 Apply 待回写槽：写入后首次 `take_pending_apply()` 返回 `Some`，
+    /// 再次消费返回 `None`。
+    #[test]
+    fn pending_apply_is_consumed_once() {
+        let _ = take_pending_apply();
+        let expected = AppliedLocal {
+            tag: "dev".to_owned(),
+            account: "acct-1".to_owned(),
+            passkey_only: true,
+            totp_only: false,
+            wt_filter: "weak".to_owned(),
+            sort_key: "name".to_owned(),
+            sort_desc: false,
+        };
+        set_pending_apply(expected.clone());
+        assert_eq!(take_pending_apply(), Some(expected));
+        assert_eq!(take_pending_apply(), None);
     }
 }

@@ -20,6 +20,7 @@ use keyvault_core::backup::BackupInfo;
 use keyvault_core::config::UrlOverride;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::{card_style, fmt_bytes, fmt_rel_time};
 
 /// 备份列表重列节流间隔。
@@ -125,14 +126,14 @@ fn render_blocked_uris(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rules
     let mut remove_uri: Option<usize> = None;
     let mut add_uri = false;
     ui.container(card).children(|ui| {
-        ui.heading("Blocked URIs（站点黑名单）");
-        ui.text("命中黑名单的页面，浏览器桥接永不自动填充（完整 URL 相等，或模式域名及其子域）。")
+        ui.heading(tr("Blocked URIs（站点黑名单）"));
+        ui.text(tr("命中黑名单的页面，浏览器桥接永不自动填充（完整 URL 相等，或模式域名及其子域）。"))
             .text_sm()
             .muted();
 
         if app.cfg.url_rules.blocked_uris.is_empty() {
             // 空态引导。
-            ui.text("尚无黑名单条目；在下方输入站点地址添加。").text_sm().muted();
+            ui.text(tr("尚无黑名单条目；在下方输入站点地址添加。")).text_sm().muted();
         } else {
             // 列表：禁用图标 + URI（mono）+ 删除（icon_only）。
             for (idx, uri) in app.cfg.url_rules.blocked_uris.iter().enumerate() {
@@ -147,7 +148,7 @@ fn render_blocked_uris(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rules
                             .small()
                             .icon(IconName::Trash)
                             .icon_only()
-                            .tooltip("移出黑名单")
+                            .tooltip(tr("移出黑名单"))
                             .clicked()
                         {
                             remove = true;
@@ -161,11 +162,11 @@ fn render_blocked_uris(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rules
         }
 
         // 添加：输入框（回车提交）+ 按钮。
-        form_row(ui, "添加地址", |ui| {
+        form_row(ui, tr("添加地址"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .text_input(&mut local.new_uri)
-                    .placeholder("example.com 或 https://example.com/login")
+                    .placeholder(tr("example.com 或 https://example.com/login"))
                     .mono()
                     .w_fill()
                     .response()
@@ -173,7 +174,7 @@ fn render_blocked_uris(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rules
                 {
                     add_uri = true;
                 }
-                if ui.button("添加").outline().small().icon(IconName::Plus).clicked() {
+                if ui.button(tr("添加")).outline().small().icon(IconName::Plus).clicked() {
                     add_uri = true;
                 }
             });
@@ -186,19 +187,19 @@ fn render_blocked_uris(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rules
     {
         let removed = app.cfg.url_rules.blocked_uris.remove(idx);
         app.save_cfg();
-        app.toast_ok("已移出黑名单", removed);
+        app.toast_ok(tr("已移出黑名单"), removed);
     }
     if add_uri {
         let uri = local.new_uri.trim().to_owned();
         if uri.is_empty() {
-            app.toast_err("请输入地址", "形如 example.com 或 https://example.com/login");
+            app.toast_err(tr("请输入地址"), tr("形如 example.com 或 https://example.com/login"));
         } else if app.cfg.url_rules.blocked_uris.iter().any(|u| u == &uri) {
-            app.toast_err("已在黑名单中", format!("「{uri}」无需重复添加"));
+            app.toast_err(tr("已在黑名单中"), if is_en() { format!("\"{uri}\" is already listed") } else { format!("「{uri}」无需重复添加") });
         } else {
             app.cfg.url_rules.blocked_uris.push(uri.clone());
             app.save_cfg();
             local.new_uri.clear();
-            app.toast_ok("已加入黑名单", format!("命中「{uri}」的页面不再自动填充"));
+            app.toast_ok(tr("已加入黑名单"), if is_en() { format!("Pages matching \"{uri}\" will not autofill") } else { format!("命中「{uri}」的页面不再自动填充") });
         }
     }
 }
@@ -214,13 +215,13 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
     let mut remove_override: Option<usize> = None;
     let mut add_rule = false;
     ui.container(card).children(|ui| {
-        ui.heading("URL Overrides（链接改写）");
-        ui.text("命中匹配模式的链接，外部打开前按模板改写；首个命中的规则生效。")
+        ui.heading(tr("URL Overrides（链接改写）"));
+        ui.text(tr("命中匹配模式的链接，外部打开前按模板改写；首个命中的规则生效。"))
             .text_sm()
             .muted();
 
         if app.cfg.url_rules.url_overrides.is_empty() {
-            ui.text("尚无覆盖规则；在下方添加（模式 → 模板）。").text_sm().muted();
+            ui.text(tr("尚无覆盖规则；在下方添加（模式 → 模板）。")).text_sm().muted();
         } else {
             // 列表：模式 + 模板两列（mono）+ 删除。
             for (idx, o) in app.cfg.url_rules.url_overrides.iter().enumerate() {
@@ -244,7 +245,7 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
                             .small()
                             .icon(IconName::Trash)
                             .icon_only()
-                            .tooltip("删除规则")
+                            .tooltip(tr("删除规则"))
                             .clicked()
                         {
                             remove = true;
@@ -258,21 +259,18 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
         }
 
         // 模板语法提示（照 config.rs:73 与 apply_override 契约）。
-        ui.text(
-            "模板占位符：{url} {scheme} {host} {port} {path} {query}；\
-             {path} 空路径补 \"/\"、{query} 带 \"?\" 前缀；未知占位原样保留。",
-        )
+        ui.text(tr("模板占位符：{url} {scheme} {host} {port} {path} {query}；{path} 空路径补 \"/\"、{query} 带 \"?\" 前缀；未知占位原样保留。"))
         .text_sm()
         .muted();
 
         // 添加表单：模式输入（回车不提交，转去填模板）+ 模板输入（回车提交）+ 按钮。
-        form_row(ui, "匹配模式", |ui| {
+        form_row(ui, tr("匹配模式"), |ui| {
             ui.text_input(&mut local.new_pattern)
                 .placeholder("https://internal.example.com")
                 .mono()
                 .w_fill();
         });
-        form_row(ui, "改写模板", |ui| {
+        form_row(ui, tr("改写模板"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .text_input(&mut local.new_template)
@@ -284,7 +282,7 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
                 {
                     add_rule = true;
                 }
-                if ui.button("添加规则").outline().small().icon(IconName::Plus).clicked() {
+                if ui.button(tr("添加规则")).outline().small().icon(IconName::Plus).clicked() {
                     add_rule = true;
                 }
             });
@@ -297,13 +295,13 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
     {
         let o = app.cfg.url_rules.url_overrides.remove(idx);
         app.save_cfg();
-        app.toast_ok("已删除规则", format!("{} → {}", o.pattern, o.template));
+        app.toast_ok(tr("已删除规则"), format!("{} → {}", o.pattern, o.template));
     }
     if add_rule {
         let pattern = local.new_pattern.trim().to_owned();
         let template = local.new_template.trim().to_owned();
         if pattern.is_empty() || template.is_empty() {
-            app.toast_err("请填写模式与模板", "两项都不能为空");
+            app.toast_err(tr("请填写模式与模板"), tr("两项都不能为空"));
         } else if app
             .cfg
             .url_rules
@@ -311,7 +309,7 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
             .iter()
             .any(|o| o.pattern == pattern)
         {
-            app.toast_err("规则已存在", format!("「{pattern}」已有一条规则"));
+            app.toast_err(tr("规则已存在"), if is_en() { format!("A rule already exists for \"{pattern}\"") } else { format!("「{pattern}」已有一条规则") });
         } else {
             app.cfg
                 .url_rules
@@ -320,7 +318,7 @@ fn render_overrides(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut RulesLoc
             app.save_cfg();
             local.new_pattern.clear();
             local.new_template.clear();
-            app.toast_ok("已添加规则", format!("{pattern} → {template}"));
+            app.toast_ok(tr("已添加规则"), format!("{pattern} → {template}"));
         }
     }
 }
@@ -371,18 +369,15 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
     }
 
     ui.container(card).children(|ui| {
-        ui.heading("自动备份策略");
-        ui.text(
-            "定期把保险库文件字节复制为快照（keyvault-<时间>.kvlt.bak），按保留份数自动轮换；\
-             定时执行者是后台服务 keyvaultd（见上方「后台服务」卡片）。",
-        )
+        ui.heading(tr("自动备份策略"));
+        ui.text(tr("定期把保险库文件字节复制为快照（keyvault-<时间>.kvlt.bak），按保留份数自动轮换；定时执行者是后台服务 keyvaultd（见上方「后台服务」卡片）。"))
         .text_sm()
         .muted();
 
         // 启用开关：changed 即持久化。
-        form_row(ui, "自动快照", |ui| {
+        form_row(ui, tr("自动快照"), |ui| {
             if ui
-                .switch(&mut app.cfg.backup.auto_enabled, "启用定期自动快照")
+                .switch(&mut app.cfg.backup.auto_enabled, tr("启用定期自动快照"))
                 .changed()
             {
                 app.save_cfg();
@@ -401,15 +396,16 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
             (168, "每周"),
         ]
         .iter()
-        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .map(|(v, l)| (v.to_string(), tr(l).to_owned()))
         .collect();
         if !matches!(app.cfg.backup.interval_hours, 0 | 1 | 6 | 12 | 24 | 48 | 168) {
+            let h = app.cfg.backup.interval_hours;
             interval_opts.push((
-                app.cfg.backup.interval_hours.to_string(),
-                format!("每 {} 小时", app.cfg.backup.interval_hours),
+                h.to_string(),
+                if is_en() { format!("Every {h} hours") } else { format!("每 {h} 小时") },
             ));
         }
-        form_row(ui, "快照间隔", |ui| {
+        form_row(ui, tr("快照间隔"), |ui| {
             if ui.select(&mut interval_val, &interval_opts).w(150).changed()
                 && let Ok(v) = interval_val.parse::<u32>()
             {
@@ -429,12 +425,13 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
             (50, "保留 50 份"),
         ]
         .iter()
-        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .map(|(v, l)| (v.to_string(), tr(l).to_owned()))
         .collect();
         if !matches!(app.cfg.backup.keep, 2 | 3 | 5 | 10 | 20 | 50) {
-            keep_opts.push((keep_val.clone(), format!("保留 {} 份", app.cfg.backup.keep)));
+            let k = app.cfg.backup.keep;
+            keep_opts.push((keep_val.clone(), if is_en() { format!("Keep {k}") } else { format!("保留 {k} 份") }));
         }
-        form_row(ui, "保留份数", |ui| {
+        form_row(ui, tr("保留份数"), |ui| {
             if ui.select(&mut keep_val, &keep_opts).w(150).changed()
                 && let Ok(v) = keep_val.parse::<u32>()
             {
@@ -447,45 +444,45 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
         // 停止每键 save_cfg / list_backups（每次按键一次目录扫描 + 落盘）。
         // 「浏览」选择器结果在 render() 顶部走同一提交路径。
         let dir_dirty = local.dir_loaded && local.dir_draft != app.cfg.backup.dir;
-        form_row(ui, "备份目录", |ui| {
+        form_row(ui, tr("备份目录"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 let dir_resp = ui
                     .text_input(&mut local.dir_draft)
-                    .placeholder("空 = 默认位置（保险库同目录 backups/）")
+                    .placeholder(tr("空 = 默认位置（保险库同目录 backups/）"))
                     .mono()
                     .w_fill()
                     .response();
                 if dir_resp.submitted() || dir_resp.lost_focus() {
                     commit_dir = true;
                 }
-                if ui.button("浏览").outline().small().icon(IconName::FolderOpen).clicked() {
+                if ui.button(tr("浏览")).outline().small().icon(IconName::FolderOpen).clicked() {
                     open_dir_picker = true;
                 }
             });
         });
         if dir_dirty && !commit_dir {
-            ui.text("目录已修改，失焦或回车后生效。")
+            ui.text(tr("目录已修改，失焦或回车后生效。"))
                 .text_sm()
                 .muted();
         }
-        ui.text(format!("当前目录：{dir_disp}"))
+        ui.text(if is_en() { format!("Current directory: {dir_disp}") } else { format!("当前目录：{dir_disp}") })
             .text_sm()
             .muted()
             .mono()
             .truncate();
 
         // 手动快照。
-        form_row(ui, "手动备份", |ui| {
-            if ui.button("立即备份").primary().small().icon(IconName::Save).clicked() {
+        form_row(ui, tr("手动备份"), |ui| {
+            if ui.button(tr("立即备份")).primary().small().icon(IconName::Save).clicked() {
                 snapshot_now = true;
             }
         });
 
         // 备份列表（缓存快照；新 → 旧）：文件名 / 时间 / 大小 / 恢复。
         if local.backups.is_empty() {
-            ui.text("目录中暂无备份文件。").text_sm().muted();
+            ui.text(tr("目录中暂无备份文件。")).text_sm().muted();
         } else {
-            ui.text(format!("现有备份 {} 份（新 → 旧）", local.backups.len()))
+            ui.text(if is_en() { format!("{} backups (newest → oldest)", local.backups.len()) } else { format!("现有备份 {} 份（新 → 旧）", local.backups.len()) })
                 .text_sm()
                 .muted();
             for b in &local.backups {
@@ -508,11 +505,11 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
                         // 弹性空隙：把「恢复」按钮推到行尾。
                         ui.container(Style::row().w_fill()).children(|_| {});
                         if ui
-                            .button("恢复")
+                            .button(tr("恢复"))
                             .outline()
                             .small()
                             .icon(IconName::RotateCcw)
-                            .tooltip("用这份备份覆盖当前保险库文件")
+                            .tooltip(tr("用这份备份覆盖当前保险库文件"))
                             .clicked()
                         {
                             restore = true;
@@ -528,7 +525,7 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
 
     // ===== 派发：目录选择器 / 立即备份 =====
     if open_dir_picker {
-        ui.show_file_dialog("pick_backup_dir", FileDialog::open_folder().title("选择备份目录"));
+        ui.show_file_dialog("pick_backup_dir", FileDialog::open_folder().title(tr("选择备份目录")));
     }
     if commit_dir {
         commit_backup_dir(app, local, ui);
@@ -542,13 +539,13 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
             chrono::Utc::now(),
         ) {
             Ok(target) => {
-                app.toast_ok("已创建备份", target.display().to_string());
+                app.toast_ok(tr("已创建备份"), target.display().to_string());
                 // 立即异步重列（不等节流；目录扫描移出 UI 线程）。
                 local.backups_dir = dir.display().to_string();
                 local.backups_listing = true;
                 spawn_list_backups(app, &dir, &dir.display().to_string());
             }
-            Err(e) => app.toast_err("备份失败", e.to_string()),
+            Err(e) => app.toast_err(tr("备份失败"), e.to_string()),
         }
     }
 
@@ -563,7 +560,7 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
     // 声明（每帧无条件；无目标时 children 直接返回，弹窗不绘制内容）。
     let mut restore_confirmed = false;
     let mut restore_cancel = false;
-    ui.dialog("rules_restore_confirm").title("恢复备份").children(|ui| {
+    ui.dialog("rules_restore_confirm").title(tr("恢复备份")).children(|ui| {
         let Some(path) = local.pending_restore.clone() else {
             return;
         };
@@ -572,16 +569,20 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        ui.text(format!("将用备份「{name}」覆盖当前保险库文件（原子替换；未保存的改动会丢失）。"))
+        ui.text(if is_en() {
+            format!("Overwrite the current vault file with backup \"{name}\" (atomic replace; unsaved changes will be lost).")
+        } else {
+            format!("将用备份「{name}」覆盖当前保险库文件（原子替换；未保存的改动会丢失）。")
+        })
             .text_color(danger);
-        ui.text("恢复后请重新解锁保险库（或重启应用）以载入恢复的数据。")
+        ui.text(tr("恢复后请重新解锁保险库（或重启应用）以载入恢复的数据。"))
             .text_sm()
             .muted();
         ui.row().gap(8).children(|ui| {
-            if ui.button("确认恢复").danger().icon(IconName::RotateCcw).clicked() {
+            if ui.button(tr("确认恢复")).danger().icon(IconName::RotateCcw).clicked() {
                 restore_confirmed = true;
             }
-            if ui.button("取消").outline().clicked() {
+            if ui.button(tr("取消")).outline().clicked() {
                 restore_cancel = true;
             }
         });
@@ -603,11 +604,15 @@ fn render_backup_policy(app: &mut KeyVaultApp, ui: &mut Ui<'_>, local: &mut Rule
                     // 必须丢弃并要求重新解锁，防止「看着新数据、写回旧状态」。
                     app.lock_now();
                     app.toast_ok(
-                        "备份已恢复",
-                        format!("已覆盖 {}；请重新解锁保险库载入恢复的数据", app.vault_path.display()),
+                        tr("备份已恢复"),
+                        if is_en() {
+                            format!("Overwrote {}; please unlock the vault again to load the restored data", app.vault_path.display())
+                        } else {
+                            format!("已覆盖 {}；请重新解锁保险库载入恢复的数据", app.vault_path.display())
+                        },
                     );
                 }
-                Err(e) => app.toast_err("恢复失败", e.to_string()),
+                Err(e) => app.toast_err(tr("恢复失败"), e.to_string()),
             }
         }
     }

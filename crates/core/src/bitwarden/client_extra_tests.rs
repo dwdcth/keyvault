@@ -428,6 +428,7 @@ fn base_item(name: &str) -> VaultItem {
         archived_at: None,
         password_history: vec![],
         uri_match_modes: Default::default(),
+        custom_icon: None,
     }
 }
 

@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::app::KeyVaultApp;
 use crate::edit::SendDraft;
+use crate::i18n::{is_en, tr};
 use crate::theme::{card_style, empty_state};
 use crate::views::sends_cloud::{dispatch_upload, render_cloud_card};
 
@@ -47,14 +48,17 @@ pub(crate) fn into_row(send: &SendItem) -> SendRow {
             let now = chrono::Utc::now();
             let expired = at <= now;
             let disp = if expired {
-                "已过期".to_owned()
+                tr("已过期").to_owned()
             } else {
                 // 剩余时长人性化展示（未到期时 fmt_rel_time 会钳到「刚刚」，不适用）。
                 let hours = (at - now).num_hours().max(1);
                 if hours >= 24 {
-                    format!("{} 天后到期", hours / 24)
+                    let days = hours / 24;
+                    if is_en() { format!("Expires in {days}d") } else { format!("{days} 天后到期") }
+                } else if is_en() {
+                    format!("Expires in {hours}h")
                 } else {
-                    format!("{} 小时后到期", hours)
+                    format!("{hours} 小时后到期")
                 }
             };
             (expired, Some(disp))
@@ -100,7 +104,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 层级，经 thread_local 桥接（同 `modals_presets::CURRENT` 先例）。
     let focus_new = take_focus_new();
 
-    ui.alert("本地草稿即存即用；登录 Bitwarden 后可上传云端、生成分享链接。").primary();
+    ui.alert(tr("本地草稿即存即用；登录 Bitwarden 后可上传云端、生成分享链接。")).primary();
 
     // 渲染快照：循环内不借用保险库可变引用。
     let rows: Vec<SendRow> = app
@@ -115,8 +119,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         empty_state(
             ui,
             IconName::Send,
-            "还没有发送草稿",
-            "在下方创建一条加密临时分享草稿",
+            tr("还没有发送草稿"),
+            tr("在下方创建一条加密临时分享草稿"),
         );
     } else {
         let mut pending_copy: Option<String> = None;
@@ -128,8 +132,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.container(card).children(|ui| {
             // Wave 8：左分组标题 + 计数徽标（相邻展示，不再两端分离）。
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.heading("发送草稿");
-                ui.badge(format!("{} 条", rows.len())).primary();
+                ui.heading(tr("发送草稿"));
+                let count_text = if is_en() { format!("{} items", rows.len()) } else { format!("{} 条", rows.len()) };
+                ui.badge(count_text).primary();
                 ui.container(Style::row().w_fill()).children(|_| {});
             });
             for row in &rows {
@@ -166,15 +171,15 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         let mut confirmed = false;
         let mut cancelled = false;
-        ui.dialog("sends_delete_confirm").title("删除发送草稿").children(|ui| {
+        ui.dialog("sends_delete_confirm").title(tr("删除发送草稿")).children(|ui| {
             let danger = ui.theme().danger;
-            ui.text("删除后该草稿将无法分享（云端已上传的 Send 不受影响，可在云端卡删除）。")
+            ui.text(tr("删除后该草稿将无法分享（云端已上传的 Send 不受影响，可在云端卡删除）。"))
                 .text_color(danger);
             ui.row().gap(8).children(|ui| {
-                if ui.button("确认删除").danger().icon(IconName::Trash).clicked() {
+                if ui.button(tr("确认删除")).danger().icon(IconName::Trash).clicked() {
                     confirmed = true;
                 }
-                if ui.button("取消").outline().clicked() {
+                if ui.button(tr("取消")).outline().clicked() {
                     cancelled = true;
                 }
             });
@@ -260,7 +265,7 @@ fn dispatch(
             .and_then(|v| v.sends.iter().find(|s| s.id == id))
             .map(|s| (s.name.clone(), s.text.as_str().to_owned()));
         if let Some((_name, text)) = found {
-            app.copy_secret(&text, "发送内容");
+            app.copy_secret(&text, tr("发送内容"));
         }
     }
     if let Some(id) = pending_toggle {
@@ -276,11 +281,11 @@ fn dispatch(
         if let Some(disabled) = toggled {
             let _ = app.save_vault();
             app.toast_ok(
-                if disabled { "已停用" } else { "已启用" },
+                if disabled { tr("已停用") } else { tr("已启用") },
                 if disabled {
-                    "该发送草稿已停用，不再计入分享"
+                    tr("该发送草稿已停用，不再计入分享")
                 } else {
-                    "该发送草稿已重新启用"
+                    tr("该发送草稿已重新启用")
                 },
             );
         }
@@ -288,7 +293,7 @@ fn dispatch(
     if let Some(id) = pending_delete {
         if let Some(v) = app.vault.as_mut() { v.sends.retain(|s| s.id != id) }
         let _ = app.save_vault();
-        app.toast_ok("已删除", "发送草稿已移除");
+        app.toast_ok(tr("已删除"), tr("发送草稿已移除"));
     }
 }
 
@@ -311,15 +316,17 @@ fn render_row(
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.text(&row.name).text_sm().font_semibold().truncate();
                 let access_disp = match row.max_accesses {
-                    Some(max) => format!("已用 {}/{}", row.accessed, max),
+                    Some(max) if is_en() => format!("Used {}/{max}", row.accessed),
+                    Some(max) => format!("已用 {}/{max}", row.accessed),
+                    None if is_en() => format!("Used {}", row.accessed),
                     None => format!("已用 {}", row.accessed),
                 };
                 ui.badge(access_disp).primary();
                 if row.disabled {
-                    ui.badge("已停用").warning();
+                    ui.badge(tr("已停用")).warning();
                 }
                 if row.expired {
-                    ui.text("已过期").text_sm().text_color(danger);
+                    ui.text(tr("已过期")).text_sm().text_color(danger);
                 } else if let Some(disp) = &row.expires_disp {
                     ui.text(disp).text_sm().muted();
                 }
@@ -333,7 +340,7 @@ fn render_row(
                 .small()
                 .icon(IconName::Copy)
                 .icon_only()
-                .tooltip("复制正文")
+                .tooltip(tr("复制正文"))
                 .clicked()
             {
                 *copy = true;
@@ -345,9 +352,9 @@ fn render_row(
                 .icon(IconName::Upload)
                 .icon_only()
                 .tooltip(if busy {
-                    "云端操作进行中…"
+                    tr("云端操作进行中…")
                 } else {
-                    "上传云端（生成分享链接）"
+                    tr("上传云端（生成分享链接）")
                 });
             if busy {
                 upload_btn = upload_btn.disabled(true);
@@ -356,9 +363,9 @@ fn render_row(
                 *upload = true;
             }
             let (lock_icon, lock_tip) = if row.disabled {
-                (IconName::Unlock, "启用")
+                (IconName::Unlock, tr("启用"))
             } else {
-                (IconName::Lock, "停用")
+                (IconName::Lock, tr("停用"))
             };
             if ui
                 .button("")
@@ -377,7 +384,7 @@ fn render_row(
                 .small()
                 .icon(IconName::Trash)
                 .icon_only()
-                .tooltip("删除")
+                .tooltip(tr("删除"))
                 .clicked()
             {
                 *delete = true;
@@ -400,13 +407,13 @@ fn render_new_form(
     let card = card_style(&t);
     let mut hide_email = ui.local("sends_hide_email_form", || false);
     ui.container(card).children(|ui| {
-        ui.heading("新建发送草稿");
+        ui.heading(tr("新建发送草稿"));
 
         // 页头「新建发送」的一次性聚焦标志（shell.rs 置位、render 顶层消费）。
-        form_row(ui, "名称", |ui| {
+        form_row(ui, tr("名称"), |ui| {
             let mut name_input = ui
                 .text_input(&mut app.send_draft.name)
-                .placeholder("分享名称")
+                .placeholder(tr("分享名称"))
                 .w_fill();
             if focus_new {
                 name_input = name_input.autofocus();
@@ -414,9 +421,9 @@ fn render_new_form(
             drop(name_input);
         });
 
-        form_row(ui, "正文", |ui| {
+        form_row(ui, tr("正文"), |ui| {
             ui.textarea(&mut app.send_draft.text)
-                .placeholder("分享正文（保存在本地加密保险库）")
+                .placeholder(tr("分享正文（保存在本地加密保险库）"))
                 .h(120)
                 .w_fill();
         });
@@ -425,42 +432,43 @@ fn render_new_form(
         // 草稿经 `ui.local_mut` 承载，创建时并入 SendItem.notes。
         let mut notes_draft: String =
             ui.local_mut("sends_notes_draft", String::new, |t| t.clone());
-        form_row(ui, "附注", |ui| {
+        form_row(ui, tr("附注"), |ui| {
             ui.text_input(&mut notes_draft)
-                .placeholder("附注（可选，展示在草稿列表）")
+                .placeholder(tr("附注（可选，展示在草稿列表）"))
                 .w_fill();
         });
         ui.local_mut("sends_notes_draft", String::new, |t| *t = notes_draft);
 
-        form_row(ui, "口令", |ui| {
+        form_row(ui, tr("口令"), |ui| {
             ui.text_input(&mut app.send_draft.password)
                 .password()
                 .revealable()
-                .placeholder("额外口令（可留空）")
+                .placeholder(tr("额外口令（可留空）"))
                 .w_fill();
         });
 
         // 有效天数：u32 局部桥接 slider（1..=7）。
         let mut days = app.send_draft.expires_days.max(1);
-        form_row(ui, "有效天数", |ui| {
+        form_row(ui, tr("有效天数"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
                 if ui.slider(&mut days, 1..=7).w(220).changed() {
                     app.send_draft.expires_days = days;
                 }
-                ui.text(format!("{} 天", app.send_draft.expires_days.max(1)))
-                    .text_sm()
-                    .muted();
+                let d = app.send_draft.expires_days.max(1);
+                let dt = if is_en() { if d == 1 { "1 day".to_owned() } else { format!("{d} days") } } else { format!("{d} 天") };
+                ui.text(dt).text_sm().muted();
             });
         });
 
         // 最大访问次数：u32 局部桥接 slider（1..=10）。
         let mut max_accesses = app.send_draft.max_accesses.max(1);
-        form_row(ui, "最大访问", |ui| {
+        form_row(ui, tr("最大访问"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
                 if ui.slider(&mut max_accesses, 1..=10).w(220).changed() {
                     app.send_draft.max_accesses = max_accesses;
                 }
-                ui.text(format!("{} 次", app.send_draft.max_accesses.max(1)))
+                let m = app.send_draft.max_accesses.max(1);
+                ui.text(if is_en() { format!("{m} max") } else { format!("{m} 次") })
                     .text_sm()
                     .muted();
             });
@@ -469,8 +477,8 @@ fn render_new_form(
         // hideEmail（Wave 10 P1-21）：表单级开关，创建草稿时随 id 落位到
         // 外层作用域映射，上传云端时透传（云端列表不回读该位——模型冻结
         // 无字段）。P1-6：读取在函数体层，回写见容器闭包之后（同层配对）。
-        form_row(ui, "隐私", |ui| {
-            ui.switch(&mut hide_email, "隐藏我的邮箱（接收方不可见）");
+        form_row(ui, tr("隐私"), |ui| {
+            ui.switch(&mut hide_email, tr("隐藏我的邮箱（接收方不可见）"));
         });
 
         // 创建按钮（名称或正文为空时禁用）。
@@ -479,7 +487,7 @@ fn render_new_form(
         let mut create = false;
         ui.row().w_fill().justify_end().children(|ui| {
             create = ui
-                .button("创建草稿")
+                .button(tr("创建草稿"))
                 .primary()
                 .small()
                 .icon(IconName::Plus)
@@ -530,7 +538,7 @@ fn create_send(app: &mut KeyVaultApp, notes: &str) -> String {
     }
     app.send_draft = SendDraft::default();
     let _ = app.save_vault();
-    app.toast_ok("草稿已创建", "发送草稿已保存到本地保险库");
+    app.toast_ok(tr("草稿已创建"), tr("发送草稿已保存到本地保险库"));
     id
 }
 
@@ -592,66 +600,69 @@ fn render_file_send(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut form = ui.local("sends_file_form", SendFileForm::default);
     ui.container(card).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.heading("文件发送");
+            ui.heading(tr("文件发送"));
             ui.badge("Bitwarden Send File").primary();
         });
-        ui.text("文件以 Send key 端到端加密直传 Bitwarden 云端（服务器不可见明文）；分享链接仅创建端可得。")
+        ui.text(tr("文件以 Send key 端到端加密直传 Bitwarden 云端（服务器不可见明文）；分享链接仅创建端可得。"))
             .text_sm()
             .muted();
 
-        form_row(ui, "文件", |ui| {
+        form_row(ui, tr("文件"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 let shown = form
                     .path
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "未选择文件".to_owned());
+                    .unwrap_or_else(|| tr("未选择文件").to_owned());
                 ui.text(shown).text_sm().mono().truncate().w_fill();
-                if ui.button("选择文件…").outline().small().clicked() {
+                if ui.button(tr("选择文件…")).outline().small().clicked() {
                     ui.show_file_dialog(
                         "sends_pick_file",
-                        FileDialog::open_file().title("选择要分享的文件"),
+                        FileDialog::open_file().title(tr("选择要分享的文件")),
                     );
                 }
             });
         });
-        form_row(ui, "名称", |ui| {
+        form_row(ui, tr("名称"), |ui| {
             ui.text_input(&mut form.name)
-                .placeholder("分享名称（默认文件名）")
+                .placeholder(tr("分享名称（默认文件名）"))
                 .w_fill();
         });
-        form_row(ui, "附注", |ui| {
+        form_row(ui, tr("附注"), |ui| {
             ui.text_input(&mut form.notes)
-                .placeholder("附注（可选）")
+                .placeholder(tr("附注（可选）"))
                 .w_fill();
         });
-        form_row(ui, "口令", |ui| {
+        form_row(ui, tr("口令"), |ui| {
             ui.text_input(&mut form.password)
                 .password()
                 .revealable()
-                .placeholder("额外口令（可留空，接收方需输入）")
+                .placeholder(tr("额外口令（可留空，接收方需输入）"))
                 .w_fill();
         });
         let mut days = form.days.max(1);
-        form_row(ui, "有效天数", |ui| {
+        form_row(ui, tr("有效天数"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
                 if ui.slider(&mut days, 1..=30).w(220).changed() {
                     form.days = days;
                 }
-                ui.text(format!("{} 天", form.days.max(1))).text_sm().muted();
+                let d = form.days.max(1);
+                let dt = if is_en() { if d == 1 { "1 day".to_owned() } else { format!("{d} days") } } else { format!("{d} 天") };
+                ui.text(dt).text_sm().muted();
             });
         });
         let mut max_accesses = form.max_accesses.max(1);
-        form_row(ui, "最大访问", |ui| {
+        form_row(ui, tr("最大访问"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
                 if ui.slider(&mut max_accesses, 1..=10).w(220).changed() {
                     form.max_accesses = max_accesses;
                 }
-                ui.text(format!("{} 次", form.max_accesses.max(1))).text_sm().muted();
+                let m = form.max_accesses.max(1);
+                ui.text(if is_en() { format!("{m} max") } else { format!("{m} 次") }).text_sm().muted();
             });
         });
-        form_row(ui, "隐私", |ui| {
-            ui.switch(&mut form.hide_email, "隐藏我的邮箱（hideEmail）");
+        form_row(ui, tr("隐私"), |ui| {
+            ui.switch(&mut form.hide_email, tr("隐藏我的邮箱（hideEmail）"));
         });
 
         // P0-3：口令随表单端到端透传（Track 1 后端已支持：Send key 加密上传
@@ -660,7 +671,7 @@ fn render_file_send(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut go = false;
         ui.row().w_fill().justify_end().children(|ui| {
             go = ui
-                .button(if busy { "上传中…" } else { "上传文件到云端" })
+                .button(if busy { tr("上传中…") } else { tr("上传文件到云端") })
                 .primary()
                 .small()
                 .icon(IconName::Upload)

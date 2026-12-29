@@ -1,0 +1,1742 @@
+# KeyVault zh-CN -> en-US dictionary (tab-separated: zh<TAB>en)
+密码库	Vault
+生成器	Generator
+安全体检	Watchtower
+安全发送	Sends
+账户	Accounts
+设置	Settings
+统一密码库 · 跨账户合并视图	Unified vault · merged multi-account view
+密码 · 助记词 · PIN · SSH 密钥	Passwords · passphrases · PINs · SSH keys
+14 项安全风险体检	14-point security health check
+加密临时分享草稿	Encrypted ephemeral share drafts
+本地 · Bitwarden · KeePass	Local · Bitwarden · KeePass
+外观 · 安全 · 热键 · 工具 · 浏览器 · 备份	Appearance · security · hotkeys · tools · browser · backup
+创建主密码	Create master password
+解锁保险库	Unlock vault
+主密码	Master password
+确认密码	Confirm password
+加密算法	Encryption algorithm
+保险库文件	Vault file
+主密码用于派生加密密钥，遗失无法找回，请牢记。	The master password derives the encryption key and cannot be recovered if lost.
+PIN 码	PIN
+创建保险库	Create vault
+返回解锁原保险库	Back to unlocking the original vault
+载入演示数据	Load demo data
+新建条目	New item
+重新体检	Re-run check
+新建发送	New send
+添加账户	Add account
+保存设置	Save settings
+重新生成	Regenerate
+未保存	Unsaved
+已解锁	Unlocked
+已锁定	Locked
+常规	General
+安全与解锁	Security & unlock
+集成与服务	Integrations & services
+规则与备份	Rules & backup
+开发者	Developer
+导入	Import
+外观	Appearance
+全局热键	Global hotkeys
+外部工具	External tools
+安全	Security
+备份与导出	Backup & export
+主题	Theme
+快速搜索	Quick search
+无匹配条目	No matching items
+自动输入	Auto-Type
+输入关键词开始快速搜索	Type a keyword to start searching
+打开	Open
+无网址	No URL
+无密码	No password
+无用户名	No username
+无 TOTP	No TOTP
+该条目没有可复制的主字段	This item has no copyable primary field
+复制密码	Copy password
+复制用户名	Copy username
+复制网址	Copy URL
+在默认浏览器中打开	Open in default browser
+编辑条目	Edit item
+关闭详情	Close details
+显示明文	Show plaintext
+隐藏明文	Hide plaintext
+复制验证码	Copy code
+移入回收站	Move to trash
+恢复条目	Restore item
+彻底删除	Delete permanently
+已保存	Saved
+保存失败	Save failed
+设置已保存	Settings saved
+剪贴板已清空	Clipboard cleared
+已自动锁定	Auto-locked
+已复制	Copied
+操作失败	Operation failed
+已恢复	Restored
+已删除	Deleted
+拒绝打开链接	Refused to open link
+打开链接失败	Failed to open link
+桌面集成	Desktop integration
+开机自启	Launch at login
+登录系统时自动启动 KeyVault	Start KeyVault automatically when you log in
+语言	Language
+检查更新	Check for updates
+更新检查	Update check
+当前版本	Current version
+检查中…	Checking…
+有新版本	New version available
+已是最新版本	You are on the latest version
+打开下载页	Open download page
+仅在你点击按钮时联网检查，默认不自动联网	Only checks online when you click; never automatically
+检查更新失败	Update check failed
+Auto-Type 热键	Auto-Type hotkey
+热键已应用	Hotkey applied
+应用	Apply
+无法解析	Cannot parse
+已注册	Registered
+未注册	Not registered
+自动输入序列	Auto-Type sequence
+默认序列	Default sequence
+仅密码	Password only
+仅用户名	Username only
+自定义	Custom
+保存序列	Save sequence
+序列模板无效	Invalid sequence template
+序列已保存	Sequence saved
+保险库	Vault
+点击立即清空剪贴板	Click to clear clipboard now
+剪贴板干净	Clipboard clear
+切换到深色	Switch to dark
+切换到浅色	Switch to light
+已手动清除剪贴板内容	Clipboard cleared manually
+KeyVault · 已锁定	KeyVault · Locked
+改动已写入 config.toml	Changes saved to config.toml
+唤出 KeyVault 主窗	Show KeyVault window
+快速搜索条目	Quick search items
+Auto-Type 直达搜索	Auto-Type quick search
+保险库未解锁	Vault is locked
+弱	Weak
+一般	Fair
+良好	Good
+很强	Strong
+极佳	Excellent
+XChaCha20-Poly1305（默认）	XChaCha20-Poly1305 (default)
+目标保险库文件已存在，为避免覆盖已有数据，请更换保存位置或直接打开已有库。	Target vault file already exists. Choose another path or open the existing vault to avoid overwriting data.
+保险库已创建	Vault created
+主密码已生效，本地默认账户已就绪	Master password active; default local account is ready
+打开已有库	Open existing
+更换位置	Change path
+本地保险库	Local vault
+输入 4–12 位 PIN 码	Enter 4–12 digit PIN
+使用 PIN 解锁	Unlock with PIN
+正在解锁…	Unlocking…
+解锁	Unlock
+解锁 KeyVault 本地密码库	Unlock KeyVault local vault
+已通过 PIN 码解锁保险库	Vault unlocked with PIN
+连续输错 5 次，已清除 PIN 码，请使用主密码解锁	5 failed attempts; PIN cleared. Unlock with master password.
+保险库已打开	Vault opened
+回车（空输入）也可直接触发	Press Enter (with empty input) to trigger
+打开其他库	Open another
+新建保险库	New vault
+未设置	Not set
+选择保险库文件	Choose vault file
+KeyVault 保险库	KeyVault vault
+新建保险库文件	New vault file
+目标保险库文件已存在，请更换保存位置以避免覆盖现有数据。	Target vault file already exists. Choose another location to avoid overwriting data.
+新主密码不能为空。	New master password cannot be empty.
+请输入 .kvbak 加密备份口令。	Enter the .kvbak backup password.
+备份口令错误或备份文件已被篡改。	Incorrect backup password or corrupted backup file.
+从备份恢复	Restore backup
+从备份恢复保险库	Restore vault from backup
+从 .kvbak 加密备份或 KeyVault .json 导出文件恢复为新的本地 .kvlt 保险库，并使用下方设置的新主密码重新加密。	Restore a .kvbak encrypted backup or KeyVault .json export into a new local .kvlt vault, re-encrypted with the new master password below.
+备份文件	Backup file
+未选择	Not selected
+选择文件…	Choose file…
+备份格式	Backup format
+KVBAK 加密备份	KVBAK encrypted
+JSON 明文导出	JSON plaintext
+备份口令	Backup password
+创建 .kvbak 备份时设置的口令	Password set when creating the .kvbak backup
+JSON 导出文件为明文格式，恢复完成后建议安全删除原文件。	JSON exports are unencrypted. Securely delete the file after restoring.
+保存位置	Save to
+更改位置…	Change…
+目标文件已存在，为避免覆盖现有保险库，请更换保存位置。	Target file already exists. Choose another location to avoid overwriting it.
+新主密码	New master password
+为恢复后的保险库设置主密码	Set master password for the restored vault
+确认主密码	Confirm password
+再次输入新主密码	Re-enter new master password
+两次输入的新主密码不一致。	New master passwords do not match.
+取消	Cancel
+恢复并打开	Restore & open
+选择备份文件	Choose backup file
+KeyVault 备份	KeyVault backup
+选择新保险库保存位置	Choose location for new vault
+备份已恢复	Backup restored
+保险库未打开	Vault not open
+解锁后即可浏览全部条目	Unlock to browse all items
+立即处理	Review now
+正在查看回收站；条目可在详情面板恢复或彻底删除。	Viewing trash; restore or permanently delete items in the details panel.
+回收站模式	Trash mode
+回收站是空的	Trash is empty
+删除的条目会先进入这里，可随时恢复	Deleted items go here first and can be restored anytime
+没有符合条件的条目	No matching items
+调整搜索词或过滤器再试试	Try adjusting your search or filters
+密码库为空	Vault is empty
+新建第一个条目，或从其他密码管理工具导入	Create your first item or import from another password manager
+导入已有库	Import vault
+名称	Name
+类型	Type
+用户名	Username
+收藏	Fav
+更新	Updated
+操作	Actions
+回收站条目 · 可快捷恢复	Trashed item · click to restore
+取消收藏	Remove favorite
+加入收藏	Add favorite
+全部	All
+登录	Login
+支付卡	Card
+身份	Identity
+笔记	Note
+SSH 密钥	SSH Key
+环境变量	Env
+银行账户	Bank account
+驾照	Driver's license
+护照	Passport
+GPG 密钥	GPG Key
+条目总数	Total items
+全部类型 · 跨账户	All types · cross-account
+点击查看全部条目	Click to show all items
+常用快速访问	Quick access favorites
+点击切换收藏过滤	Click to toggle favorites filter
+回收站	Trash
+可恢复 / 可彻底删除	Restore or delete permanently
+点击切换回收站	Click to toggle trash
+弱密码	Weak password
+zxcvbn 检出	Flagged by zxcvbn
+点击筛选弱密码	Click to filter weak passwords
+密码状态良好	Passwords look healthy
+当前未检出弱密码	No weak passwords detected
+★ 收藏	★ Favorites
+归档	Archive
+全部文件夹	All folders
+全部标签	All tags
+全部账户	All accounts
+已停止下载网站图标	Favicon download stopped
+网站图标下载完成	Favicon download complete
+搜索或 user: / site: / field: / -排除词 / is:archived …	Search or user: / site: / field: / -exclude / is:archived …
+清空搜索（Esc）	Clear search (Esc)
+降序	Desc
+升序	Asc
+收起语法	Hide syntax
+语法帮助	Syntax help
+方案：无	Preset: None
+管理过滤方案（保存 / 应用 / 删除）	Manage filter presets (save / apply / delete)
+文件夹	Folders
+管理文件夹（新建 / 重命名 / 合并 / 删除）	Manage folders (create / rename / merge / delete)
+正在后台下载网站图标，点击停止	Downloading favicons in background; click to stop
+下载图标	Fetch icons
+联网为全部条目下载网站图标并缓存到本地（已缓存的自动跳过）	Fetch and cache favicons for all items (skips cached)
+重置筛选	Reset filters
+清空搜索词与全部筛选条件	Clear search query and all filters
+没有可下载的网址	No downloadable URLs
+当前密码库中没有可抓取图标的公网 HTTP/HTTPS 站点	No public HTTP/HTTPS sites found for favicon fetching
+开始下载网站图标	Fetching favicons
+高级搜索语法（多条件 AND 组合；双引号可含空格值；- 前缀取反）	Advanced search syntax (AND combined; quotes for spaces; - prefix to negate)
+user:alice          用户名子串（同 username:）	user:alice          Username substring (alias: username:)
+url:example.com      任一 URL 子串（同 site: / domain:）	url:example.com      Any URL substring (alias: site: / domain:)
+name:"My Bank"      名称子串（同 title:；引号含空格）	name:"My Bank"      Name substring (alias: title:; quotes for spaces)
+note:备忘            备注子串	note:memo            Notes substring
+tag:dev              标签子串（可多值 AND）	tag:dev              Tag substring (multiple ANDed)
+folder:工作          文件夹名或 ID 子串	folder:work          Folder name or ID substring
+account:公司         账户名或 ID 子串	account:corp         Account name or ID substring
+email:alice          用户名或身份邮箱子串	email:alice          Username or identity email substring
+field:工号           自定义字段名或值子串	field:empid          Custom field name or value substring
+attachment:合同      附件名子串	attachment:doc       Attachment filename substring
+type:login           login/card/…/bank/license/passport/gpg（或中文）	type:login           login/card/…/bank/license/passport/gpg
+has:totp has:attachment has:passkey   布尔限定	has:totp has:attachment has:passkey   Boolean filters
+is:fav is:trash is:archived is:reprompt   状态限定	is:fav is:trash is:archived is:reprompt   Status filters
+-关键词 -user:x -has:totp   否定前缀（取反）	-term -user:x -has:totp   Negation prefix
+普通关键词按空白拆分（每词都要命中）、大小写不敏感；未知前缀按普通关键词处理。	Plain terms split on whitespace (all must match), case-insensitive; unknown prefixes match as plain text.
+体检：全部	Check: All
+重复密码	Reused password
+未开 2FA	Missing 2FA
+不安全链接	Insecure URL
+即将过期	Expiring soon
+重复条目	Duplicate item
+信息不全	Incomplete
+已泄露	Compromised
+网站泄露	Site breached
+重复 URI	Duplicate URIs
+过宽 URI	Broad URI
+TOTP 失效	Invalid TOTP
+弱 SSH 密钥	Weak SSH key
+可用 Passkey	Passkey available
+更新时间	Updated
+创建时间	Created
+网址	URL
+密码强度	Strength
+其他网址	Other URL
+筛选此文件夹	Filter by folder
+筛选此账户	Filter by account
+主密码重验	Master password reprompt
+已归档	Archived
+复制为新条目	Duplicate item
+密码	Password
+取消归档	Unarchive
+归档（列表默认隐藏）	Archive (hidden by default)
+历史	History
+复制该历史密码	Copy this previous password
+历史密码	Previous password
+主机	Host
+前缀	Starts with
+完全	Exact
+正则	Regex
+从不	Never
+动态验证码	TOTP
+点击复制验证码	Click to copy code
+点击在浏览器中打开	Click to open in browser
+仅支持 http/https 且不含控制字符的网址	Only http/https URLs without control characters are allowed
+当前平台未实现外部打开	Opening external URLs is not supported on this platform
+应用提示	App hint
+自动输入 (Auto-Type)	Auto-Type
+默认序列：{USERNAME}{TAB}{PASSWORD}{ENTER}	Default sequence: {USERNAME}{TAB}{PASSWORD}{ENTER}
+持卡人	Cardholder
+卡号	Card number
+卡组织	Brand
+有效期	Expiration
+起始期	Valid from
+安全码	CVV
+姓名	Full name
+邮箱	Email
+电话	Phone
+地址	Address
+证件号	ID number
+公钥	Public key
+复制公钥	Copy public key
+SSH 公钥	SSH public key
+指纹	Fingerprint
+SSH 指纹	SSH fingerprint
+注释	Comment
+密钥注释	Key comment
+私钥	Private key
+SSH 私钥	SSH private key
+证书	Certificate
+SSH 证书	SSH certificate
+公钥 Armor	Public armor
+GPG 公钥	GPG public key
+私钥 Armor	Private armor
+GPG 私钥	GPG private key
+标签	Tags
+按此标签筛选	Filter by tag
+备注	Notes
+占位符展开失败	Placeholder expansion failed
+到期时间	Expires
+（未设置）	(not set)
+是	Yes
+否	No
+未分组	No folder
+已过期	Expired
+称谓	Title
+中間名	Middle name
+姓	Last name
+公司	Company
+社会保障号	SSN
+护照号	Passport number
+驾照号	License number
+地址行 1	Address 1
+地址行 2	Address 2
+地址行 3	Address 3
+城市	City
+州 / 省	State / Province
+邮编	Postal code
+国家	Country
+银行名称	Bank name
+账户类型	Account type
+账号	Account number
+路由号 / SWIFT	Routing / SWIFT
+持证人全名	Holder name
+签发国家 / 地区	Issuing country / region
+签发国家	Issuing country
+国籍	Nationality
+算法与位长	Algorithm & size
+过期月	Exp. month
+过期年	Exp. year
+卡品牌	Brand
+中间名	Middle name
+地址1	Address 1
+地址2	Address 2
+地址3	Address 3
+省/州	State / Province
+国家/地区	Country / Region
+社保/证件号	SSN / ID
+名	First name
+全名	Full name
+未知目标	Unknown target
+附件	Attachments
+暂无附件	No attachments
+上传附件	Upload
+选择文件并加密存入独立附件目录	Choose a file to encrypt and store in the attachments folder
+缺少主密码或保险库文件，附件操作不可用	Master password or vault file missing; attachment actions unavailable
+收起预览	Hide preview
+预览附件	Preview attachment
+导出附件	Export attachment
+删除附件	Delete attachment
+选择要加密上传的附件	Choose file to encrypt and upload
+导出解密后的附件	Export decrypted attachment
+上传失败	Upload failed
+附件密钥不可用（缺少主密码或保险库文件）	Attachment key unavailable (missing master password or vault file)
+附件已上传	Attachment uploaded
+上传已回滚	Upload rolled back
+导出失败	Export failed
+附件不存在（可能已被删除）	Attachment not found (may have been deleted)
+附件已导出	Attachment exported
+预览失败	Preview failed
+删除失败	Delete failed
+附件不存在	Attachment not found
+附件已删除	Attachment deleted
+附件已从保险库移除	Attachment removed from vault
+附件图片预览	Attachment image preview
+（空归档）	(empty archive)
+页数未检出（可能为压缩对象流）	Page count unavailable (possibly compressed object stream)
+未知版本	unknown version
+移入文件夹…	Move to folder…
+无文件夹	No folder
+标星	Star
+取消标星	Unstar
+全选本页	Select page
+全选全部	Select all
+全选	Select all
+清空	Clear
+将选中条目移入所选文件夹	Move selected items to folder
+恢复	Restore
+导出 JSON	Export JSON
+彻底删除确认	Confirm permanent deletion
+确认彻底删除	Delete permanently
+已移入文件夹	Moved to folder
+已标星	Starred
+已取消标星	Unstarred
+已移入回收站	Moved to trash
+已取消归档	Unarchived
+已彻底删除	Deleted permanently
+批量导出 JSON	Bulk JSON export
+批量导出完成	Bulk export complete
+副本	Copy
+已复制为新草稿	Duplicated as draft
+原条目附件未自动复制，保存后可按需重新添加	Attachments were not copied; re-attach them after saving if needed
+条目已移回密码库	Item moved back to vault
+.kdbx 主口令（选密钥文件时可留空）	.kdbx master password (optional if using a key file)
+6 位验证码	6-digit code
+Auto-Type 模式 · 搜索后 Enter 直接自动输入	Auto-Type mode · Search and press Enter to type
+Base32 或 otpauth:// URI	Base32 or otpauth:// URI
+Bitwarden 主密码	Bitwarden master password
+Bitwarden 同步	Bitwarden Sync
+IP 地址	IP Address
+KEY=VALUE 每行一条	KEY=VALUE, one per line
+OpenSSH 证书 blob（可留空）	OpenSSH certificate blob (optional)
+SSH 签名请求	SSH Signature Request
+TOTP 密钥	TOTP Secret
+TOTP 验证码	TOTP code
+Wayland Portal 系统热键需安装 desktop 文件并完成授权。	Wayland Portal global hotkeys require an installed .desktop file and user permission.
+WebAuthn 后台线程异常退出，请重试或手动粘贴断言 JSON。	WebAuthn background thread exited unexpectedly. Retry or paste the assertion JSON manually.
+YYYY-MM-DD（留空不过期）	YYYY-MM-DD (blank = no expiry)
+↑ / ↓ 或 j / k	↑ / ↓ or j / k
+↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭	↑/↓ Move · Enter/Click Auto-Type · Esc Close
+一个 SSH 客户端正在请求使用以下密钥进行签名：	An SSH client is requesting a signature with the following key:
+一个浏览器扩展正在请求关联 KeyVault，批准后可向本保险库请求登录凭据。	A browser extension is requesting to pair with KeyVault. Once approved, it can request login credentials from this vault.
+一键生成强密码	Generate strong password
+上下选中条目（支持自动跨页）	Move selection up/down (auto-pages)
+上传图片…	Upload image…
+上移	Move up
+下次同步将以本地内容覆盖远端	Next sync will overwrite remote with local changes
+下移	Move down
+不使用	None
+不使用（仅口令加密）	None (password only)
+不使用（仅口令）	None (password only)
+不能合并到子文件夹	Cannot merge into a subfolder
+不能成环	Cannot create a cycle
+两步验证	Two-Factor Authentication
+两步验证弹窗已关闭	Two-factor dialog was closed
+两步验证输入超时	Two-factor verification timed out
+主密码不正确，请重试。	Incorrect master password. Please try again.
+主机名	Hostname
+云端	Cloud
+仅从云端拉取到本软件，不向该账户推送任何条目。	Pull only from the cloud; never push items to this account.
+仅更新关联的 .kdbx 路径记录，不会自动重导或改动本地条目。	Updates only the linked .kdbx path; does not re-import or alter local items.
+仅本地生效	Local only
+仅解锁时同步	On unlock only
+代码	Code
+会话公钥	Session public key
+例如：个人保险库 / 工作 Bitwarden	e.g., Personal Vault / Work Bitwarden
+保存	Save
+保存图标失败	Failed to save icon
+保存当前过滤	Save current filter
+保存设置或提交编辑弹窗	Save settings or submit edit dialog
+保持当前类型	Keep current type
+保留两者	Keep both
+保留本地	Keep local
+保留远端版本并将本地另存为冲突副本	Keep remote and save local as a conflict copy
+保险库尚未打开	Vault is not open
+修改账户	Edit Account
+值	Value
+值随链接目标自动填充	Value is automatically filled from the linked target
+允许使用该密钥签名	Allow signing with this key
+允许签名	Allow signature
+先新建条目后即可在此快速检索	Create an item first to search it here quickly
+全局系统热键	Global System Hotkeys
+全部保留两者	Keep all both
+全部保留本地	Keep all local
+全部采用远端	Take all remote
+公钥指纹 (SHA-256)	Public key fingerprint (SHA-256)
+关闭	Close
+关闭面板	Close panel
+其他设备发起「使用设备登录」请求后会显示在此处。	Requests initiated via "Log in with device" on other devices will appear here.
+冲突已收起	Conflicts hidden
+决策失败	Resolution failed
+切换上一页 / 下一页	Previous / next page
+切换侧栏页签（密码库 → 设置）	Switch sidebar tabs (Vault → Settings)
+创建	Create
+创建加密备份	Create Encrypted Backup
+创建备份	Create backup
+创建并保存	Create & save
+创建时将尝试按主密码或密钥文件导入该 KeePass 文件的条目。	On creation, KeyVault will try to import entries using the master password or key file.
+创建通行密钥	Create Passkey
+删除 / 合并会把条目迁移到目标文件夹，不会删除条目本身。	Deleting or merging moves items to the target folder; items themselves are never deleted.
+删除字段	Delete field
+删除文件夹	Delete folder
+删除该方案	Delete preset
+删除该网址	Remove URL
+刷新	Refresh
+刷新中…	Refreshing…
+加入收藏夹	Add to favorites
+加密中…	Encrypting…
+加密口令	Encryption password
+区域	Region
+单向（只读）	One-way (read-only)
+卡片	Card
+原本地条目已缺失，已新增远端条目	Original local item was missing; added remote item
+双击条目行	Double-click row
+双向同步	Two-way sync
+取消（改用浏览器）	Cancel (use browser)
+变量	Variables
+变量值	Variable value
+口令不能包含首尾空白字符，请检查后重试。	Password cannot start or end with whitespace. Please check and retry.
+口令必填（或选择密钥文件作为唯一密钥）：不能留空或仅含空白字符。	Password is required (or choose a key file as sole key): cannot be blank or whitespace only.
+合并	Merge
+合并到	Merge into
+合并完成：条目与子文件夹已迁移	Merged: items and subfolders moved
+合并完成：条目已标记同步，远端源文件夹已排入删除	Merged: items queued for sync and remote source folder queued for deletion
+同步 KeePass 账户	Sync KeePass Account
+同步中…	Syncing…
+同步冲突中心	Sync Conflict Center
+同步失败	Sync failed
+同步文件夹	Sync folder
+同步方向	Sync direction
+同步间隔	Sync interval
+名称不能为空	Name cannot be empty
+启动 WebAuthn 线程失败，请重试或手动粘贴断言 JSON。	Failed to start WebAuthn thread. Retry or paste assertion JSON manually.
+唤出主窗	Show window
+图标已更新	Icon updated
+在常用或匹配结果中移动	Move through recent or matching results
+在搜索框内采纳高亮过滤补全（↑/↓ 切换）	Accept highlighted filter completion in search (↑/↓ to navigate)
+在浏览器中验证（安全密钥 / 手机扫码）	Verify in browser (security key / QR code)
+在默认浏览器中打开网址	Open URL in default browser
+域名（默认）	Base domain (default)
+处理中…	Processing…
+备份失败	Backup failed
+备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。备份包含完整保险库数据（含已记住的 Bitwarden 登录密码），请妥善保管备份口令。	Backups are encrypted with Argon2id + XChaCha20-Poly1305 for offline storage. They include the entire vault (including saved Bitwarden login passwords), so guard the backup password carefully.
+备注（Markdown）	Notes (Markdown)
+复制为新条目草稿	Duplicate as new item draft
+复制主字段（Auto-Type 模式下自动输入）	Copy primary field (Auto-Type in Auto-Type mode)
+复制动态验证码（TOTP）	Copy verification code (TOTP)
+复制密码（开启重验时会先验证）	Copy password (prompts if re-prompt is enabled)
+复制当前生成结果（生成器页）	Copy generated output (Generator tab)
+如：个人 Bitwarden	e.g., Personal Bitwarden
+字段名	Field name
+存储来源	Storage source
+安全密钥 / 手机	Security Key / Phone
+完全匹配	Exact match
+密码不一致	Passwords do not match
+密码库列表	Vault List
+密钥文件（可选）	Key file (optional)
+导入图标失败	Failed to import icon
+导入未发起	Import not started
+导入用，用后即弃（可留空配合密钥文件）	For import only, not stored (optional with key file)
+导出	Export
+导出 .kdbx4	Export .kdbx4
+导出中…	Exporting…
+导出口令（选密钥文件时可留空）	Export password (optional if using a key file)
+导出路径	Export path
+尚无保存的方案：设置好过滤组合后在此命名保存。	No saved presets yet. Set filters and save them under a name here.
+尚无文件夹；在下方新建第一个。	No folders yet. Create your first one below.
+差异	Diff
+已保留两者	Kept both
+已保留本地版本	Kept local version
+已允许签名	Signature allowed
+已取消安全密钥验证，可重试或改用其他方式。	Security key verification cancelled. Retry or choose another method.
+已在浏览器打开验证页，请使用安全密钥、生物识别或手机扫码完成验证…	Verification page opened in browser. Complete verification using a security key, biometrics, or phone QR code…
+已应用方案	Preset applied
+已应用自定义图标	Custom icon applied
+已批准登录	Login approved
+已批准该设备的无密码登录请求。	Approved passwordless login request for this device.
+已拒绝登录	Login denied
+已拒绝签名	Signature denied
+已拒绝该登录请求。	Denied this login request.
+已按当前活动窗口匹配排序 · 输入关键词过滤	Sorted by active window match · Type to filter
+已按默认规则生成	Generated with defaults
+已清除	Cleared
+已清除自定义图标	Custom icon cleared
+已移除记住的 Bitwarden 主密码并关闭自动同步	Removed saved Bitwarden password and disabled auto-sync
+已稍后处理	Deferred
+已调整父级	Parent updated
+已跳过冲突	Conflict skipped
+已选标签	Selected tags
+已配置	Configured
+已采用远端版本	Took remote version
+布尔	Boolean
+常用 / 最近更新 · 输入关键词实时过滤	Favorites / recent · Type to filter live
+常用标签	Common tags
+应用该方案	Apply preset
+开始同步	Start sync
+强	Strong
+当前 Bitwarden 会话已失效，请重新同步登录	Current Bitwarden session expired. Please sign in and sync again.
+当前保险库未绑定文件，无法验证主密码。	This vault has no backing file, so the master password cannot be verified.
+当前条目决策	Current item decision
+当前生成器配置无效，已临时使用默认强密码规则	Current generator config is invalid; temporarily used default strong password rules.
+当前用户名生成器配置不完整，已临时使用默认词组规则	Current username generator config is incomplete; temporarily used default word rules.
+当前自定义图标	Current custom icon
+当前账户为只读模式，未删除远端文件夹	Account is read-only; remote folder was not deleted.
+彻底删除条目	Delete Item Permanently
+待处理冲突已保留，可从密码库顶部提示栏继续	Pending conflicts kept. Resume from the banner at the top of the Vault.
+待审批	Pending
+快捷键速查	Keyboard Shortcuts
+快速搜索面板	Quick Search Panel
+我已核对接入码与设备公钥指纹	I verified the access code and device public key fingerprint
+或手动粘贴 WebAuthn 断言 JSON	Or paste WebAuthn assertion JSON manually
+打开快速搜索悬浮面板	Open Quick Search overlay
+打开本快捷键速查	Open this keyboard shortcut sheet
+打开条目网址	Open item URL
+批准	Approve
+批准后将把本账户 UserKey 经 RSA-OAEP 加密发送给该设备。请务必在请求设备上核对上方接入码与公钥指纹完全一致。	Approving sends this account's UserKey encrypted with RSA-OAEP to the device. Confirm the access code and fingerprint above match exactly on the requesting device.
+批准并关联	Approve and pair
+批准登录	Approve login
+批量处理失败	Batch resolution failed
+批量处理完成	Batch complete
+拉取云端并将本软件全部未删除密码同步到该账户。	Pull from cloud and sync all non-deleted items in this app to this account.
+拒绝	Deny
+拒绝本次签名请求	Deny this signature request
+拒绝本次配对	Deny this pairing request
+接入码	Access code
+搜索或 user: / site: / tag: / has:totp …	Search or user: / site: / tag: / has:totp …
+支持 PNG / BMP / ICO，自动缩放到 64×64 PNG（上限 2 MiB）	Supports PNG / BMP / ICO, auto-scaled to 64×64 PNG (max 2 MiB)
+支持 USB 安全密钥、本机生物识别以及手机扫码跨设备通行密钥（caBLEv2）。	Supports USB security keys, local biometrics, and cross-device passkeys via QR code (caBLEv2).
+改名	Rename
+放弃修改	Discard changes
+数据库口令	Database password
+文件夹名称	Folder name
+文件夹已删除（条目上移一层）	Folder deleted (items moved up one level)
+文件夹树	Folder tree
+文件夹管理	Manage Folders
+文件路径	File path
+文本	Text
+新建	New
+新建文件夹	New folder
+新建条目 / 账户 / 发送 / 重新生成	New item / account / send / regenerate
+新建条目不存在	Newly created item not found
+新方案名称	New preset name
+方案保存失败	Failed to save preset
+无密码登录审批	Passwordless Login Approvals
+无法保存	Cannot save
+无法刷新	Cannot refresh
+无法批准	Cannot approve
+无法拒绝	Cannot deny
+无法确定备份路径	Cannot determine backup path
+无法确定默认路径	Cannot determine default path
+显示名	Display name
+显示名称	Display name
+显示名称不能为空	Display name cannot be empty
+显示密码与动态验证码密钥	Show password and TOTP secret
+暂无待审批的登录请求	No pending login requests
+更改服务器地址或邮箱后，下次同步将需要重新登录。	Changing the server URL or email requires signing in again on the next sync.
+有效期年	Expiry year
+有效期月	Expiry month
+有未保存的修改，确定放弃？	You have unsaved changes. Discard them?
+服务器	Server
+服务器地址	Server URL
+服务器地址与登录邮箱均不能为空	Server URL and login email are required
+服务器地址与登录邮箱均不能为空。	Server URL and login email are required.
+服务端未返回 WebAuthn 挑战参数，请改用其他验证方式。	Server did not return WebAuthn challenge parameters. Choose another method.
+未命名	Untitled
+未提供	Not provided
+未知	Unknown
+未知大小	Unknown size
+未知条目	Unknown item
+未知设备	Unknown device
+未配置	Not configured
+本地保险库账户：仅可修改显示名称与标识色。	Local vault account: only display name and accent color can be edited.
+本地文件	Local file
+本地条目保持不变	Local item kept unchanged
+本地条目已不存在，保留本地无需写入	Local item no longer exists; nothing to write
+本地条目已更新为远端内容	Local item updated to remote content
+本地条目已更新并推进同步状态	Local item updated and sync state advanced
+本地版本	Local version
+本地账户直接保存于本地保险库，无需额外配置。	Local accounts are stored directly in this vault with no extra setup.
+本地路径	Local path
+条目名称	Item name
+条目已不存在	Item no longer exists
+条目已彻底删除	Item permanently deleted
+来源	Source
+来源 (Origin)	Origin
+来源：SSH Agent 签名请求（30 秒未决策自动拒绝）	Source: SSH Agent signature request (auto-denied after 30 s)
+极弱	Very weak
+极强	Very strong
+查看 / 复制密码与验证码前验证主密码	Require master password before viewing or copying password/TOTP
+标识色	Accent color
+检测到 KeePass 同步冲突	KeePass sync conflict detected
+检测到 KeePass 文件外部变更	External KeePass file change detected
+正在拉取待审批的登录请求…	Fetching pending login requests…
+正常	Active
+每 15 分钟	Every 15 min
+每 30 分钟	Every 30 min
+每 5 分钟	Every 5 min
+每 60 分钟	Every 60 min
+注册邮箱	registered email
+浏览	Browse
+浏览…	Browse…
+浏览器正在请求为以下站点创建并保存新的通行密钥。	The browser is requesting to create and save a new passkey for the site below.
+浏览器正在请求使用以下通行密钥完成身份验证，请核对站点域名后确认。	The browser is requesting to sign in with the passkey below. Verify the domain before confirming.
+浏览器配对请求	Browser Pairing Request
+消息总线不可用	Message bus unavailable
+添加	Add
+添加标签	Add tag
+添加网址	Add URL
+添加附件	Add attachment
+清空搜索 / 清空多选 / 关闭详情	Clear search / clear selection / close details
+清除	Clear
+清除已存密码	Forget saved password
+点击移除该标签	Click to remove tag
+点击选用标签（自动替换当前输入前缀）	Click to pick tag (replaces current prefix)
+父级	Parent
+状态 / 时间	Status / Time
+生成失败	Generation failed
+生成随机用户名	Generate random username
+用户取消了两步验证	User cancelled two-factor verification
+用户名或邮箱	Username or email
+登录 Bitwarden 拉取云端条目并建立同步映射（推送本地修改需先完成登录）。	Sign in to Bitwarden to pull cloud items and build sync mappings (required before pushing local changes).
+登录邮箱	Login email
+目标不能是自身或其子文件夹	Target cannot be itself or a subfolder
+目标条目不存在	Target item does not exist
+目标账户已不存在	Target account no longer exists
+目标须为其他文件夹	Target must be another folder
+直接编辑该条目	Edit item directly
+盾牌	Shield
+确认切换	Confirm switch
+确认删除	Confirm delete
+确认删除该文件夹？其中的条目与子文件夹将上移一层。	Delete this folder? Its items and subfolders will move up one level.
+确认批准登录	Confirm & approve login
+确认登录	Confirm sign-in
+移入回收站或确认彻底删除	Move to Trash or confirm permanent delete
+移除待上传附件	Remove pending attachment
+稍后处理	Defer
+窗口与全局导航	Window & Global Navigation
+立即锁定保险库	Lock vault immediately
+站点	Site
+站点 (RP ID)	Site (RP ID)
+站点名称	Site name
+等待浏览器完成验证…	Waiting for browser verification…
+算法	Algorithm
+继续编辑	Keep editing
+维度	Field
+编辑当前选中条目	Edit selected item
+网址（可多条，逐条匹配模式）	URLs (multiple allowed, per-URL match mode)
+网络	Network
+聚焦页内搜索框	Focus in-page search box
+自动同步（解锁后及定时触发）	Auto-sync (on unlock and schedule)
+自定义图标	Custom icon
+自定义字段	Custom fields
+触发自动输入（Auto-Type）	Trigger Auto-Type
+记住密码（加密保存在本地保险库）	Remember password (encrypted in local vault)
+识别公钥	Identity public key
+试试 Shift+Enter 复制用户名，或选择其他条目	Try Shift+Enter to copy username, or pick another item
+该条目未填写用户名	This item has no username
+该条目未配置动态验证码	This item has no TOTP configured
+该条目未配置网址	This item has no URL configured
+该账户已启用两步验证，请输入验证器 App 中的动态验证码。	Two-factor authentication is enabled. Enter the code from your authenticator app.
+请先勾选确认已核对接入码与设备公钥指纹。	Check the box confirming you verified the access code and public key fingerprint.
+请先核对接入码与设备公钥指纹后再批准登录。	Verify the access code and device public key fingerprint before approving.
+请填写名称	Name required
+请填写文件夹名称	Please enter a folder name
+请填写方案名称	Preset name required
+请完整填写确认密码且两次输入相同	Fill in confirm password and make sure both match
+请按 YYYY-MM-DD 填写（如 2030-12-31）	Use YYYY-MM-DD format (e.g., 2030-12-31)
+请插入 YubiKey 并轻触按键，OTP（USB HID 键盘直出）将自动输入并提交。	Insert your YubiKey and touch it; the OTP (USB HID) will be entered and submitted automatically.
+请选择合并目标	Select merge target
+请选择平级或上层文件夹	Choose a sibling or parent folder
+请选择普通文件	Please choose a regular file
+请重新搜索后再试	Search again and retry
+调整	Move
+调整关键词，或试试 user: / site: / tag: / has:totp 等限定语法	Adjust your query or try user: / site: / tag: / has:totp filters
+账户已更新	Account updated
+账户已添加	Account added
+起始年	Valid from year
+起始月	Valid from month
+轻触 YubiKey 自动填入 OTP（Enter 提交）	Touch YubiKey to fill OTP (Enter to submit)
+较弱	Weak
+输入单个标签，Enter 或逗号添加	Enter one tag; press Enter or comma to add
+输入备份口令	Enter backup password
+输入本地保险库主密码以确认批准	Enter local vault master password to confirm approval
+过期日期	Expiry date
+过期日期格式应为 YYYY-MM-DD（如 2030-12-31）。	Expiry date must use YYYY-MM-DD format (e.g., 2030-12-31).
+过期日期格式错误	Invalid expiry date format
+过滤方案	Filter Presets
+过滤方案已保存	Filter preset saved
+远端地址	Remote URL
+远端版本	Remote version
+选择 .kdbx4 导出位置	Choose .kdbx4 export location
+选择 KeePass 数据库 (.kdbx)	Select KeePass database (.kdbx)
+选择…	Choose…
+选择位置…	Choose location…
+选择备份保存位置	Choose backup save location
+选择密钥文件	Select key file
+选择文件并加密存入附件目录	Choose a file to encrypt and store in attachments
+选择条目自定义图标（PNG / BMP / ICO）	Select custom item icon (PNG / BMP / ICO)
+逗号分隔，如 工作, 开发	Comma-separated, e.g., work, dev
+通行密钥登录确认	Confirm Passkey Sign-In
+通讯地址	Address
+采用远端	Take remote
+重发邮件	Resend email
+重命名	Rename
+重新生成结果 / 重新安全体检	Regenerate / re-run Watchtower check
+钥匙	Key
+银行	Bank
+链接	Linked
+附件上传失败	Attachment upload failed
+隐藏	Hidden
+隐藏密码与动态验证码密钥	Hide password and TOTP secret
+验证	Verify
+验证主密码	Verify Master Password
+验证器	Authenticator
+（未命名凭据）	(Untitled credential)
+（未命名条目）	(Untitled item)
+（未命名）	(Untitled)
+（根目录）	(Root)
+（空）	(Empty)
+＋ 添加字段	+ Add field
+＋ 添加网址	+ Add URL
+，只读未上传	, read-only (not uploaded)
+，已上传远端	, uploaded to remote
+，远端无变更	, remote unchanged
+助记词	Passphrase
+邮箱别名	Email alias
+生成结果	Generated result
+存为新条目	Save as new item
+带入此结果新建密码库条目	Create a new vault item with this result
+复制结果	Copy result
+点击复制结果	Click to copy result
+尚未生成密钥对；在下方选项卡点击「生成密钥对」。	No keypair generated yet; click "Generate keypair" in the options below.
+公钥（OpenSSH 单行）	Public key (OpenSSH single line)
+复制指纹	Copy fingerprint
+保存为条目	Save as item
+●●● 私钥已妥善保管	●●● Private key hidden
+明文显示中（下方可滚动）	Shown in plaintext (scrollable below)
+隐藏私钥	Hide private key
+显示私钥	Show private key
+复制私钥	Copy private key
+密码选项	Password options
+长度	Length
+大写字母 A-Z	Uppercase A-Z
+小写字母 a-z	Lowercase a-z
+数字 0-9	Digits 0-9
+符号 !@#$%&*	Symbols !@#$%&*
+排除易混淆字符（0 O 1 l I）	Exclude ambiguous characters (0 O 1 l I)
+EFF 词表	EFF wordlist
+EFF 长词表	EFF long wordlist
+助记词选项	Passphrase options
+词数	Words
+连字符 -	Hyphen -
+下划线 _	Underscore _
+句点 .	Period .
+空格	Space
+分隔符	Separator
+首字母大写	Capitalize
+词表	Wordlist
+导入词表…	Import wordlist…
+删除词表	Delete wordlist
+选择自定义词表（每行一词，UTF-8）	Choose custom wordlist (one word per line, UTF-8)
+词表已删除	Wordlist deleted
+删除词表失败	Failed to delete wordlist
+PIN 选项	PIN options
+位数	Digits
+数字不重复	No repeated digits
+SSH 密钥选项	SSH key options
+Ed25519（推荐）	Ed25519 (Recommended)
+注释（公钥末尾）	Comment (appended to public key)
+生成 ECDSA P-256 密钥对	Generate ECDSA P-256 keypair
+生成 RSA 4096 密钥对	Generate RSA 4096 keypair
+生成 Ed25519 密钥对	Generate Ed25519 keypair
+密钥已生成	Keypair generated
+最近生成	Recent history
+加密保存历史记录	Save history encrypted
+清空历史	Clear history
+暂无生成记录；生成结果将加密保存至保险库。	No history yet; generated values will be saved encrypted in the vault.
+暂无生成记录（仅内存保存，锁定即清空）。	No history yet (memory-only; cleared on lock).
+点击复制	Click to copy
+复制	Copy
+历史已清空	History cleared
+生成历史已从内存与保险库移除	Generation history removed from memory and vault
+用户名选项	Username options
+词组	Words
+随机字符	Random characters
+邮箱前缀	Email alias
+数字后缀	Number suffix
+含大写	Include uppercase
+含数字	Include digits
+子域寻址：user@sub.domain（标签自动清洗为小写字母/数字/连字符；留空随机）。	Subdomain addressing: user@sub.domain (label sanitized to lowercase letters/digits/hyphens; blank = random).
+plus-addressing：user+tag@domain；catch-all：随机前缀 @ 自有域名。	Plus-addressing: user+tag@domain; catch-all: random prefix @ custom domain.
+域名	Domain
+本地部	Local part
+可选，留空随机	Optional; blank = random
+子域标签	Subdomain label
+模式	Mode
+catch-all：随机前缀（无需本地部 / 标记）	Catch-all: random prefix (no local part or tag needed)
+user（@ 前部分）	user (part before @)
+标记	Tag
+catch-all 模式（自有域名）	Catch-all mode (custom domain)
+子域寻址模式（user@sub.domain）	Subdomain addressing mode (user@sub.domain)
+Mailcow（自建）	Mailcow (self-hosted)
+Stalwart（自建）	Stalwart (self-hosted)
+转发服务配置	Relay configuration
+服务商	Provider
+API 端点（可选）	API endpoint (optional)
+留空使用官方默认端点	Leave blank to use official default endpoint
+无（自建服务，请填写上方 API 端点）	None (self-hosted; enter API endpoint above)
+粘贴服务商 API Key / Token	Paste provider API Key / Token
+仅本会话内存驻留（SecretString Drop 擦除），关闭即擦除，不写盘。	Held in session memory only (zeroized on Drop); never written to disk.
+Zone ID（必填）	Zone ID (required)
+Cloudflare Zone 标识（仪表盘域名概览页）	Cloudflare Zone ID (dashboard domain overview)
+账户名（可选，留空用 Bearer Token）	Account name (optional; blank uses Bearer Token)
+admin（留空则使用 Bearer Token）	admin (leave blank for Bearer Token)
+Migadu 账户邮箱（必填）	Migadu account email (required)
+admin@example.com（Basic 认证用户名）	admin@example.com (Basic Auth username)
+站点域名（可选，作为 forDomain 上报）	Site domain (optional; sent as forDomain)
+自有域名（必填）	Custom domain (required)
+转发目标邮箱（必填）	Forward destination email (required)
+别名本地部（可选，留空随机）	Alias local part (optional; blank = random)
+备注（可选）	Note (optional)
+例如：购物站 / GitHub 专用	e.g. Shopping / GitHub
+生成邮箱别名	Generate email alias
+正在请求转发服务…	Requesting relay service…
+后台请求中（HTTP 超时 15 秒）	Request in background (15s HTTP timeout)
+填写 API Key 后点击上方按钮；生成的别名会自动复制到剪贴板并记入生成历史。	Enter your API Key and click above; generated aliases are copied and added to history.
+最新别名	Latest alias
+填入新条目	Fill into new item
+请先填写 API Key（仅会话内存驻留，不写盘）	Enter an API Key first (session memory only; not persisted)
+自建服务必须填写 API 端点（如 https://mail.example.com）	Self-hosted services require an API endpoint (e.g. https://mail.example.com)
+请填写 Cloudflare Zone ID	Enter a Cloudflare Zone ID
+请填写 Migadu 账户邮箱	Enter a Migadu account email
+请填写自有域名	Enter a custom domain
+请填写转发目标邮箱	Enter a forwarding destination email
+配置不完整	Incomplete configuration
+目录已更新	Directories updated
+目录部分更新失败	Some directories failed to update
+正在体检…	Scanning…
+后台扫描弱密码与 14 类风险，完成后自动展示	Scanning weak passwords and 14 risk categories in the background
+风险条目	At-risk items
+去重后受影响条目	Unique affected items
+检出项	Findings
+14 类风险合计发现	Total findings across 14 checks
+全部已读	All read
+HIBP 在线泄露检测（仅发送 SHA-1 前 5 位）	HIBP breach check (only first 5 SHA-1 chars sent)
+检测中…	Checking…
+开始检测	Run check
+安全体检通过	Watchtower passed
+未发现弱密码 / 重复 / 泄露等 14 类风险	No weak, reused, compromised, or other risks found across 14 checks
+站点目录数据（2fa.directory · passkeys.directory · HIBP）	Site directories (2fa.directory · passkeys.directory · HIBP)
+更新目录	Update directories
+正在后台拉取目录数据…	Fetching directory data in background…
+未拉取	Not fetched
+当前使用内置离线快照作为基线；点击「更新目录」联网获取完整目录并缓存。	Using built-in offline snapshots as baseline; click "Update directories" to fetch and cache full data.
+可选：填写后带 hibp-api-key 头拉取网站泄露列表	Optional: sends hibp-api-key header when fetching site breaches
+保存 Key	Save key
+后台拉取中（每源最长 60 秒，失败自动降级跳过）	Fetching in background (60s timeout per source; failures skipped gracefully)
+HIBP API Key 已写入配置文件	HIBP API Key saved to configuration
+收起下钻	Close details
+这一项没有发现问题	No issues found for this check
+继续保持	Keep it up
+详情	Details
+忽略此项	Dismiss
+仅忽略此条发现（可在下方「已忽略发现」中恢复）	Dismiss only this finding (restore under "Dismissed findings" below)
+忽略此条目的全部体检提醒（可在「检查项设置」清空名单）	Ignore all Watchtower alerts for this item (clear in "Check settings")
+检查项设置	Check settings
+收起	Collapse
+展开设置	Expand
+弱密码豁免纯数字 PIN（≤12 位）	Exempt numeric PINs (<=12 digits) from weak password check
+清空忽略名单	Clear ignored list
+全部 14 项检查均可独立启停；忽略整个条目请在下方下钻表点眼睛图标。	All 14 checks can be toggled individually; click the eye icon in the table below to ignore an entire item.
+安全评分	Security score
+满分 100 · 越高越安全	Out of 100 · higher is safer
+以下单条风险已被忽略，恢复后立即重新计入体检评分。	These individual findings are dismissed; restoring recalculates the score immediately.
+清空已忽略	Clear dismissed
+未开2FA	Missing 2FA
+重复URI	Duplicate URIs
+过宽URI	Broad URI
+TOTP失效	Invalid TOTP
+弱SSH密钥	Weak SSH key
+可用Passkey	Passkey available
+zxcvbn 强度评分偏低的弱密码	Weak password with a low zxcvbn strength score
+多个条目共用同一个密码	Same password reused across multiple items
+目录确认支持 TOTP 的站点未配 TOTP	Site supports TOTP according to directory but has none set
+仍以 http 明文访问的地址	URL still using unencrypted http://
+到期时间 / 卡证有效期临近或已过期	Item or card expiration is near or already passed
+名称与用户名高度重复的条目	Items with nearly identical name and username
+关键字段缺失的不完整条目	Incomplete item missing key fields
+密码命中已泄露前缀库	Password matches a known breached hash prefix
+条目域名出现在 HIBP 网站级泄露	Item domain appears in HIBP website breach records
+同一条目内出现重复域名 URI	Duplicate domain URIs within the same item
+前缀匹配下的裸主机 URI 会误命中仿冒域名	Bare host URI with prefix matching may match lookalike domains
+TOTP 密钥为空或解码为 0 字节	TOTP secret is empty or decodes to 0 bytes
+DSA 或低于 3072 位的 RSA 密钥	DSA key or RSA key shorter than 3072 bits
+站点支持 Passkey 登录，可添加凭据	Site supports Passkey sign-in; you can add a credential
+本地草稿即存即用；登录 Bitwarden 后可上传云端、生成分享链接。	Local drafts work immediately; sign in to Bitwarden to upload and create share links.
+还没有发送草稿	No send drafts yet
+在下方创建一条加密临时分享草稿	Create an encrypted ephemeral share draft below
+发送草稿	Send drafts
+删除发送草稿	Delete send draft
+删除后该草稿将无法分享（云端已上传的 Send 不受影响，可在云端卡删除）。	Deleting this draft prevents sharing it (already uploaded cloud Sends are unaffected).
+发送内容	Send content
+已停用	Disabled
+已启用	Enabled
+该发送草稿已停用，不再计入分享	This send draft is disabled and excluded from sharing
+该发送草稿已重新启用	This send draft has been re-enabled
+发送草稿已移除	Send draft removed
+复制正文	Copy text
+云端操作进行中…	Cloud operation in progress…
+上传云端（生成分享链接）	Upload to cloud (create share link)
+启用	Enable
+停用	Disable
+删除	Delete
+新建发送草稿	New send draft
+分享名称	Share name
+正文	Text
+分享正文（保存在本地加密保险库）	Share text (stored in local encrypted vault)
+附注	Notes
+附注（可选，展示在草稿列表）	Notes (optional; shown in draft list)
+口令	Password
+额外口令（可留空）	Optional password
+有效天数	Expiration days
+最大访问	Max accesses
+隐私	Privacy
+隐藏我的邮箱（接收方不可见）	Hide my email (hidden from recipient)
+创建草稿	Create draft
+草稿已创建	Draft created
+发送草稿已保存到本地保险库	Send draft saved to local vault
+文件发送	File Send
+文件以 Send key 端到端加密直传 Bitwarden 云端（服务器不可见明文）；分享链接仅创建端可得。	Files are end-to-end encrypted with the Send key and uploaded to Bitwarden (server never sees plaintext); the share link is only available on creation.
+文件	File
+未选择文件	No file selected
+选择要分享的文件	Choose file to share
+分享名称（默认文件名）	Share name (defaults to file name)
+附注（可选）	Notes (optional)
+额外口令（可留空，接收方需输入）	Optional password (required for recipients)
+隐藏我的邮箱（hideEmail）	Hide my email (hideEmail)
+上传中…	Uploading…
+上传文件到云端	Upload file to cloud
+云端发送	Cloud Sends
+未登录云端	Not signed in to cloud
+从云端同步	Sync from cloud
+登录 Bitwarden 后拉取云端 Send 列表	Sign in to Bitwarden to fetch cloud Sends
+尚未拉取云端发送；登录 Bitwarden 后点「从云端同步」。	No cloud Sends loaded yet; sign in to Bitwarden and click "Sync from cloud".
+删除云端 Send	Delete cloud Send
+将从 Bitwarden 云端永久删除该 Send，已分享的链接立即失效。	This permanently deletes the Send from Bitwarden cloud and invalidates its share link.
+编辑云端 Send	Edit cloud Send
+请输入自定义过期时间（YYYY-MM-DD 或 RFC3339）	Enter a custom expiration time (YYYY-MM-DD or RFC3339)
+文件 Send 仅支持修改元信息，原文件与文件名保持不变。	File Sends only support editing metadata; the file and file name remain unchanged.
+编辑分享正文	Edit share text
+（可留空）	(Optional)
+新口令	New password
+留空 = 保留云端现口令	Leave blank to keep current cloud password
+留空 = 不限；数字	Leave blank for unlimited; number
+过期时间	Expiration
+保留	Keep
++1小时	+1h
++1天	+1d
++7天	+7d
++30天	+30d
+YYYY-MM-DD 或 RFC3339	YYYY-MM-DD or RFC3339
+停用该 Send（链接暂不可访问）	Disable this Send (link temporarily inaccessible)
+隐藏我的邮箱（hideEmail，保存后生效）	Hide my email (hideEmail; applies on save)
+移除访问口令	Remove password
+最大访问次数无效	Invalid max accesses
+过期时间无效	Invalid expiration
+本地草稿模式	Local draft mode
+请先在账户页登录 Bitwarden（发起一次同步）	Sign in to Bitwarden on the Accounts page first (run a sync)
+请先在账户页登录 Bitwarden（发起一次同步）后再上传云端	Sign in to Bitwarden on the Accounts page first (run a sync) before uploading
+编辑云端 Send 需要先登录 Bitwarden	Sign in to Bitwarden first to edit cloud Sends
+最大访问次数须为正整数（0 会立即使 Send 不可访问）	Max accesses must be a positive integer (0 would make the Send inaccessible immediately)
+移除口令需要先登录 Bitwarden	Sign in to Bitwarden first to remove the password
+文件发送需要先登录 Bitwarden（发起一次同步）	Sign in to Bitwarden first to send files (run a sync)
+云端删除需要先登录 Bitwarden	Sign in to Bitwarden first to delete cloud Sends
+从未同步	Never synced
+尚无账户	No accounts yet
+点击页头「添加账户」创建本地 / Bitwarden / KeePass 账户	Click "Add account" in the header to create a Local, Bitwarden, or KeePass account
+已设为双向同步	Set to bidirectional sync
+已设为单向（只读）	Set to one-way (read-only)
+需要先登录同步	Sign in required
+请先完成 Bitwarden 同步登录再审批登录请求	Sign in to Bitwarden sync before approving login requests
+账户已锁定	Account locked
+账户已解锁	Account unlocked
+已停用该账户的凭据读取，重新解锁恢复	Credential access paused for this account; unlock to restore
+该账户已恢复可读取	This account is accessible again
+账户已删除	Account deleted
+账户、条目与同步映射已一并移除	Account, items, and sync mappings removed
+删除账户	Delete account
+本机加密主库（.kvlt）· 汇总全部密码	Local encrypted primary vault (.kvlt) · aggregates all passwords
+方向	Mode
+角色	Role
+全库主库 · 实时保存	Primary vault · auto-saved
+在密码库中查看全部条目	View all items in Vault
+在密码库中查看此账户条目	View this account's items in Vault
+拉取并双向同步全部密码到 Bitwarden	Pull and bidirectionally sync all passwords with Bitwarden
+从 Bitwarden 单向拉取（只读）	Pull one-way from Bitwarden (read-only)
+拉取并双向写回全部密码到 KeePass 文件	Pull and bidirectionally write all passwords to KeePass file
+从 KeePass 文件单向拉取（只读）	Pull one-way from KeePass file (read-only)
+立即推送全部待同步密码到 Bitwarden	Push all pending passwords to Bitwarden now
+审批无密码登录请求	Approve passwordless login request
+导出 .kdbx4（该账户全部条目）	Export .kdbx4 (all items in this account)
+解锁账户	Unlock account
+锁定账户	Lock account
+删除账户及其条目	Delete account and its items
+请先解锁该账户后再执行同步	Unlock this account before syncing
+云端操作进行中	Cloud operation in progress
+请等待当前同步 / 推送完成后再试	Wait for the current sync or push to finish and try again
+本地账户	Local account
+本地保险库实时保存，无需手动同步	Local vault saves automatically; no manual sync needed
+请先解锁该账户后再执行推送	Unlock this account before pushing
+当前为单向（只读）	Currently one-way (read-only)
+请先在账户卡片切换为「双向同步」，再推送全库密码到 Bitwarden	Switch the account card to "Bidirectional" before pushing all passwords to Bitwarden
+将打开主密码弹窗：登录并拉取云端后即可推送本地修改	Master password dialog will open: sign in and pull first to push local changes
+已跳过部分条目	Some items skipped
+请先处理同步冲突	Resolve sync conflicts first
+待推送条目均处于冲突队列中，解决后再推送	All pending items have conflicts; resolve them before pushing
+无需推送	Nothing to push
+没有待推送的本地修改	No local changes pending push
+缺少主密码或有效会话，请重新登录	Missing master password or valid session; please sign in again
+部分 Passkey 未同步	Some Passkeys not synced
+已导出	Exported
+跟随系统	System
+浅色	Light
+深色	Dark
+强调色	Accent color
+密度	Density
+紧凑模式（更小的间距与行高）	Compact mode (tighter spacing and row height)
+AMOLED 纯黑	AMOLED black
+启用纯黑背景	Enable true black background
+仅在深色模式下生效（背景切换为 #000000），浅色模式不受影响	Only applies in dark mode (sets background to #000000); light mode is unaffected
+界面缩放	UI zoom
+字号缩放	Text scale
+系统默认	System default
+无衬线	Sans-serif
+衬线	Serif
+等宽	Monospace
+界面字体	Interface font
+按跨平台回退列表切换界面字体；缺少对应字体时自动回退至系统默认	Switches interface font using cross-platform fallbacks; falls back to system default if unavailable
+网站图标	Website icons
+联网拉取网站图标（Favicon）	Fetch website icons (favicons) online
+清空图标缓存	Clear icon cache
+开启后将向保存的网址域名直连请求图标（仅 HTTPS、拒绝内网/IP），关闭时不产生任何网络或磁盘访问	When enabled, requests icons directly from saved domains (HTTPS only; blocks private/IP addresses). When disabled, makes no network or disk access.
+已清空图标缓存	Icon cache cleared
+本地 Favicon 缓存已清除	Local favicon cache has been cleared
+永不	Never
+5 分钟	5 minutes
+10 分钟	10 minutes
+15 分钟	15 minutes
+30 分钟	30 minutes
+60 分钟	60 minutes
+关闭窗口时	When closing window
+自动锁定	Auto-lock
+剪贴板清空	Clear clipboard
+不清空	Never clear
+窗口关闭	Window close
+关闭窗口时驻留托盘	Minimize to tray on close
+关闭主窗驻留托盘时自动销毁渲染器与字体缓存、清空 UI 缓存并向系统归还堆内存；「自动锁定」选「关闭窗口时」则同时清空明文。其余设置点击页头「保存设置」写入 config.toml。	When minimized to tray, the renderer, font cache, and UI caches are released and heap memory is returned to the OS. Setting Auto-lock to "When closing window" also clears plaintext. Click "Save settings" in the header to persist other changes to config.toml.
+格式如 ctrl-alt-k；保存设置后重新注册。红色「无法解析」= 格式不合法（需 mod-key 形式，如 ctrl-alt-k / shift-f2）。	Format like ctrl-alt-k; re-registers after saving. Red "Cannot parse" means invalid syntax (use mod-key form like ctrl-alt-k or shift-f2).
+已识别	Detected
+未找到	Not found
+留空自动探测	Leave blank to auto-detect
+恢复自动探测	Reset auto-detect
+浏览器	Browser
+留空自动探测（xdg-open）	Leave blank to auto-detect (xdg-open)
+工具路径保存后生效；「浏览」选择本机可执行文件。	Tool paths take effect after saving; click Browse to select a local executable.
+选择 git-ssh 可执行文件	Select git-ssh executable
+选择浏览器可执行文件	Select browser executable
+JSON 明文导出包含全部敏感信息，请妥善保管。	Plaintext JSON export contains all sensitive data. Store it securely.
+以口令加密的完整备份文件（.kvbak，Argon2id + XChaCha20）。	Passphrase-encrypted full backup file (.kvbak, Argon2id + XChaCha20).
+打开目录	Open folder
+启动与桌面集成	Startup & desktop integration
+未启用	Disabled
+登录后将自动静默驻留托盘	Will start minimized to tray at login
+登录后将自动打开主窗口	Will open the main window at login
+开机自启已开启	Launch at login enabled
+开机自启已关闭	Launch at login disabled
+已移除系统登录自启项	Removed system login autostart entry
+开机后静默驻留托盘（不弹主窗，释放渲染内存）	Start silently in tray on login (keeps main window hidden to save memory)
+下次登录将静默驻留托盘	Will start minimized to tray on next login
+下次登录将打开主窗口	Will open the main window on next login
+自启方式已更新	Autostart mode updated
+直接输入	Direct typing
+全局热键直接输入唯一匹配条目	Type directly when the global hotkey finds a unique match
+按下热键时会先记录当前活动窗口；启用直接输入且存在唯一非重验匹配时直接键入，否则唤起快速搜索并按窗口标题置顶排序。条目级序列在条目详情 / 编辑弹窗的「自动输入序列」下拉配置。	Pressing the hotkey records the active window first. When direct typing is enabled and there is a unique match without reprompt, it types immediately; otherwise Quick Search opens sorted by window title. Configure per-item sequences in the item detail or edit dialog.
+格式如 ctrl-alt-t（mod-key 形式）	Format like ctrl-alt-t (mod-key form)
+PIN 码快捷解锁	Quick PIN unlock
+使用 4–12 位本地 PIN 码快速解锁当前保险库（推荐 6 位数字）。PIN 经 Argon2id + XChaCha20-Poly1305 加密保护主密码；连续输错 5 次自动清除 PIN 并回退主密码解锁。	Quickly unlock the current vault with a local 4–12 character PIN (6 digits recommended). Protected with Argon2id + XChaCha20-Poly1305; automatically cleared after 5 failed attempts.
+状态	Status
+可与「系统指纹解锁」同时启用，锁定页一键切换。	Can be used alongside biometric unlock; switch easily on the lock screen.
+新 PIN 码	New PIN
+设置 PIN 码	Set PIN
+4–12 位（建议数字）	4–12 characters (digits recommended)
+确认 PIN 码	Confirm PIN
+再次输入 PIN 码	Re-enter PIN
+更新 PIN 码	Update PIN
+启用 PIN 解锁	Enable PIN unlock
+禁用 PIN	Disable PIN
+PIN 格式无效	Invalid PIN format
+两次输入不一致	Inputs do not match
+请确认两次输入的 PIN 码完全相同	Please make sure both PIN entries match
+PIN 解锁已启用	PIN unlock enabled
+锁定后可直接使用 PIN 码快速解锁当前保险库	You can now use your PIN to quickly unlock this vault
+设置 PIN 失败	Failed to set PIN
+主密码不可用，请先解锁保险库	Master password unavailable; unlock the vault first
+PIN 已禁用	PIN disabled
+已删除当前保险库的 PIN 解锁数据	Removed PIN unlock data for the current vault
+禁用 PIN 失败	Failed to disable PIN
+修改主密码	Change master password
+更换保险库主密码：以当前口令解封后用新盐重新加密落盘（原文件先轮换为 .bak 备份）。修改成功后会自动清除本地 PIN 与系统密钥环中的旧口令，需要时请重新设置。	Replace the vault master password: decrypts with the current password and re-encrypts with a fresh salt (rotating the previous file to .bak). Clears any stored local PIN and OS keyring credentials afterwards; set them up again if needed.
+旧主密码	Current password
+当前主密码	Current master password
+至少 8 位	At least 8 characters
+确认新密码	Confirm new password
+请填写完整后提交	Fill in all fields to submit
+需先解锁保险库后再修改	Unlock the vault before changing the password
+新密码过短	New password too short
+新主密码至少需要 8 个字符	The new master password must be at least 8 characters
+请确认两次输入的新主密码完全相同	Please make sure both new master password entries match
+新旧密码相同	New password matches current password
+新主密码不能与旧密码相同	The new master password must differ from the old one
+主密码已修改	Master password changed
+已修改但需重新解锁	Changed, unlock required
+旧主密码不正确	Incorrect current password
+原保险库文件未做任何改动	The original vault file was not modified
+修改失败	Change failed
+主密码已修改，原文件已轮换为 .bak 备份	Master password changed; previous file rotated to .bak
+旧 PIN 已清除，可在上方重新设置	Old PIN cleared; you can set a new one above
+旧 PIN 清除失败	Failed to clear old PIN
+系统密钥环旧凭据已清除，如需快捷解锁请重新启用	Old OS keyring credential cleared; re-enable quick unlock if needed
+通过系统原生生物识别验证后再从系统密钥环读取主密码解锁保险库。启用后，下次启动将跳过静默免密解锁，必须通过指纹验证。	Verifies via native OS biometrics before reading the master password from the OS keyring. When enabled, startup skips silent unlock and requires biometric verification.
+设备状态	Device status
+可用	Available
+不可用	Unavailable
+检测中	Checking
+重新检测	Re-detect
+生物识别	Biometrics
+正在等待系统验证	Waiting for system verification
+请先解锁保险库后再启用	Unlock the vault before enabling
+当前设备暂未检测到可用指纹/生物识别	No compatible fingerprint or biometric hardware detected
+测试验证	Test verification
+macOS 使用 LocalAuthentication（Touch ID）；Windows 使用 Windows Hello；Linux 调用 fprintd-verify（零 libdbus 依赖）。如升级前已开启指纹解锁，锁定页点击验证一次后会自动补建状态标记。	macOS uses LocalAuthentication (Touch ID); Windows uses Windows Hello; Linux invokes fprintd-verify (zero libdbus dependency). If enabled before upgrading, verify once on the lock screen to refresh the status marker.
+验证身份以启用 KeyVault 指纹解锁	Verify your identity to enable KeyVault biometric unlock
+测试 KeyVault 指纹验证	Test KeyVault biometric verification
+系统密钥环快捷解锁	OS keyring quick unlock
+把主密码（或派生解封材料）存入 OS 凭据存储（Linux Secret Service / macOS Keychain / Windows Credential Manager），启动时自动解锁。默认关闭；仅在显式启用后写入。	Store the master password in OS credential storage (Linux Secret Service / macOS Keychain / Windows Credential Manager) to unlock automatically on startup. Off by default; written only when explicitly enabled.
+启用后下次启动将免输主密码自动解锁。	Next launch will unlock automatically without prompting for the master password.
+快捷解锁	Quick unlock
+启用并存入主密码	Enable & store password
+需先解锁保险库后再启用	Unlock the vault before enabling
+清除已存凭据	Clear stored credential
+当前未存有任何凭据	No credential is currently stored
+自检	Self-test
+测试读取凭据	Test reading credential
+Linux 无 Secret Service 守护（如未装 gnome-keyring）时功能自动降级，不影响其他能力；若已启用「PIN 码快捷解锁」或「系统指纹解锁」，启动时将跳过自动免密解锁。	On Linux without a Secret Service daemon (e.g. gnome-keyring), this degrades gracefully. If PIN or biometric unlock is enabled, silent unlock is skipped on startup.
+启用失败	Failed to enable
+主密码不可用（请先解锁保险库）	Master password unavailable (unlock the vault first)
+快捷解锁已启用	Quick unlock enabled
+主密码已存入系统密钥环，下次启动自动解锁	Master password saved to the OS keyring for automatic unlock on next launch
+快捷解锁凭据已从系统密钥环删除，并已同步关闭系统指纹解锁	Removed quick unlock credential from OS keyring and disabled biometric unlock
+快捷解锁凭据已从系统密钥环删除	Removed quick unlock credential from OS keyring
+清除失败	Failed to clear
+自检通过	Self-test passed
+系统密钥环凭据可正常读取	OS keyring credential read successfully
+自检失败	Self-test failed
+凭据缺失或系统密钥环不可用	Credential missing or OS keyring unavailable
+重启后保持锁定	Stay locked after reboot
+开启后，系统重启 / 重新登录时不再走密钥环静默自动解锁，每次启动都需要显式输入主密码（或 PIN / 指纹）解锁。适合担心他人能物理接触本机的场景。	When enabled, startup after a reboot or re-login skips silent keyring unlock and requires explicit master password (or PIN / biometric) unlock. Recommended if others may have physical access.
+启动锁定	Startup lock
+重启 / 开机后保持锁定（跳过静默解锁）	Stay locked after reboot / startup (skip silent unlock)
+已开启	On
+未开启	Off
+下次重启后启动将要求显式解锁	Next launch after reboot will require explicit unlock
+已恢复启动静默自动解锁路径	Restored silent auto-unlock on startup
+硬件密钥	Hardware keys
+已支持（浏览器连接器）	Supported (browser connector)
+接口就绪	Interface ready
+离线质询响应 trait 已就绪；Linux 可选 ctap2-native 边界（默认零额外依赖）。	Offline challenge-response trait is ready; optional ctap2-native boundary on Linux (zero extra dependencies by default).
+隐私保护	Privacy protection
+控制 KeyVault 主窗口是否允许被截图 / 录屏捕获。默认禁止——防止密码明文经屏幕共享、截屏工具或录屏泄露。	Control whether the KeyVault main window can be captured in screenshots or screen recordings. Blocked by default to prevent leaking secrets.
+允许截图	Allow screenshots
+允许本窗口被截图 / 录屏捕获	Allow this window to be captured by screenshots or screen recording
+允许捕获	Capture allowed
+禁止捕获	Capture blocked
+当前状态	Current status
+已记录设置	Setting recorded
+隐私设置已更新	Privacy setting updated
+休眠与剪贴板保护	Sleep & clipboard protection
+控制设备休眠 / 锁屏后是否自动锁定保险库，以及复制秘密后是否在清空倒计时内周期性重申剪贴板所有权（仅在 SHA-256 与原内容一致时刷新，绝不覆盖新内容）。	Auto-lock on system sleep or screen lock, and periodically reassert clipboard ownership until the clear timer expires (only refreshes if SHA-256 still matches; never overwrites new content).
+休眠与锁屏	Sleep & lock screen
+休眠 / 系统锁屏后自动锁定	Auto-lock on sleep / screen lock
+剪贴板保活	Clipboard keep-alive
+剪贴板保活（到期前每 10 秒重申所有权）	Clipboard keep-alive (reassert every 10 s until expiry)
+检测到系统休眠或锁屏时将自动锁定保险库	Vault will auto-lock when system sleep or screen lock is detected
+已关闭休眠 / 系统锁屏自动锁定	Disabled auto-lock on sleep / screen lock
+复制秘密后将在到期前每 10 秒重申剪贴板所有权	Will reassert clipboard ownership every 10 s after copying a secret
+已关闭剪贴板保活并清除驻留副本	Disabled clipboard keep-alive and cleared cached copy
+附件上传上限	Attachment upload limit
+单个加密附件的大小上限（MiB）。超出上限的上传会被拒绝，防止超大文件拖慢保存与占用内存。默认 16 MiB。	Maximum size per encrypted attachment (MiB). Larger uploads are rejected to keep saves fast and memory usage bounded. Default: 16 MiB.
+上限（MiB）	Limit (MiB)
+浏览器集成	Browser integration
+KeePassXC-Browser 协议兼容（路线 A）：官方扩展直连，无需自研插件。	KeePassXC-Browser protocol compatible: connects directly to the official extension with no custom plugin needed.
+浏览器桥接	Browser bridge
+启用浏览器集成	Enable browser integration
+自动拉起	Auto-launch
+扩展连接时自动启动 KeyVault	Launch KeyVault automatically when the extension connects
+需先启用「浏览器桥接」才会自动拉起	Enable Browser bridge first for auto-launch to work
+监听状态	Listener status
+监听中	Listening
+已停止	Stopped
+未启动	Not started
+Flatpak 沙箱	Flatpak sandbox
+运行于 Flatpak	Running in Flatpak
+检测到 Flatpak Socket	Flatpak socket detected
+原生环境	Native environment
+不适用	N/A
+当前平台或会话无 $XDG_RUNTIME_DIR	$XDG_RUNTIME_DIR is unavailable on this platform or session
+复制命令	Copy command
+已关联浏览器	Paired browsers
+撤销关联	Revoke pairing
+清单安装	Install manifest
+向 Chrome / Chromium / Edge / Brave / Firefox 的用户配置目录写入 Native Messaging 清单。	Writes Native Messaging manifests to Chrome / Chromium / Edge / Brave / Firefox user profiles.
+安装浏览器清单	Install browser manifests
+清单卸载	Remove manifest
+删除各浏览器配置目录中已安装的 Native Messaging 清单文件。	Removes installed Native Messaging manifest files from browser profiles.
+卸载浏览器清单	Remove browser manifests
+通行密钥	Passkeys
+KeePassXC-Browser 默认关闭通行密钥，请在扩展「设置 → 常规 → 通行密钥」中勾选「启用通行密钥」并刷新网页。	Passkeys are disabled by default in KeePassXC-Browser. Enable them under extension Settings → General → Passkeys and refresh the page.
+安装官方 KeePassXC-Browser 扩展（Chrome/Edge/Firefox 商店）后即可直连。	Install the official KeePassXC-Browser extension from the Chrome, Edge, or Firefox store to connect.
+Flatpak 放行命令已进入剪贴板	Flatpak override command copied to clipboard
+复制失败	Copy failed
+剪贴板不可用	Clipboard unavailable
+找不到宿主二进制	Host binary not found
+清单安装失败	Manifest install failed
+所有浏览器目录的清单写入均失败，请检查主目录权限	Failed to write manifests to all browser directories; check home directory permissions
+清单已安装	Manifests installed
+清单已卸载	Manifests removed
+卸载失败	Removal failed
+删除清单文件时出错，请检查浏览器配置目录权限	Failed to delete manifest files; check browser profile directory permissions
+没有可卸载的清单	No manifests to remove
+未发现已安装的 Native Messaging 清单	No installed Native Messaging manifests found
+服务已解锁	Service unlocked
+keyvaultd 已解密保险库，开始服务后台请求	keyvaultd unlocked the vault and is serving requests
+解锁服务失败	Failed to unlock service
+服务已锁定	Service locked
+keyvaultd 内存明文已擦除	keyvaultd wiped plaintext from memory
+锁定服务失败	Failed to lock service
+后台备份完成	Background backup complete
+后台备份失败	Background backup failed
+后台服务已停止	Background service stopped
+keyvaultd 正在优雅退出	keyvaultd is shutting down gracefully
+停止后台服务失败	Failed to stop background service
+局域网共享已启动	LAN sharing started
+启动共享失败	Failed to start sharing
+局域网共享已停止	LAN sharing stopped
+LAN 监听已关闭	LAN listener closed
+停止共享失败	Failed to stop sharing
+已生成新配对码	New pairing code generated
+生成配对码失败	Failed to generate pairing code
+已撤销设备	Device revoked
+该设备的访问令牌已吊销	This device's access token has been revoked
+撤销设备失败	Failed to revoke device
+后台服务	Background service
+keyvaultd 后台常驻：关闭本界面后继续服务浏览器插件、SSH Agent 与定时备份。	keyvaultd keeps serving browser extensions, SSH Agent, and scheduled backups after closing this window.
+Socket 路径	Socket path
+服务状态	Service status
+未运行	Not running
+运行中 · 已锁定	Running · Locked
+探测中…	Probing…
+服务模式偏好	Service mode preference
+偏好服务模式（启动时探测 keyvaultd）	Prefer service mode (probe keyvaultd on startup)
+Linux 密钥环服务	Linux Secret Service
+Linux 密钥环服务（org.freedesktop.secrets）	Linux Secret Service (org.freedesktop.secrets)
+keyvaultd 重启生效，纯 Rust zbus，零 libdbus。	Takes effect after keyvaultd restarts; pure Rust zbus, zero libdbus.
+输入主密码解锁后台服务	Enter master password to unlock background service
+解锁服务	Unlock service
+停止服务	Stop service
+服务控制	Service controls
+锁定服务	Lock service
+立即备份	Back up now
+局域网共享	LAN sharing
+默认关闭。仅在你信任的局域网内启用；新设备配对时务必核对本机 TLS 指纹一致。	Off by default. Enable only on a trusted LAN, and always verify the TLS fingerprint when pairing new devices.
+启用共享	Enable sharing
+启用局域网 HTTPS 共享	Enable LAN HTTPS sharing
+监听地址	Listen address
+新设备权限	New device permissions
+默认只读	Read-only by default
+默认隐藏导出	Hide export by default
+混合后量子 TLS	Hybrid PQC TLS
+抗量子混合 TLS（X25519MLKEM768）	Post-quantum hybrid TLS (X25519MLKEM768)
+启动或重启局域网共享后生效。	Takes effect after starting or restarting LAN sharing.
+启动共享	Start sharing
+停止共享	Stop sharing
+后台通信中…	Communicating with service…
+监听	Listening
+PQC 混合 TLS	PQC hybrid TLS
+X25519MLKEM768 混合密钥交换已激活	X25519MLKEM768 hybrid key exchange active
+传统 TLS	Classic TLS
+未启用 X25519MLKEM768 混合密钥交换	X25519MLKEM768 hybrid key exchange not enabled
+TLS 指纹	TLS fingerprint
+新设备输入配对码前，请核对此 SHA-256 指纹与本机一致。	Verify this SHA-256 fingerprint matches on the new device before entering the pairing code.
+配对码	Pairing code
+无活跃配对码	No active pairing code
+生成新配对码	New pairing code
+尚无已配对设备。	No paired devices yet.
+已配对设备	Paired devices
+只读	Read-only
+可写	Read/write
+隐藏导出	Hide export
+撤销设备	Revoke device
+请填写监听地址	Enter a listen address
+形如 192.168.1.5:8443	Example: 192.168.1.5:8443
+TLS 指纹已进入剪贴板（不启动自动清空倒计时）	TLS fingerprint copied (no auto-clear timer started)
+Blocked URIs（站点黑名单）	Blocked URIs
+命中黑名单的页面，浏览器桥接永不自动填充（完整 URL 相等，或模式域名及其子域）。	The browser bridge will never autofill matching pages (exact URL match, or domain and subdomains).
+尚无黑名单条目；在下方输入站点地址添加。	No blocked URIs yet; enter a site address below to add one.
+移出黑名单	Remove from blocklist
+添加地址	Add URI
+example.com 或 https://example.com/login	example.com or https://example.com/login
+已移出黑名单	Removed from blocklist
+请输入地址	Enter an address
+形如 example.com 或 https://example.com/login	Example: example.com or https://example.com/login
+已在黑名单中	Already blocked
+已加入黑名单	Added to blocklist
+URL Overrides（链接改写）	URL Overrides
+命中匹配模式的链接，外部打开前按模板改写；首个命中的规则生效。	Matching links are rewritten with the template before opening externally; the first matching rule wins.
+尚无覆盖规则；在下方添加（模式 → 模板）。	No override rules yet; add one below (pattern → template).
+删除规则	Delete rule
+模板占位符：{url} {scheme} {host} {port} {path} {query}；{path} 空路径补 "/"、{query} 带 "?" 前缀；未知占位原样保留。	Placeholders: {url} {scheme} {host} {port} {path} {query}; empty {path} becomes "/", {query} includes leading "?"; unknown placeholders are kept as-is.
+匹配模式	Match pattern
+改写模板	Rewrite template
+添加规则	Add rule
+已删除规则	Rule deleted
+请填写模式与模板	Enter both pattern and template
+两项都不能为空	Neither field may be empty
+规则已存在	Rule already exists
+已添加规则	Rule added
+自动备份策略	Automatic backup policy
+定期把保险库文件字节复制为快照（keyvault-<时间>.kvlt.bak），按保留份数自动轮换；定时执行者是后台服务 keyvaultd（见上方「后台服务」卡片）。	Periodically copies the vault file into snapshots (keyvault-<timestamp>.kvlt.bak) and rotates old copies via keyvaultd (see Background service above).
+自动快照	Auto snapshot
+启用定期自动快照	Enable periodic automatic snapshots
+每小时	Hourly
+每 6 小时	Every 6 hours
+每 12 小时	Every 12 hours
+每天	Daily
+每 2 天	Every 2 days
+每周	Weekly
+快照间隔	Snapshot interval
+保留 2 份	Keep 2
+保留 3 份	Keep 3
+保留 5 份	Keep 5
+保留 10 份	Keep 10
+保留 20 份	Keep 20
+保留 50 份	Keep 50
+保留份数	Retention count
+备份目录	Backup directory
+空 = 默认位置（保险库同目录 backups/）	Blank = default (backups/ beside the vault file)
+目录已修改，失焦或回车后生效。	Directory modified; press Enter or leave the field to apply.
+手动备份	Manual backup
+目录中暂无备份文件。	No backup files in this directory yet.
+用这份备份覆盖当前保险库文件	Overwrite the current vault file with this backup
+选择备份目录	Select backup directory
+已创建备份	Backup created
+恢复备份	Restore backup
+恢复后请重新解锁保险库（或重启应用）以载入恢复的数据。	Unlock the vault again (or restart the app) after restoring to load the restored data.
+确认恢复	Confirm restore
+恢复失败	Restore failed
+未加密 JSON 导出（客户端「导出 → JSON」）	Unencrypted JSON export (Export → JSON)
+选择 Bitwarden JSON 导出文件	Select Bitwarden JSON export file
+JSON 文件	JSON files
+CSV 导出（Title,Url,Username,Password,Notes）	CSV export (Title,Url,Username,Password,Notes)
+选择 1Password CSV 导出文件	Select 1Password CSV export file
+CSV 文件	CSV files
+密码 CSV 导出（name,url,username,password）	Password CSV export (name,url,username,password)
+选择 Chrome 密码 CSV 导出文件	Select Chrome password CSV export file
+密码 CSV 导出（url,username,password）	Password CSV export (url,username,password)
+选择 Firefox 密码 CSV 导出文件	Select Firefox password CSV export file
+CSV 导出（url,username,password,extra,name,grouping[,totp]）	CSV export (url,username,password,extra,name,grouping[,totp])
+选择 LastPass CSV 导出文件	Select LastPass CSV export file
+CSV 或 JSON 导出（自动识别格式）	CSV or JSON export (auto-detected)
+选择 Dashlane 导出文件	Select Dashlane export file
+导出文件	Export files
+JSON 导出（items + folders，未加密）	JSON export (items + folders, unencrypted)
+选择 Enpass JSON 导出文件	Select Enpass JSON export file
+选择 Keeper 导出文件	Select Keeper export file
+CSV 导出（name,url,username,password,note[,totp]）	CSV export (name,url,username,password,note[,totp])
+选择 NordPass CSV 导出文件	Select NordPass CSV export file
+选择 Proton Pass 导出文件	Select Proton Pass export file
+macOS 密码 CSV 导出（Title,URL,Username,Password）	macOS password CSV export (Title,URL,Username,Password)
+选择 Safari 密码 CSV 导出文件	Select Safari password CSV export file
+从其他密码管理器导入	Import from another password manager
+选择对应产品的导出文件，条目与文件夹将合并到主账户（文件夹按名称去重，不产生重复）。	Pick an export file to merge items and folders into the primary account (folders are deduplicated by name).
+需先解锁保险库	Unlock the vault first
+保险库未解锁：解锁后即可导入。	Vault is locked; unlock it to import.
+导入失败	Import failed
+保险库未解锁或没有任何账户	Vault is locked or has no accounts
+导入完成	Import complete
+加密备份（.kvbak）	Encrypted backup (.kvbak)
+另存失败	Save-as failed
+恢复预览已失效，请重新选择备份文件	Restore preview expired; please select the backup file again
+新库主密码过短	New vault password too short
+至少 8 个字符后再另存	At least 8 characters required before saving as a new vault
+已另存为新库	Saved as new vault
+灾备恢复	Disaster recovery
+从 `.kvbak` 加密备份或 KeyVault JSON 导出恢复保险库：先解密预览条目数量，再选择覆盖当前保险库或另存为新 `.kvlt` 文件。	Restore from a `.kvbak` encrypted backup or KeyVault JSON export: preview item counts, then overwrite the current vault or save as a new `.kvlt` file.
+从 .kvbak 恢复	Restore from .kvbak
+导入 KeyVault JSON	Import KeyVault JSON
+恢复不会自动合并条目；覆盖前请先自行备份当前库。	Restore does not merge items; back up your current vault before overwriting.
+创建备份时设置的口令	Passphrase set when creating the backup
+解密预览	Decrypt & preview
+已解析	Parsed
+确认覆盖（不可撤销）	Confirm overwrite (irreversible)
+需先解锁当前保险库	Unlock the current vault first
+取消覆盖	Cancel overwrite
+旧库条目将被完全替换，且无法从应用内撤销	Existing vault items will be completely replaced and cannot be undone
+覆盖当前保险库	Overwrite current vault
+覆盖需二次确认	Confirm overwrite
+覆盖会用备份完全替换当前保险库；再次点击「确认覆盖」执行	Overwriting replaces the entire current vault with the backup; click "Confirm overwrite" again to proceed
+另存为新库…	Save as new vault…
+新库主密码（另存时使用，至少 8 位）	New vault master password (for Save As, min 8 chars)
+新 .kvlt 文件的主密码	Master password for the new .kvlt file
+选择 .kvbak 加密备份文件	Select .kvbak encrypted backup file
+选择 KeyVault JSON 导出文件	Select KeyVault JSON export file
+口令不正确	Incorrect passphrase
+备份口令错误或文件已损坏	Wrong backup passphrase or corrupted file
+覆盖失败	Overwrite failed
+已覆盖当前保险库	Current vault overwritten
+建议立即检查关键条目并重新导出一次备份	Review key items right away and export a fresh backup
+另存恢复的保险库	Save restored vault as
+导出登录 CSV	Export logins CSV
+把全部登录条目导出为通用 CSV（name,url,username,password,note）。CSV 为明文且不含加密——导出后请立即导入目标程序并安全删除文件。	Exports all login items as standard CSV (name,url,username,password,note). CSV is unencrypted plaintext—import it promptly and delete the file securely.
+确认导出明文 CSV	Confirm plaintext CSV export
+导出登录 CSV（明文）	Export logins CSV (plaintext)
+明文导出警告	Plaintext export warning
+CSV 不加密，包含全部登录密码；再次点击「确认导出」继续	CSV is unencrypted and contains all login passwords; click Confirm again to proceed
+导出警告	Export warning
+CSV 已导出	CSV exported
+从 pass (password-store) 导入	Import from pass (password-store)
+自动探测 ~/.password-store/（或 $PASSWORD_STORE_DIR），也支持手动选择目录；使用纯 Rust rPGP 在后台解密 .gpg 文件并导入主账户，不依赖系统 gpg。	Auto-detects ~/.password-store/ (or $PASSWORD_STORE_DIR) or lets you pick a folder; decrypts .gpg files in the background using pure Rust rPGP without system gpg.
+扫描中…	Scanning…
+未检测到默认 password-store 目录（可手动选择）	Default password-store directory not detected (choose one manually)
+未发现	Not found
+手动选择目录	Choose folder
+库内 GPG 密钥	Vault GPG key
+粘贴私钥 Armor	Paste private key Armor
+当前保险库暂无含私钥的 GPG 密钥条目，可切换至「粘贴私钥 Armor」。	No GPG key items with a private key in this vault; switch to "Paste private key Armor".
+私钥口令	Key passphrase
+无口令私钥可留空	Leave blank for unencrypted keys
+正在后台解密导入…	Decrypting and importing in background…
+支持目录层级转为文件夹，单文件失败不中止整批。	Converts subdirectories into folders; individual file errors do not abort the batch.
+开始导入	Start import
+选择 password-store 目录	Select password-store directory
+Pass 导入已忽略	Pass import ignored
+Pass 导入保存失败	Failed to save pass import
+（目录触发上限截断）	 (truncated at directory limit)
+Pass 导入完成	Pass import complete
+Pass 导入失败	Pass import failed
+无法导入	Cannot import
+后台任务总线尚未就绪	Background task bus is not ready
+请先选择 password-store 目录	Select a password-store directory first
+所选 GPG 密钥条目不存在或不含私钥	Selected GPG key item is missing or has no private key
+请先粘贴 GPG 私钥 Armor	Paste a GPG private key Armor block first
+向 ssh / git 暴露保险库内 Ed25519 密钥（Unix Socket，权限 0600）。	Exposes Ed25519 keys from the vault to ssh / git (Unix socket, mode 0600).
+向 ssh / git 暴露保险库内 Ed25519 密钥（Windows 命名管道，当前用户 SID 独占）。	Exposes Ed25519 keys from the vault to ssh / git (Windows named pipe, restricted to current user SID).
+留空使用 $XDG_RUNTIME_DIR/keyvault-ssh-agent.sock	Leave blank for $XDG_RUNTIME_DIR/keyvault-ssh-agent.sock
+留空使用 \\.\pipe\keyvault-ssh-agent_<USERNAME>	Leave blank for \\.\pipe\keyvault-ssh-agent_<USERNAME>
+留空使用系统默认（$SSH_AUTH_SOCK）	Leave blank for system default ($SSH_AUTH_SOCK)
+留空使用 \\.\pipe\openssh-ssh-agent	Leave blank for \\.\pipe\openssh-ssh-agent
+独立监听（支持每次签名弹窗）	Standalone listener (per-signature confirmation prompt)
+推送到系统 OpenSSH Agent（免设 SSH_AUTH_SOCK）	Push to system OpenSSH Agent (no SSH_AUTH_SOCK needed)
+工作模式	Mode
+守护进程	Daemon
+启用密钥推送	Enable key push
+启用 SSH Agent	Enable SSH Agent
+异常	Error
+应用并重启监听	Apply & restart
+复制 export	Copy export
+export 语句已进入剪贴板（不启动自动清空倒计时）	export statement copied to clipboard (no auto-clear timer started)
+签名审批	Signature approval
+每次签名需弹窗确认（30 秒未决策自动拒绝）	Prompt before each signature (auto-denies after 30 s)
+（未配置：请设置 $SSH_AUTH_SOCK 或填写下方路径）	(Not configured: set $SSH_AUTH_SOCK or enter a path below)
+同步状态	Sync status
+同步异常	Sync error
+待同步	Pending sync
+目标 Agent	Target Agent
+立即同步	Sync now
+推送模式下签名确认由系统 Agent 策略控制（不支持本应用弹窗确认）；锁定 / 停用 / 退出时将自动从系统 Agent 逐钥移除已推送密钥（不影响您自己加载的其他密钥）。	In push mode, signing confirmation is governed by the system agent (no in-app prompt). Pushed keys are removed one by one on lock, disable, or exit without affecting your other keys.
+日志已导出	Logs exported
+应用日志	Application logs
+清空日志	Clear logs
+导出日志…	Export logs…
+保留最近 500 条内存日志（自动脱敏密钥并截断超长消息），导出文件权限 0600。	Keeps the latest 500 in-memory log entries (secrets redacted and long messages truncated); exported with mode 0600.
+暂无日志记录	No log entries yet
+当前筛选级别下暂无日志	No log entries for the selected level
+日志已清空	Logs cleared
+内存日志缓冲区已重置	In-memory log buffer reset
+导出应用日志	Export application logs
+日志文件	Log files
+GPG 工具	GPG tools
+OpenPGP 引擎	OpenPGP engine
+rPGP · 纯 Rust	rPGP · Pure Rust
+内置 Ed25519 / Curve25519 密钥生成、ASCII Armor 导入导出、指纹计算、文本签名验签与加解密（纯 Rust rPGP 引擎，不依赖系统 gpg / gpgme）；私钥口令与明文只驻留本会话内存。	Built-in Ed25519 / Curve25519 key generation, ASCII Armor import/export, fingerprinting, signing/verification, and encryption/decryption (pure Rust rPGP; no system gpg / gpgme). Passphrases and plaintext stay in memory for this session only.
+密钥生成	Keygen
+签名验签	Sign / Verify
+加解密	Encrypt / Decrypt
+后台执行中…（结果到达后自动回填）	Running in background… (results will appear automatically)
+命令行同样可用：keyvault-cli gpg keygen / fingerprint / sign / verify / encrypt / decrypt	Also available via CLI: keyvault-cli gpg keygen / fingerprint / sign / verify / encrypt / decrypt
+尚未生成密钥对	No key pair generated yet
+可选；留空生成无口令私钥	Optional; leave blank for an unencrypted key
+生成密钥对	Generate key pair
+GPG 指纹	GPG fingerprint
+GPG 公钥 Armor	GPG public key Armor
+保存到文件	Save to file
+保存 GPG 公钥 Armor	Save GPG public key Armor
+明文显示中	Plaintext visible
+已遮蔽	Masked
+隐藏私钥 Armor	Hide private key Armor
+显示私钥 Armor	Show private key Armor
+GPG 私钥 Armor	GPG private key Armor
+保存 GPG 私钥 Armor	Save GPG private key Armor
+签名（私钥 + 原文 → Detached ASCII Armor 签名）	Sign (private key + message → detached ASCII Armor signature)
+待签文本	Message to sign
+输入待签名的文本	Enter text to sign
+生成 Detached 签名	Create detached signature
+签名结果	Signature
+复制签名	Copy signature
+GPG Detached 签名	GPG detached signature
+验签（公钥 + 原文 + 签名 → 通过 / 失败徽章）	Verify (public key + message + signature → pass / fail)
+原文	Original message
+签名时的原始文本	Original text that was signed
+签名	Signature
+验证签名	Verify signature
+验签通过	Signature valid
+验签失败	Signature invalid
+尚未验证	Not yet verified
+加密（收件人公钥 + 明文 → ASCII Armor 密文）	Encrypt (recipient public key + plaintext → ASCII Armor ciphertext)
+收件人公钥	Recipient public key
+明文	Plaintext
+输入待加密文本	Enter text to encrypt
+加密	Encrypt
+密文结果	Ciphertext
+复制密文	Copy ciphertext
+GPG 密文	GPG ciphertext
+解密（私钥 + 密文 → 明文，默认遮蔽）	Decrypt (private key + ciphertext → plaintext, masked by default)
+密文	Ciphertext
+解密	Decrypt
+解密明文	Decrypted plaintext
+复制明文	Copy plaintext
+GPG 解密明文	GPG decrypted plaintext
+无法生成	Cannot generate
+请先填写 User ID（如 Name <email>）	Enter a User ID first (e.g. Name <email>)
+无法签名	Cannot sign
+请先粘贴私钥 Armor	Paste a private key Armor block first
+已生成 Detached ASCII Armor 签名	Detached ASCII Armor signature created
+无法验签	Cannot verify
+请先粘贴公钥 Armor 与签名	Paste both public key Armor and signature first
+验签通过：签名与公钥、原文匹配	Valid: signature matches public key and message
+无法加密	Cannot encrypt
+请先粘贴收件人公钥 Armor	Paste the recipient's public key Armor first
+加密完成：已生成 ASCII Armor 密文	Encrypted: ASCII Armor ciphertext created
+无法解密	Cannot decrypt
+请先粘贴私钥 Armor 与密文	Paste both private key Armor and ciphertext first
+解密完成：明文默认遮蔽，点击眼睛图标显示或复制	Decrypted: plaintext is masked by default; click the eye icon to reveal or copy
+保险库已重新加密	Vault re-encrypted
+重新加密失败	Re-encryption failed
+PQC 密钥对已生成	PQC key pair generated
+私钥默认遮蔽，仅驻留当前会话内存	Private key is masked by default and kept only in session memory
+PQC 密钥生成失败	PQC key generation failed
+签名完成	Signed
+已生成 Base64 编码后量子签名	Generated Base64-encoded post-quantum signature
+PQC 签名失败	PQC signing failed
+签名与公钥、原文一致	Signature matches public key and message
+验签未通过	Signature mismatch
+签名或原文不匹配	Signature or message does not match
+PQC 验签失败	PQC verification failed
+封装完成	Encapsulated
+共享密钥已默认遮蔽	Shared secret is masked by default
+ML-KEM 封装失败	ML-KEM encapsulation failed
+解封装完成	Decapsulated
+已恢复共享密钥（隐式拒绝语义）	Shared secret recovered (implicit rejection semantics)
+ML-KEM 解封装失败	ML-KEM decapsulation failed
+保险库加密算法与 KDF 档位（零椭圆曲线）	Vault cipher & KDF tier (zero elliptic curves)
+当前算法	Current cipher
+当前 Argon2id	Current Argon2id
+当前保险库	Current vault
+未打开本地保险库文件	No local vault file open
+目标加密算法	Target cipher
+标准 64 MiB（t=3, p=4）	Standard 64 MiB (t=3, p=4)
+增强 128 MiB（t=4, p=4）	Strong 128 MiB (t=4, p=4)
+偏执 256 MiB（t=4, p=4）	Paranoid 256 MiB (t=4, p=4)
+目标 KDF 档位	Target KDF tier
+确认当前主密码	Confirm current password
+输入当前主密码以确认重新加密	Enter current master password to confirm re-encryption
+重新加密当前保险库	Re-encrypt current vault
+后台密码运算中…	Running cryptographic operation…
+.kvlt 从一开始就不使用椭圆曲线；浏览器桥接（X25519）与 Passkeys/Bitwarden（ES256/EdDSA）受外部协议强制约束，无法单方面替换。	.kvlt avoids elliptic curves by design; Browser Bridge (X25519) and Passkeys/Bitwarden (ES256/EdDSA) are required by external protocols and cannot be replaced unilaterally.
+抗量子密码工具（FIPS 203 / 204 / 205 · 纯 Rust）	Post-quantum crypto tools (FIPS 203 / 204 / 205 · pure Rust)
+SLH-DSA（纯哈希最保守）	SLH-DSA (hash-based, most conservative)
+ML-DSA-87（CNSA 2.0 签名）	ML-DSA-87 (CNSA 2.0 signing)
+ML-KEM-1024（密钥封装）	ML-KEM-1024 (key encapsulation)
+后台运算中…	Computing in background…
+签名私钥 (Base64)	Signing private key (Base64)
+待签消息	Message to sign
+PQC 签名	PQC signature
+验签公钥 (Base64)	Verification public key (Base64)
+签名 (Base64)	Signature (Base64)
+ML-KEM-1024（FIPS 203 · 隐式拒绝）	ML-KEM-1024 (FIPS 203 · implicit rejection)
+封装公钥 (Base64)	Encapsulation public key (Base64)
+封装生成共享密钥	Encapsulate shared secret
+密文 (CT)	Ciphertext (CT)
+ML-KEM 密文	ML-KEM ciphertext
+封装共享密钥	Encapsulated shared secret
+ML-KEM 共享密钥	ML-KEM shared secret
+解封装私钥种子	Decapsulation private seed
+密文 (Base64)	Ciphertext (Base64)
+解封装恢复共享密钥	Decapsulate shared secret
+解封装共享密钥	Decapsulated shared secret
+公钥指纹	Public key fingerprint
+填入下方	Fill below
+公钥 (Base64)	Public key (Base64)
+私钥 / 种子	Private key / seed
+显示	Show
+XChaCha20-Poly1305（默认 · 256位对称 · 抗量子）	XChaCha20-Poly1305 (default · 256-bit symmetric · PQ-safe)
+AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子）	AES-256-GCM (NIST 256-bit symmetric · HW-accelerated · PQ-safe)
+标准（64 MiB）	Standard (64 MiB)
+增强（128 MiB）	Strong (128 MiB)
+极高（256 MiB）	Paranoid (256 MiB)
+20 条/页	20 / page
+50 条/页	50 / page
+100 条/页	100 / page
+200 条/页	200 / page
+取消本页	Clear page
+切换每页显示条数	Change page size
+首页	First page
+上一页	Previous page
+下一页	Next page
+末页	Last page
+页码	Page
+输入页码后按 Enter 跳转	Type page number and press Enter

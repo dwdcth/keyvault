@@ -766,6 +766,10 @@ impl BitwardenClient {
     }
 }
 
+// P0-1：`refresh_token()` / `base_url()` / `restore_refresh_session()` / `retry_on_401()`。
+#[path = "client_refresh.rs"]
+mod client_refresh;
+
 // 内联测试拆分至独立文件（行数红线；`#[path]` 挂载为 `client_extra::tests`）。
 #[cfg(test)]
 #[path = "client_extra_tests.rs"]

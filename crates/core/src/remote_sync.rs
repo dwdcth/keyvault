@@ -22,7 +22,7 @@ use crate::model::{
 };
 
 #[path = "remote_sync_s3.rs"]
-mod s3;
+pub(crate) mod s3;
 
 const HTTP_TIMEOUT_SECS: u64 = 20;
 

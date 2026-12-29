@@ -28,6 +28,8 @@ const PREFIXES: &[(&str, &str)] = &[
     ("email:", "邮箱"),
     ("field:", "自定义字段"),
     ("attachment:", "附件名"),
+    ("password:", "密码"),
+    ("card-number:", "卡号"),
     ("has:", "包含属性"),
     ("is:", "状态"),
 ];
@@ -40,6 +42,10 @@ const TYPE_VALUES: &[(&str, &str)] = &[
     ("note", "笔记"),
     ("ssh", "SSH 密钥"),
     ("env", "环境变量"),
+    ("bank", "银行账户"),
+    ("license", "驾照"),
+    ("passport", "护照"),
+    ("gpg", "GPG 密钥"),
     ("all", "全部"),
 ];
 
@@ -193,12 +199,18 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
     let Some(tok) = active_token(query) else {
         return Vec::new();
     };
+    let (neg_sign, body) = match tok.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", tok),
+    };
     let mut out = Vec::new();
 
-    if let Some(colon) = tok.find(':') {
-        let prefix_raw = &tok[..=colon];
-        let prefix = prefix_raw.to_ascii_lowercase();
-        let partial_raw = &tok[colon + 1..];
+    if let Some(colon) = body.find(':') {
+        let raw_prefix = &body[..=colon];
+        let prefix = raw_prefix.to_ascii_lowercase();
+        let out_prefix = format!("{neg_sign}{raw_prefix}");
+        let prefix_raw = out_prefix.as_str();
+        let partial_raw = &body[colon + 1..];
         let partial = if let Some(rest) = partial_raw.strip_prefix('"') {
             rest.replace("\\\"", "\"").to_lowercase()
         } else {
@@ -293,12 +305,13 @@ pub(super) fn suggestions(vault: &Vault, query: &str) -> Vec<Suggestion> {
             _ => {}
         }
     } else {
-        let needle = tok.to_lowercase();
+        let needle = body.to_lowercase();
+        let negated = !neg_sign.is_empty();
         for (prefix, hint) in PREFIXES {
             if prefix.starts_with(&needle) {
                 out.push(Suggestion {
-                    token: (*prefix).to_owned(),
-                    hint: (*hint).to_owned(),
+                    token: format!("{neg_sign}{prefix}"),
+                    hint: if negated { format!("排除{hint}") } else { (*hint).to_owned() },
                     complete: false,
                 });
                 if out.len() >= MAX_SUGGESTIONS {
@@ -497,5 +510,53 @@ mod tests {
         assert_eq!(extract_host("https://example.com#top"), "example.com");
         assert_eq!(extract_host("PASSKEY:abc"), "");
         assert_eq!(extract_host("otpauth://totp/x"), "");
+    }
+
+    #[test]
+    fn password_card_types_and_negation_completion() {
+        let mut vault = crate::demo::demo_vault();
+        vault.items.clear();
+        let mut item = crate::demo::demo_vault().items[0].clone();
+        item.deleted = false;
+        item.fields = vec![keyvault_core::model::CustomField {
+            label: "API Key".to_owned(),
+            value: keyvault_core::model::SecretString::new("x"),
+            hidden: true,
+            kind: Default::default(),
+        }];
+        vault.items.push(item);
+
+        // 新增前缀 password: / card-number:。
+        assert!(suggestions(&vault, "pa").iter().any(|c| c.token == "password:"));
+        assert_eq!(suggestions(&vault, "card")[0].token, "card-number:");
+
+        // 新增类型值 bank / license / passport / gpg。
+        for (q, expected) in [
+            ("type:ba", "type:bank"),
+            ("type:li", "type:license"),
+            ("type:pas", "type:passport"),
+            ("type:gp", "type:gpg"),
+        ] {
+            let opts = suggestions(&vault, q);
+            assert_eq!(opts.len(), 1, "{q}");
+            assert_eq!(opts[0].token, expected, "{q}");
+        }
+
+        // `-` 否定前缀与值补全。
+        let neg_pref = suggestions(&vault, "git -ty");
+        assert_eq!(neg_pref.len(), 1);
+        assert_eq!(neg_pref[0].token, "-type:");
+        assert!(!neg_pref[0].complete);
+        assert_eq!(apply_suggestion("git -ty", &neg_pref[0].token, false), "git -type:");
+
+        let neg_field = suggestions(&vault, "-field:");
+        assert_eq!(neg_field.len(), 1);
+        assert_eq!(neg_field[0].token, "-field:\"API Key\"");
+        assert!(neg_field[0].complete);
+
+        let neg_is = suggestions(&vault, "git -is:ar");
+        assert_eq!(neg_is.len(), 1);
+        assert_eq!(neg_is[0].token, "-is:archived");
+        assert_eq!(apply_suggestion("git -is:ar", &neg_is[0].token, true), "git -is:archived ");
     }
 }

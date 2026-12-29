@@ -327,7 +327,7 @@ impl KeyVaultApp {
         vault_path: PathBuf,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self {
+        let mut app = Self {
             locked: true,
             unlock_busy: false,
             first_run: !vault_path.exists(),
@@ -428,7 +428,9 @@ impl KeyVaultApp {
             daemon_status: None,
             daemon_takeover_checked: false,
             modal_confirm_delete_account: None,
-        }
+        };
+        crate::views::generator::init_from_cfg(&mut app);
+        app
     }
 
     /// 主窗口 Options（`app_id` 与 `APP_ID` 严格对齐）。
@@ -455,11 +457,15 @@ impl KeyVaultApp {
         title: impl Into<String>,
         body: impl Into<String>,
     ) {
-        self.toasts.push_back(ToastMsg {
-            tone,
-            title: title.into(),
-            body: body.into(),
-        });
+        let title = title.into();
+        let body = body.into();
+        let level = match tone {
+            ToastTone::Error => crate::log_buf::LogLevel::Error,
+            ToastTone::Warning => crate::log_buf::LogLevel::Warn,
+            _ => crate::log_buf::LogLevel::Info,
+        };
+        crate::log_buf::record(level, "toast", format!("{title}: {body}"));
+        self.toasts.push_back(ToastMsg { tone, title, body });
     }
 
     /// 成功 Toast。
@@ -475,7 +481,7 @@ impl KeyVaultApp {
     /// 托盘状态刷新（锁定态 / 驻留勾选变化后调用）。
     pub fn refresh_tray(&mut self) {
         if let Some(tray) = &self.tray {
-            let tooltip = if self.locked { "KeyVault · 已锁定" } else { "KeyVault" };
+            let tooltip = if self.locked { crate::i18n::tr("KeyVault · 已锁定") } else { "KeyVault" };
             tray.set_tooltip(tooltip);
             tray.set_menu(&platform::build_tray_menu(self.locked, self.set_close_tray));
         }
@@ -498,7 +504,7 @@ impl KeyVaultApp {
         self.rebind_hotkeys();
         self.refresh_tray();
         self.touch_auto_lock();
-        self.toast_ok("设置已保存", "改动已写入 config.toml");
+        self.toast_ok(crate::i18n::tr("设置已保存"), crate::i18n::tr("改动已写入 config.toml"));
     }
 
     /// 保存配置（不提示）。
@@ -515,16 +521,16 @@ impl KeyVaultApp {
                 shortcuts.unregister(prev);
             }
             if let Some(show) = platform::parse_shortcut(&self.cfg.hotkeys.show_app)
-                && shortcuts.register(show, "唤出 KeyVault 主窗").is_ok() {
+                && shortcuts.register(show, crate::i18n::tr("唤出 KeyVault 主窗")).is_ok() {
                     self.hotkey_show = Some(show);
                 }
             if let Some(search) = platform::parse_shortcut(&self.cfg.hotkeys.quick_search)
-                && shortcuts.register(search, "快速搜索条目").is_ok() {
+                && shortcuts.register(search, crate::i18n::tr("快速搜索条目")).is_ok() {
                     self.hotkey_search = Some(search);
                 }
             // Wave 10 P1-26：Auto-Type 直达热键（cfg.auto_type_hotkey）。
             if let Some(autotype) = platform::parse_shortcut(&self.cfg.auto_type_hotkey)
-                && shortcuts.register(autotype, "Auto-Type 直达搜索").is_ok() {
+                && shortcuts.register(autotype, crate::i18n::tr("Auto-Type 直达搜索")).is_ok() {
                     self.hotkey_autotype = Some(autotype);
                 }
         }
@@ -647,7 +653,7 @@ impl KeyVaultApp {
         let vault = self
             .vault
             .as_mut()
-            .ok_or_else(|| CoreError::other("保险库未解锁"))?;
+            .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
         match editing_id {
             Some(id) => {
                 if let Some(item) = vault.item_mut(&id) {
@@ -670,11 +676,30 @@ impl KeyVaultApp {
 
     /// 删除条目（已删除 → 彻底删除；否则移入回收站）。
     pub fn delete_item(&mut self, id: &str) -> Result<(), CoreError> {
+        let (exists, purge) = {
+            let vault = self
+                .vault
+                .as_ref()
+                .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
+            match vault.item(id) {
+                Some(item) => (true, item.deleted),
+                None => (false, false),
+            }
+        };
+        let remote_plan = if exists {
+            let ids = [id.to_owned()];
+            if purge {
+                crate::views::accounts_sync::prepare_remote_purge(self, &ids)
+            } else {
+                crate::views::accounts_sync::prepare_remote_trash(self, &ids)
+            }
+        } else {
+            None
+        };
         let vault = self
             .vault
             .as_mut()
-            .ok_or_else(|| CoreError::other("保险库未解锁"))?;
-        let purge = vault.item(id).is_some_and(|item| item.deleted);
+            .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
         if purge {
             vault.items.retain(|item| item.id != id);
         } else if let Some(item) = vault.item_mut(id) {
@@ -686,6 +711,9 @@ impl KeyVaultApp {
             self.vault_selected = None;
         }
         self.save_vault()?;
+        if let Some(plan) = remote_plan {
+            plan.dispatch();
+        }
         self.refresh_watchtower();
         Ok(())
     }

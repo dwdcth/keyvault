@@ -80,6 +80,9 @@ fn example_config() -> AppConfig {
     language: "zh-CN".to_owned(),
     auto_type_hotkey: "ctrl-alt-t".to_owned(),
     display: Default::default(),
+    lock_on_sleep: false,
+    clipboard_keep_alive: true,
+    auto_type_direct_match: true,
     }
 }
 

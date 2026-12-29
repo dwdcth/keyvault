@@ -37,6 +37,7 @@ fn make_item(id: &str, name: &str, password: &str) -> VaultItem {
     archived_at: None,
     password_history: Vec::new(),
     uri_match_modes: Default::default(),
+    custom_icon: None,
     }
 }
 
@@ -47,7 +48,7 @@ fn make_vault(items: Vec<VaultItem>) -> Vault {
             locked: false, created_at: ts(1_700_000_000), updated_at: ts(1_700_000_000), last_sync_at: None,
         }],
         folders: vec![Folder { id: "f-1".into(), name: "工作".into(), parent_id: None }],
-        items, sends: vec![], sync_state: Default::default(), passkeys: vec![],
+        items, sends: vec![], sync_state: Default::default(), passkeys: vec![], gen_history: vec![],
     }
 }
 
@@ -131,6 +132,7 @@ fn merge_vaults_three_way_add_update_delete_and_conflict() {
     local.sync_state.account_prefs.insert("bw".into(), SyncAccountPrefs {
         remember_password: true, auto_sync: true, auto_sync_interval_mins: 10,
         bidirectional: false, saved_password: Some(SecretString::new("keep-me")),
+        bw_refresh_token: None,
     });
     local.sync_state.remote_sync = Some(RemoteSyncConfig {
         kind: RemoteSyncKind::Folder, endpoint: "/tmp/keep.kvlt".into(), ..Default::default()

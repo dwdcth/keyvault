@@ -2,12 +2,14 @@
 //!
 //! - **hideEmail 透传创建**：[`create_remote_send_opts`]（与
 //!   `sends::create_remote_send` 同构外加 `hide_email` 开关，原函数保持冻结）；
-//! - **PUT 编辑**：[`edit_remote_send`]（GET 列表解包原 Send key → 新字段
-//!   同 key 重加密 → `PUT /api/sends/{id}`；口令 `None` = 保留既有密文）；
+//! - **PUT 编辑**：[`edit_remote_send`] / [`edit_remote_send_ex`]（GET 列表
+//!   解包原 Send key → 新字段同 key 重加密 → `PUT /api/sends/{id}`；支持
+//!   Text 与 File Send，口令 `None` = 保留既有密文，正文/过期时间可选）；
 //! - **removePassword**：[`remove_remote_send_password`]；
 //! - **文件 Send**：[`create_remote_file_send`]——`POST /api/sends/file/v2`
-//!   加 multipart 直传（reqwest 未启 `multipart` feature，按 RFC 7578 手工
-//!   拼装字节流）。Azure 直传形态 `fileUploadType=1` 明确不支持。
+//!   加 multipart 直传（`fileUploadType=0`，reqwest 未启 `multipart`
+//!   feature，按 RFC 7578 手工拼装字节流）或 Azure Blob 预签名直传
+//!   （`fileUploadType=1`，`PUT` + `x-ms-blob-type: BlockBlob`，不透传 Bearer）。
 //!
 //! Wave 10.1 P0-2 线协议对齐（官方 SendRequest 形态）：
 //! - 停用位字段名是顶层 **`disabled`**（非 `deactivated`——后者是响应侧
@@ -132,9 +134,10 @@ struct SendAccessResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendFileV2Response {
-    /// `0` = 直传（本实现支持）、`1` = Azure Blob 预签名直传（不支持）。
+    /// `0` = multipart 直传、`1` = Azure Blob 预签名 `PUT` 直传。
     file_upload_type: Option<i32>,
-    #[allow(dead_code)]
+    /// `fileUploadType == 1` 时的 Azure Blob SAS 上传 URL。
+    #[serde(default)]
     url: Option<String>,
     /// 官方嵌套形态：服务端已建好的 Send 与文件槽位。
     send_response: Option<SendFileUploadInner>,
@@ -233,13 +236,51 @@ fn sanitize_multipart_filename(name: &str) -> String {
     out
 }
 
+/// 校验 Azure Blob 直传 URL：仅允许 `https://` 或回环测试地址
+/// （`http://127.0.0.1` / `http://localhost`），拒绝其他明文 HTTP 或非 HTTP 协议。
+fn validate_azure_upload_url(raw: &str) -> Result<url::Url, CoreError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| CoreError::Format(format!("Azure Blob 上传 URL 非法: {e}")))?;
+    match parsed.scheme() {
+        "https" if parsed.has_host() => Ok(parsed),
+        "http" if matches!(parsed.host_str(), Some("127.0.0.1") | Some("localhost")) => {
+            Ok(parsed)
+        }
+        "http" => Err(CoreError::Other(
+            "拒绝向非回环 HTTP 地址执行 Azure Blob 直传（仅允许 https:// 或回环测试地址）".into(),
+        )),
+        other => Err(CoreError::Other(format!(
+            "拒绝不支持的 Azure Blob 上传协议: {other}"
+        ))),
+    }
+}
+
+/// Azure Blob 直传（`fileUploadType == 1`）：使用独立无凭据 HTTP 客户端
+/// 发送 `PUT <sas_url>`（绝不泄漏会话 Bearer 头），请求体为 EncBuffer 密文。
+fn send_file_azure_upload(url_raw: &str, encrypted_bytes: Vec<u8>) -> Result<(), CoreError> {
+    let upload_url = validate_azure_upload_url(url_raw)?;
+    let http = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(io_err)?;
+    let response = http
+        .put(upload_url)
+        .header("x-ms-blob-type", "BlockBlob")
+        .header("Content-Type", "application/octet-stream")
+        .body(encrypted_bytes)
+        .send()
+        .map_err(io_err)?;
+    let _ = ensure_success("Azure Blob 上传 Send 文件", response)?;
+    Ok(())
+}
+
 /// 创建文件 Send 并直传文件字节（P1-21）：
 ///
 /// 1. 随机 64B Send key（RSA 公钥包装入 `key`，文件名以 Send key 加密）；
 /// 2. **文件内容以 Send key 按 EncBuffer 二进制形态加密**（P0-2，上传密文）；
-/// 3. `POST /api/sends/file/v2` → `{fileUploadType, sendResponse: {...}}`；
+/// 3. `POST /api/sends/file/v2` → `{fileUploadType, url, sendResponse: {...}}`；
 /// 4. `fileUploadType == 0` → multipart 直传（`data` 元信息 + `file` 密文）；
-///    Azure 直传（`1`）暂不支持（明确报错，不静默降级）；
+///    `fileUploadType == 1` → Azure Blob SAS `PUT` 直传（不带 Bearer）；
 /// 5. 返回分享链接（Send key 仅创建端可得）。
 ///
 /// 口令（`password`）：非空时以 Send key 加密上传到**顶层 `password` 槽**
@@ -282,31 +323,48 @@ pub fn create_remote_file_send(
     });
     let response = client.send_file_v2(&payload)?;
     let created: SendFileV2Response = serde_json::from_str(&response).map_err(CoreError::from)?;
-    if created.file_upload_type.unwrap_or(0) != 0 {
-        return Err(CoreError::Other(
-            "服务器要求 Azure Blob 直传（fileUploadType=1），暂不支持该文件上传方式".into(),
-        ));
+    let access_id = created.access_id()?.to_owned();
+    match created.file_upload_type.unwrap_or(0) {
+        0 => {
+            // P0-2：必须使用服务端返回的 file.id（data 部件与直传路径共用）。
+            let file_id = created.file_id()?.to_owned();
+            let send_id = created.send_id()?.to_owned();
+            let data_json = serde_json::json!({
+                "id": file_id,
+                "fileName": send_key.encrypt_str(file_name)?.to_ciphertext(),
+                // size 为加密前明文大小（官方 SendFileData 语义）。
+                "size": file_bytes.len(),
+                "sizeName": human_size(file_bytes.len()),
+            })
+            .to_string();
+            client.send_file_upload(
+                &send_id,
+                &file_id,
+                &data_json,
+                &sanitize_multipart_filename(file_name),
+                encrypted_bytes,
+            )?;
+        }
+        1 => {
+            let upload_url = created
+                .url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CoreError::Format(
+                        "file/v2 响应要求 Azure Blob 直传（fileUploadType=1）但缺少 url".into(),
+                    )
+                })?;
+            send_file_azure_upload(upload_url, encrypted_bytes)?;
+        }
+        other => {
+            return Err(CoreError::Other(format!(
+                "不支持的文件 Send 上传方式（fileUploadType={other}）"
+            )));
+        }
     }
-    // P0-2：必须使用服务端返回的 file.id（data 部件与直传路径共用）。
-    let file_id = created.file_id()?.to_owned();
-    let send_id = created.send_id()?.to_owned();
-    let data_json = serde_json::json!({
-        "id": file_id,
-        "fileName": send_key.encrypt_str(file_name)?.to_ciphertext(),
-        // size 为加密前明文大小（官方 SendFileData 语义）。
-        "size": file_bytes.len(),
-        "sizeName": human_size(file_bytes.len()),
-    })
-    .to_string();
-    client.send_file_upload(
-        &send_id,
-        &file_id,
-        &data_json,
-        &sanitize_multipart_filename(file_name),
-        encrypted_bytes,
-    )?;
     Ok(SendLink {
-        url: crate::sends::share_link(base_url, created.access_id()?, &send_key_raw),
+        url: crate::sends::share_link(base_url, &access_id, &send_key_raw),
     })
 }
 
@@ -391,17 +449,7 @@ pub fn create_remote_send_opts(
     })
 }
 
-/// 编辑云端 Text Send：解包原 Send key → 新字段以同 key 重加密 → `PUT`。
-///
-/// - `new_password`：`None` = 保留既有口令密文（原样透传）；`Some(pw)` =
-///   设置新口令（空串视为清除——配合 [`remove_remote_send_password`] 的
-///   官方端点更稳妥，两者都可用）；
-/// - `hide_email`：透传 `hideEmail`；
-/// - 文件 Send（载荷带 `file`）不支持编辑 → 明确拒绝。
-///
-/// P0-2：`GET /api/sends` 兼容 `{"object":"list","data":[...]}` 信封与裸
-/// 数组；既有口令密文从顶层 `password` 读（回退旧 `text.password` 形态）；
-/// `deletionDate` 从原 Send 透传（缺省 now+7d 且 clamp 到 `expirationDate`）。
+/// 编辑云端 Text Send（兼容签名，委托 [`edit_remote_send_ex`]）。
 #[allow(clippy::too_many_arguments)]
 pub fn edit_remote_send(
     client: &BitwardenClient,
@@ -415,9 +463,42 @@ pub fn edit_remote_send(
     disabled: bool,
     hide_email: bool,
 ) -> Result<(), CoreError> {
+    edit_remote_send_ex(
+        client,
+        send_id,
+        name,
+        notes,
+        Some(text),
+        new_password,
+        max_accesses,
+        Some(expires_at),
+        disabled,
+        hide_email,
+    )
+}
+
+/// 编辑云端 Text / File Send：解包原 Send key → 元信息（与可选正文）以同 key
+/// 重加密 → `PUT /api/sends/{id}`。
+///
+/// - `new_text`：Text Send 下 `Some(t)` 重加密更新正文、`None` 保留原密文；
+///   File Send 下忽略并原样透传既有 `file` 描述符（仅编辑元信息）；
+/// - `new_password`：`None` = 保留既有口令密文；`Some(pw)` = 设置新口令（空串清空）；
+/// - `expires_at`：`None` = 保留云端现过期时间；`Some(opt)` = 显式设置或清空；
+/// - `hide_email`：透传 `hideEmail`。
+#[allow(clippy::too_many_arguments)]
+pub fn edit_remote_send_ex(
+    client: &BitwardenClient,
+    send_id: &str,
+    name: &str,
+    notes: &str,
+    new_text: Option<&str>,
+    new_password: Option<&str>,
+    max_accesses: Option<u32>,
+    expires_at: Option<Option<DateTime<Utc>>>,
+    disabled: bool,
+    hide_email: bool,
+) -> Result<(), CoreError> {
     let (_, private_key, _) = client.send_session()?;
-    // 拉取列表，按 id 在 JSON 层直接定位（send_list 的 DTO 定义归属
-    // `sends` 模块，此处只取 key / file / password / deletionDate 字段）。
     let list = client.send_list()?;
     let list_value: serde_json::Value = serde_json::from_str(&list).map_err(CoreError::from)?;
     // P0-2：官方信封 `{"object":"list","data":[...]}`；旧裸数组形态兼容。
@@ -431,9 +512,6 @@ pub fn edit_remote_send(
         .iter()
         .find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(send_id))
         .ok_or_else(|| CoreError::Other(format!("云端不存在 Send {send_id}")))?;
-    if source.get("file").is_some_and(|f| !f.is_null()) {
-        return Err(CoreError::Other("暂不支持编辑文件类型的 Send（请删除后重建）".into()));
-    }
     let key_raw = source
         .get("key")
         .and_then(serde_json::Value::as_str)
@@ -457,31 +535,75 @@ pub fn edit_remote_send(
         Some(_) => None,
         None => kept_password,
     };
+    let effective_expires: Option<DateTime<Utc>> = match expires_at {
+        Some(explicit) => explicit,
+        None => source
+            .get("expirationDate")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+    };
     // deletionDate：原值透传；缺省 / 早于新过期时间时重算（必填字段）。
     let deletion_date = source
         .get("deletionDate")
         .and_then(serde_json::Value::as_str)
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         .map(|dt| dt.with_timezone(&Utc))
-        .filter(|deletion| expires_at.is_none_or(|expires| *deletion >= expires))
+        .filter(|deletion| effective_expires.is_none_or(|expires| *deletion >= expires))
         .map(|dt| dt.to_rfc3339())
-        .unwrap_or_else(|| deletion_date_of(expires_at));
-    let payload = serde_json::json!({
-        "type": 0,
-        "name": send_key.encrypt_str(name)?.to_ciphertext(),
-        "notes": optional_encrypt_str(&send_key, notes)?,
-        "key": key_raw,
-        "text": {
-            "text": send_key.encrypt_str(text)?.to_ciphertext(),
-            "hidden": false,
-        },
-        "password": password,
-        "maxAccessCount": max_accesses,
-        "expirationDate": expires_at.map(|at| at.to_rfc3339()),
-        "deletionDate": deletion_date,
-        "disabled": disabled,
-        "hideEmail": hide_email,
-    });
+        .unwrap_or_else(|| deletion_date_of(effective_expires));
+    let name_enc = send_key.encrypt_str(name)?.to_ciphertext();
+    let notes_enc = optional_encrypt_str(&send_key, notes)?;
+    let is_file = source.get("type").and_then(serde_json::Value::as_u64)
+        == Some(u64::from(SEND_TYPE_FILE))
+        || source.get("file").is_some_and(|f| !f.is_null());
+    let payload = if is_file {
+        let file_obj = source
+            .get("file")
+            .filter(|f| !f.is_null())
+            .ok_or_else(|| CoreError::Format("云端文件 Send 缺少 file 描述符".into()))?;
+        serde_json::json!({
+            "type": SEND_TYPE_FILE,
+            "name": name_enc,
+            "notes": notes_enc,
+            "key": key_raw,
+            "file": file_obj,
+            "password": password,
+            "maxAccessCount": max_accesses,
+            "expirationDate": effective_expires.map(|at| at.to_rfc3339()),
+            "deletionDate": deletion_date,
+            "disabled": disabled,
+            "hideEmail": hide_email,
+        })
+    } else {
+        let text_enc = match new_text {
+            Some(t) => send_key.encrypt_str(t)?.to_ciphertext(),
+            None => source
+                .pointer("/text/text")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    CoreError::Format("云端 Text Send 缺少 text.text 字段，无法保留原正文".into())
+                })?
+                .to_owned(),
+        };
+        let hidden = source
+            .pointer("/text/hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        serde_json::json!({
+            "type": 0,
+            "name": name_enc,
+            "notes": notes_enc,
+            "key": key_raw,
+            "text": { "text": text_enc, "hidden": hidden },
+            "password": password,
+            "maxAccessCount": max_accesses,
+            "expirationDate": effective_expires.map(|at| at.to_rfc3339()),
+            "deletionDate": deletion_date,
+            "disabled": disabled,
+            "hideEmail": hide_email,
+        })
+    };
     let _ = client.send_update(send_id, &payload)?;
     Ok(())
 }

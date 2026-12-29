@@ -24,6 +24,14 @@ use crate::error::CoreError;
 mod config_display;
 pub use config_display::{DisplayConfig, ZOOM_MAX_PCT, ZOOM_MIN_PCT, clamp_zoom_pct};
 
+#[path = "config_watchtower.rs"]
+mod config_watchtower;
+pub use config_watchtower::WatchtowerOpts;
+
+#[path = "config_generator.rs"]
+mod config_generator;
+pub use config_generator::GeneratorOpts;
+
 /// 最近一次 [`load`] 是否遭遇读取错误或 TOML 解析失败（`NotFound` 不置位）。
 static LAST_LOAD_CORRUPT: AtomicBool = AtomicBool::new(false);
 
@@ -281,6 +289,15 @@ pub struct AppConfig {
     /// 显示与图标隐私配置（Wave 10.5：AMOLED / 缩放 / Favicon 开关）。
     #[serde(default)]
     pub display: DisplayConfig,
+    /// 休眠 / 系统锁屏后自动锁定保险库（Wave C P2-12；默认开启）。
+    #[serde(default = "default_true")]
+    pub lock_on_sleep: bool,
+    /// 剪贴板保活自动刷新（Wave C P2-13；到期前周期重申所有权，默认关闭）。
+    #[serde(default)]
+    pub clipboard_keep_alive: bool,
+    /// Auto-Type 全局热键直接匹配唯一条目并输入（Wave C P1-26；默认关闭）。
+    #[serde(default)]
+    pub auto_type_direct_match: bool,
 }
 
 /// 附件上限默认值（16 MiB）。
@@ -298,166 +315,9 @@ fn default_auto_type_hotkey() -> String {
     "ctrl-alt-t".to_owned()
 }
 
-/// 安全体检设置（`[watchtower_opts]` 段，Wave 10；全部缺省开启检查、
-/// 无忽略名单——旧配置零迁移成本）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchtowerOpts {
-    /// 弱密码检查。
-    #[serde(default = "default_true")]
-    pub check_weak_password: bool,
-    /// 重复密码检查。
-    #[serde(default = "default_true")]
-    pub check_duplicate_password: bool,
-    /// 未开 2FA 检查（需 2fa.directory 目录数据，无数据自动跳过）。
-    #[serde(default = "default_true")]
-    pub check_missing_tfa: bool,
-    /// 不安全 URL 检查。
-    #[serde(default = "default_true")]
-    pub check_insecure_url: bool,
-    /// 即将过期检查（条目 expires_at + 支付卡有效期）。
-    #[serde(default = "default_true")]
-    pub check_expiring: bool,
-    /// 重复条目检查。
-    #[serde(default = "default_true")]
-    pub check_duplicate_item: bool,
-    /// 信息不全检查。
-    #[serde(default = "default_true")]
-    pub check_incomplete: bool,
-    /// HIBP 已泄露密码检查。
-    #[serde(default = "default_true")]
-    pub check_compromised: bool,
-    /// 网站级泄露（HIBP Breaches，需 API Key）。
-    #[serde(default = "default_true")]
-    pub check_website_pwned: bool,
-    /// 同条目重复 URI 检查。
-    #[serde(default = "default_true")]
-    pub check_duplicate_uris: bool,
-    /// 过宽 URI 检查（裸域名影响自动填充精度）。
-    #[serde(default = "default_true")]
-    pub check_broad_uris: bool,
-    /// TOTP 密钥不可用检查。
-    #[serde(default = "default_true")]
-    pub check_totp_unusable: bool,
-    /// 弱 SSH 密钥检查。
-    #[serde(default = "default_true")]
-    pub check_weak_ssh_key: bool,
-    /// 弱密码豁免：纯数字短码（PIN 型）不计弱。
-    #[serde(default)]
-    pub skip_pin_passwords: bool,
-    /// 忽略名单（条目 ID 集合：命中即跳过全部检查与提醒）。
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub ignored_item_ids: std::collections::BTreeSet<String>,
-    /// HIBP API Key（可选，空串 = 用免 Key 的密码 range API 路径）。
-    #[serde(default)]
-    pub hibp_api_key: String,
-}
-
-impl Default for WatchtowerOpts {
-    fn default() -> Self {
-        Self {
-            check_weak_password: true,
-            check_duplicate_password: true,
-            check_missing_tfa: true,
-            check_insecure_url: true,
-            check_expiring: true,
-            check_duplicate_item: true,
-            check_incomplete: true,
-            check_compromised: true,
-            check_website_pwned: true,
-            check_duplicate_uris: true,
-            check_broad_uris: true,
-            check_totp_unusable: true,
-            check_weak_ssh_key: true,
-            skip_pin_passwords: false,
-            ignored_item_ids: std::collections::BTreeSet::new(),
-            hibp_api_key: String::new(),
-        }
-    }
-}
-
 /// `#[serde(default)]` 用的 `true` 构造。
 const fn default_true() -> bool {
     true
-}
-
-/// 生成器参数持久化（`[generator_opts]` 段，Wave 10；记录上次生成配置）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GeneratorOpts {
-    /// 密码长度。
-    #[serde(default = "default_password_length")]
-    pub password_length: usize,
-    /// 密码含大写。
-    #[serde(default = "default_true")]
-    pub password_upper: bool,
-    /// 密码含小写。
-    #[serde(default = "default_true")]
-    pub password_lower: bool,
-    /// 密码含数字。
-    #[serde(default = "default_true")]
-    pub password_digits: bool,
-    /// 密码含符号。
-    #[serde(default = "default_true")]
-    pub password_symbols: bool,
-    /// 排除易混字符。
-    #[serde(default = "default_true")]
-    pub password_exclude_ambiguous: bool,
-    /// 助记词条数。
-    #[serde(default = "default_passphrase_words")]
-    pub passphrase_words: usize,
-    /// 助记词分隔符。
-    #[serde(default = "default_passphrase_sep")]
-    pub passphrase_sep: String,
-    /// 助记词首字母大写。
-    #[serde(default = "default_true")]
-    pub passphrase_capitalize: bool,
-    /// PIN 长度。
-    #[serde(default = "default_pin_length")]
-    pub pin_length: usize,
-    /// PIN 无重复数字。
-    #[serde(default)]
-    pub pin_no_repeat: bool,
-    /// SSH 密钥算法（`ed25519` / `ecdsa-p256` / `rsa-4096`…）。
-    #[serde(default = "default_ssh_algorithm")]
-    pub ssh_algorithm: String,
-}
-
-impl Default for GeneratorOpts {
-    fn default() -> Self {
-        Self {
-            password_length: default_password_length(),
-            password_upper: true,
-            password_lower: true,
-            password_digits: true,
-            password_symbols: true,
-            password_exclude_ambiguous: true,
-            passphrase_words: default_passphrase_words(),
-            passphrase_sep: default_passphrase_sep(),
-            passphrase_capitalize: true,
-            pin_length: default_pin_length(),
-            pin_no_repeat: false,
-            ssh_algorithm: default_ssh_algorithm(),
-        }
-    }
-}
-
-const fn default_password_length() -> usize {
-    20
-}
-
-const fn default_passphrase_words() -> usize {
-    6
-}
-
-fn default_passphrase_sep() -> String {
-    "-".to_owned()
-}
-
-const fn default_pin_length() -> usize {
-    6
-}
-
-fn default_ssh_algorithm() -> String {
-    "ed25519".to_owned()
 }
 
 /// 浏览器集成配置（`[browser]` 段；`#[serde(default)]` 保证旧配置兼容）。
@@ -600,6 +460,9 @@ impl Default for AppConfig {
             language: default_language(),
             auto_type_hotkey: default_auto_type_hotkey(),
             display: DisplayConfig::default(),
+            lock_on_sleep: true,
+            clipboard_keep_alive: false,
+            auto_type_direct_match: false,
         }
     }
 }

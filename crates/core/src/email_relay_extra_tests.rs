@@ -398,3 +398,114 @@ fn mailcow_danger_and_error_arrays_reported() {
     let err = create_alias(&cfg, None, provider).expect_err("error 数组必须报错");
     assert!(err.to_string().contains("invalid domain"), "{err}");
 }
+
+#[test]
+fn stalwart_two_step_jmap_bearer() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
+    let base = format!("http://{}", listener.local_addr().expect("读取回环地址"));
+    let session_body = format!(
+        r#"{{"apiUrl":"{base}/jmap/api","primaryAccounts":{{"urn:stalwart:jmap":"acc-1","urn:ietf:params:jmap:core":"acc-core"}}}}"#
+    );
+    let set_body = r#"{"methodResponses":[["x:MaskedEmail/set",{"created":{"k1":{"id":"m1","email":"mask1@example.test"}}},"c1"]]}"#;
+    let requests = spawn_mock(
+        listener,
+        vec![
+            ("HTTP/1.1 200 OK", session_body),
+            ("HTTP/1.1 200 OK", set_body.to_owned()),
+        ],
+    );
+    let chain = MockChain {
+        base_url: base,
+        requests,
+    };
+    let mut cfg = test_config(super::super::RelayProvider::Stalwart, &chain.base_url);
+    cfg.account = String::new();
+    let alias = create_alias(&cfg, Some("购物"), super::super::RelayProvider::Stalwart)
+        .expect("创建失败");
+    assert_eq!(alias, "mask1@example.test");
+
+    let session_req = recv(&chain);
+    assert!(session_req.starts_with("GET /.well-known/jmap HTTP/1.1"), "{session_req}");
+    assert!(
+        session_req.to_ascii_lowercase().contains("authorization: bearer kv-test-key"),
+        "Bearer 头: {session_req}"
+    );
+    let set_req = recv(&chain);
+    assert!(set_req.starts_with("POST /jmap/api HTTP/1.1"), "{set_req}");
+    let body = body_of(&set_req);
+    assert!(body.contains(r#""urn:stalwart:jmap""#), "{body}");
+    assert!(body.contains(r#""x:MaskedEmail/set""#), "{body}");
+    assert!(body.contains(r#""accountId":"acc-1""#), "{body}");
+    assert!(body.contains(r#""forDomain":"example.test""#), "{body}");
+    assert!(body.contains(r#""description":"购物""#), "{body}");
+    assert!(body.contains(r#""c1""#), "{body}");
+}
+
+#[test]
+fn stalwart_basic_auth_core_fallback_and_omit_optionals() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
+    let base = format!("http://{}", listener.local_addr().expect("读取回环地址"));
+    let session_body = format!(
+        r#"{{"apiUrl":"{base}/jmap","primaryAccounts":{{"urn:ietf:params:jmap:core":"acc-core"}}}}"#
+    );
+    let set_body = r#"{"methodResponses":[["x:MaskedEmail/set",{"created":{"k1":{"email":"mask2@example.test"}}},"c1"]]}"#;
+    let requests = spawn_mock(
+        listener,
+        vec![
+            ("HTTP/1.1 200 OK", session_body),
+            ("HTTP/1.1 200 OK", set_body.to_owned()),
+        ],
+    );
+    let chain = MockChain {
+        base_url: base,
+        requests,
+    };
+    let mut cfg = test_config(super::super::RelayProvider::Stalwart, &chain.base_url);
+    cfg.domain = String::new();
+    let alias = create_alias(&cfg, None, super::super::RelayProvider::Stalwart)
+        .expect("创建失败");
+    assert_eq!(alias, "mask2@example.test");
+
+    let session_req = recv(&chain);
+    assert!(
+        session_req.to_ascii_lowercase().contains("authorization: basic "),
+        "应使用 Basic 头: {session_req}"
+    );
+    let set_req = recv(&chain);
+    let body = body_of(&set_req);
+    assert!(body.contains(r#""accountId":"acc-core""#), "{body}");
+    assert!(!body.contains("forDomain"), "空 domain 应省略: {body}");
+    assert!(!body.contains("description"), "None label 应省略: {body}");
+}
+
+#[test]
+fn stalwart_not_created_and_cross_origin_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
+    let base = format!("http://{}", listener.local_addr().expect("读取回环地址"));
+    let session_body = format!(
+        r#"{{"apiUrl":"{base}/jmap","primaryAccounts":{{"urn:stalwart:jmap":"acc-1"}}}}"#
+    );
+    let set_body = r#"{"methodResponses":[["x:MaskedEmail/set",{"notCreated":{"k1":{"type":"forbidden","description":"quota exceeded"}}},"c1"]]}"#;
+    let requests = spawn_mock(
+        listener,
+        vec![
+            ("HTTP/1.1 200 OK", session_body),
+            ("HTTP/1.1 200 OK", set_body.to_owned()),
+        ],
+    );
+    let chain = MockChain {
+        base_url: base,
+        requests,
+    };
+    let cfg = test_config(super::super::RelayProvider::Stalwart, &chain.base_url);
+    let err = create_alias(&cfg, None, super::super::RelayProvider::Stalwart)
+        .expect_err("notCreated 应报错");
+    assert!(err.to_string().contains("quota exceeded"), "{err}");
+
+    let evil_session = r#"{"apiUrl":"https://evil.example/jmap","primaryAccounts":{"urn:stalwart:jmap":"acc-1"}}"#.to_owned();
+    let chain2 = MockChain::start(vec![("HTTP/1.1 200 OK", evil_session)]);
+    let cfg2 = test_config(super::super::RelayProvider::Stalwart, &chain2.base_url);
+    let err2 = create_alias(&cfg2, None, super::super::RelayProvider::Stalwart)
+        .expect_err("跨源 apiUrl 应拒绝");
+    assert!(err2.to_string().contains("不同源"), "{err2}");
+}

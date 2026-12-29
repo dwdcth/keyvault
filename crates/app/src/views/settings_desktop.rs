@@ -9,7 +9,7 @@ use cpui::Ui;
 
 use crate::app::KeyVaultApp;
 use crate::autostart;
-use crate::i18n::tr;
+use crate::i18n::{is_en, tr};
 use crate::platform;
 use crate::theme::card_style;
 use crate::update_check;
@@ -34,7 +34,7 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("启动与桌面集成");
+        ui.heading(tr("启动与桌面集成"));
 
         // 开机自动启动（即时生效 + 失败回滚 + 状态徽章 + 静默驻留开关）。
         let mut autostart_on = app.cfg.launch_at_login;
@@ -43,9 +43,9 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.container(cpui::Style::row().w(156).gap(6).items_center()).children(|ui| {
                 ui.text(tr("开机自启")).text_sm().muted();
                 if autostart_on {
-                    ui.badge("已启用").success();
+                    ui.badge(tr("已启用")).success();
                 } else {
-                    ui.badge("未启用").tone(cpui::Tone::Neutral);
+                    ui.badge(tr("未启用")).tone(cpui::Tone::Neutral);
                 }
             });
             ui.column().w_fill().gap(6).children(|ui| {
@@ -55,10 +55,10 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             app.cfg.launch_at_login = autostart_on;
                             app.save_cfg();
                             if autostart_on {
-                                let mode = if minimized_on { "静默驻留托盘" } else { "打开主窗口" };
-                                app.toast_ok("开机自启已开启", format!("登录后将自动{mode}"));
+                                let msg = if minimized_on { "登录后将自动静默驻留托盘" } else { "登录后将自动打开主窗口" };
+                                app.toast_ok(tr("开机自启已开启"), tr(msg));
                             } else {
-                                app.toast_ok("开机自启已关闭", "已移除系统登录自启项");
+                                app.toast_ok(tr("开机自启已关闭"), tr("已移除系统登录自启项"));
                             }
                         }
                         Err(e) => {
@@ -66,14 +66,14 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         }
                     }
                 }
-                if ui.switch(&mut minimized_on, "开机后静默驻留托盘（不弹主窗，释放渲染内存）").changed() {
+                if ui.switch(&mut minimized_on, tr("开机后静默驻留托盘（不弹主窗，释放渲染内存）")).changed() {
                     if app.cfg.launch_at_login {
                         match autostart::set_enabled_with(true, minimized_on) {
                             Ok(()) => {
                                 app.cfg.launch_minimized = minimized_on;
                                 app.save_cfg();
-                                let mode = if minimized_on { "静默驻留托盘" } else { "打开主窗口" };
-                                app.toast_ok("自启方式已更新", format!("下次登录将{mode}"));
+                                let msg = if minimized_on { "下次登录将静默驻留托盘" } else { "下次登录将打开主窗口" };
+                                app.toast_ok(tr("自启方式已更新"), tr(msg));
                             }
                             Err(e) => {
                                 app.toast_err(tr("操作失败"), e);
@@ -84,7 +84,11 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         app.save_cfg();
                     }
                 }
-                ui.text(format!("自启项位置：{}", autostart::target_hint()))
+                ui.text(if is_en() {
+                    format!("Autostart entry: {}", autostart::target_hint())
+                } else {
+                    format!("自启项位置：{}", autostart::target_hint())
+                })
                     .text_sm()
                     .muted()
                     .truncate()
@@ -99,16 +103,11 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ("en-US".to_owned(), "English (US)".to_owned()),
         ];
         form_row(ui, tr("语言"), |ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if ui.select(&mut lang_val, &lang_opts).w(200).changed() {
-                    app.cfg.language = lang_val.clone();
-                    crate::i18n::set_lang(&lang_val);
-                    app.save_cfg();
-                }
-                ui.text("（英文界面为实验性支持，部分详情与弹窗暂以中文显示）")
-                    .text_sm()
-                    .muted();
-            });
+            if ui.select(&mut lang_val, &lang_opts).w(200).changed() {
+                app.cfg.language = lang_val.clone();
+                crate::i18n::set_lang(&lang_val);
+                app.save_cfg();
+            }
         });
 
         // 更新检查（默认不联网；仅按钮显式触发）。
@@ -158,7 +157,11 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         }
                     }
                     Err(text) => {
-                        ui.text(format!("{}：{text}", tr("检查更新失败")))
+                        ui.text(if is_en() {
+                            format!("{}: {text}", tr("检查更新失败"))
+                        } else {
+                            format!("{}：{text}", tr("检查更新失败"))
+                        })
                             .text_sm()
                             .muted()
                             .truncate()
@@ -190,10 +193,17 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 说明行：后端探测 + 默认序列。
         form_row(ui, tr("自动输入序列"), |ui| {
-            ui.text(format!(
-                "后端 {} · 登录条目默认 {{USERNAME}}{{TAB}}{{PASSWORD}}{{ENTER}}，其余 {{PASSWORD}}；可用全局热键唤起快速搜索的 Auto-Type 模式",
-                crate::autotype::probe_backend()
-            ))
+            ui.text(if is_en() {
+                format!(
+                    "Backend {} · Default {{USERNAME}}{{TAB}}{{PASSWORD}}{{ENTER}} for logins, {{PASSWORD}} otherwise; use the global hotkey to open Auto-Type quick search",
+                    crate::autotype::probe_backend()
+                )
+            } else {
+                format!(
+                    "后端 {} · 登录条目默认 {{USERNAME}}{{TAB}}{{PASSWORD}}{{ENTER}}，其余 {{PASSWORD}}；可用全局热键唤起快速搜索的 Auto-Type 模式",
+                    crate::autotype::probe_backend()
+                )
+            })
             .text_sm()
             .muted();
         });
@@ -212,7 +222,18 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
 
-        ui.text("按下热键唤起快速搜索（Auto-Type 模式，仅显示可输入条目，Enter 直接自动输入）。条目级序列在条目详情 / 编辑弹窗的「自动输入序列」下拉配置。")
+        let mut direct_match = app.cfg.auto_type_direct_match;
+        form_row(ui, tr("直接输入"), |ui| {
+            if ui
+                .checkbox(&mut direct_match, tr("全局热键直接输入唯一匹配条目"))
+                .changed()
+            {
+                app.cfg.auto_type_direct_match = direct_match;
+                app.save_cfg();
+            }
+        });
+
+        ui.text(tr("按下热键时会先记录当前活动窗口；启用直接输入且存在唯一非重验匹配时直接键入，否则唤起快速搜索并按窗口标题置顶排序。条目级序列在条目详情 / 编辑弹窗的「自动输入序列」下拉配置。"))
             .text_sm()
             .muted();
     });
@@ -225,7 +246,7 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             app.save_cfg();
             app.toast_ok(tr("设置已保存"), format!("Auto-Type {}", tr("热键已应用")));
         } else {
-            app.toast_err(tr("无法解析"), "格式如 ctrl-alt-t（mod-key 形式）");
+            app.toast_err(tr("无法解析"), tr("格式如 ctrl-alt-t（mod-key 形式）"));
         }
     }
 }

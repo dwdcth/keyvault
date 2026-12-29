@@ -7,6 +7,7 @@ use cpui::{FileDialog, IconName, Ui};
 
 use super::PICK_EXPORT_CSV;
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
 
 /// CSV 导出卡（明文风险二次确认：首击装填警示，再击选择保存位置）。
@@ -18,11 +19,8 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut want_disarm = false;
 
     ui.container(card).children(|ui| {
-        ui.heading("导出登录 CSV");
-        ui.text(
-            "把全部登录条目导出为通用 CSV（name,url,username,password,note）。\
-             CSV 为明文且不含加密——导出后请立即导入目标程序并安全删除文件。",
-        )
+        ui.heading(tr("导出登录 CSV"));
+        ui.text(tr("把全部登录条目导出为通用 CSV（name,url,username,password,note）。CSV 为明文且不含加密——导出后请立即导入目标程序并安全删除文件。"))
         .text_sm()
         .muted();
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -36,13 +34,17 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .count()
                 })
                 .unwrap_or(0);
-            ui.text(format_args!("将导出 {login_count} 条登录条目"))
+            ui.text(if is_en() {
+                format!("Will export {login_count} login items")
+            } else {
+                format!("将导出 {login_count} 条登录条目")
+            })
                 .text_sm()
                 .muted()
                 .w_fill();
             if armed {
                 if ui
-                    .button("确认导出明文 CSV")
+                    .button(tr("确认导出明文 CSV"))
                     .danger()
                     .small()
                     .icon(IconName::Download)
@@ -50,11 +52,11 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 {
                     want_click = true;
                 }
-                if ui.button("取消").ghost().small().clicked() {
+                if ui.button(tr("取消")).ghost().small().clicked() {
                     want_disarm = true;
                 }
             } else if ui
-                .button("导出登录 CSV")
+                .button(tr("导出登录 CSV"))
                 .outline()
                 .small()
                 .icon(IconName::Download)
@@ -76,16 +78,16 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.show_file_dialog(
                 PICK_EXPORT_CSV,
                 FileDialog::save_file()
-                    .title("导出登录 CSV（明文）")
-                    .filter("CSV 文件", &["csv"])
+                    .title(tr("导出登录 CSV（明文）"))
+                    .filter(tr("CSV 文件"), &["csv"])
                     .file_name("keyvault-logins.csv"),
             );
         } else {
             // 首击：装填警示（下一帧按钮转为红色确认态）。
             ui.local_mut("csv_export_armed", || false, |v| *v = true);
             app.toast_err(
-                "明文导出警告",
-                "CSV 不加密，包含全部登录密码；再次点击「确认导出」继续",
+                tr("明文导出警告"),
+                tr("CSV 不加密，包含全部登录密码；再次点击「确认导出」继续"),
             );
         }
     }
@@ -101,7 +103,7 @@ pub(super) fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 /// `0o600`——明文密码文件绝不可组 / 其他可读）。
 pub(super) fn export_csv_to(app: &mut KeyVaultApp, target: &Path) {
     let Some(vault) = app.vault.as_ref() else {
-        app.toast_err("导出失败", "保险库未解锁");
+        app.toast_err(tr("导出失败"), tr("保险库未解锁"));
         return;
     };
     let items: Vec<keyvault_core::model::VaultItem> = vault
@@ -120,19 +122,34 @@ pub(super) fn export_csv_to(app: &mut KeyVaultApp, target: &Path) {
                         std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))
                     {
                         app.toast_err(
-                            "导出警告",
-                            format!("CSV 已写入但收紧权限失败（{e}），请手动 chmod 600 {}", target.display()),
+                            tr("导出警告"),
+                            if is_en() {
+                                format!("CSV written, but tightening permissions failed ({e}); please run chmod 600 {}", target.display())
+                            } else {
+                                format!("CSV 已写入但收紧权限失败（{e}），请手动 chmod 600 {}", target.display())
+                            },
                         );
                         return;
                     }
                 }
                 app.toast_ok(
-                    "CSV 已导出",
-                    format!("已写入 {}（明文！请尽快导入并删除）", target.display()),
+                    tr("CSV 已导出"),
+                    if is_en() {
+                        format!("Written to {} (plaintext — import and delete promptly)", target.display())
+                    } else {
+                        format!("已写入 {}（明文！请尽快导入并删除）", target.display())
+                    },
                 );
             }
-            Err(e) => app.toast_err("导出失败", format!("写入 {} 出错：{e}", target.display())),
+            Err(e) => app.toast_err(
+                tr("导出失败"),
+                if is_en() {
+                    format!("Failed to write {}: {e}", target.display())
+                } else {
+                    format!("写入 {} 出错：{e}", target.display())
+                },
+            ),
         },
-        Err(e) => app.toast_err("导出失败", e.to_string()),
+        Err(e) => app.toast_err(tr("导出失败"), e.to_string()),
     }
 }

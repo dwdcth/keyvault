@@ -69,6 +69,7 @@ pub(crate) fn base_item(account_id: &str) -> VaultItem {
     archived_at: None,
     password_history: Vec::new(),
     uri_match_modes: Default::default(),
+    custom_icon: None,
     }
 }
 

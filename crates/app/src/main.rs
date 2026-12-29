@@ -5,14 +5,17 @@
 
 mod app;
 mod app_run;
+mod app_run_poll;
 mod app_vault;
 mod autostart;
 mod autotype_ui;
 mod i18n;
+mod log_buf;
 mod update_check;
 mod app_security;
 mod autotype;
 mod biometric;
+mod brand_icons;
 mod browser;
 mod bus;
 mod bw_auto_sync;
@@ -25,6 +28,7 @@ mod generator_state;
 mod pass_import;
 pub mod platform;
 mod remote_sync_ui;
+mod sleep_monitor;
 mod keyring_unlock;
 mod pin_unlock;
 mod shell;
@@ -83,11 +87,12 @@ fn main() -> Result<(), cpui::Error> {
 
     let mut app = KeyVaultApp::new(instance, cfg, cfg_path, vault_path);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = app.main_window_options().fonts(theme::build_font_set());
     if has_background_flag(&args) {
         app.background_hold = true;
-        cpui::run_in_background(app.main_window_options(), app)
+        cpui::run_in_background(opts, app)
     } else {
-        cpui::run(app.main_window_options(), app)
+        cpui::run(opts, app)
     }
 }
 

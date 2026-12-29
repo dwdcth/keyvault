@@ -330,6 +330,7 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             });
             app.browser.modal_pair = true;
             app.request_open_main(None);
+            crate::platform::activate_app_foreground();
         }
         BrowserRequestKind::IsPaired { id, key } => {
             sync_pairings_from_disk(app);
@@ -418,9 +419,15 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
         }
         BrowserRequestKind::PasskeysRegister { request } => {
             passkeys::handle_register(app, request, reply);
+            if app.browser.pending_passkey.is_some() {
+                crate::platform::activate_app_foreground();
+            }
         }
         BrowserRequestKind::PasskeysGet { request } => {
             passkeys::handle_get(app, request, reply);
+            if app.browser.pending_passkey.is_some() {
+                crate::platform::activate_app_foreground();
+            }
         }
     }
 }

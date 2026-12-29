@@ -108,12 +108,16 @@ impl Default for TotpConfig {
 }
 
 /// 条目类型体系（标签 / 载荷 / 字段类型）拆分至 `model/kinds.rs`（Wave 10
-/// 行数红线），全量再导出——下游 `crate::model::Xxx` 路径不变。
+/// 行数红线），Bitwarden `LinkedId` 映射拆分至 `model/linked_id.rs`，全量再导出——
+/// 下游 `crate::model::Xxx` 路径不变。
 mod kinds;
+pub mod linked_id;
 
 pub use kinds::{
     BankAccountData, CardData, DriversLicenseData, EnvData, EnvVar, FieldKind, GpgKeyData,
     IdentityData, ItemKind, ItemKindTag, LoginData, PassportData, SshKeyData,
+    all_linked_targets, linked_id_label, linked_targets_for_kind, linked_targets_for_tag,
+    normalize_linked_id, resolve_linked_field,
 };
 
 /// 自定义字段（Wave 10：`kind` 对齐 Bitwarden 字段类型；旧库仅 `hidden`
@@ -216,6 +220,9 @@ pub struct VaultItem {
     /// `UriMatchType`：0=Domain 1=Host 2=StartsWith 3=Exact 4=Regex 5=Never）。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub uri_match_modes: std::collections::BTreeMap<String, u8>,
+    /// 自定义图标标识（Wave C P2-20：`preset:<name>` 或 `<sha256>.png`；随 `.kvlt` 加密）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_icon: Option<String>,
 }
 
 /// 密码历史上限（超出裁最旧）。
@@ -415,6 +422,9 @@ pub struct SyncAccountPrefs {
     /// 记住的 Bitwarden 主密码（随 `.kvlt` 整体加密；取消记住立即清空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_password: Option<SecretString>,
+    /// Bitwarden 刷新令牌（随 `.kvlt` 整体加密；登出 / 删除账户清空，绝不写明文配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bw_refresh_token: Option<SecretString>,
 }
 
 impl Default for SyncAccountPrefs {
@@ -425,6 +435,7 @@ impl Default for SyncAccountPrefs {
             auto_sync_interval_mins: default_sync_interval_mins(),
             bidirectional: false,
             saved_password: None,
+            bw_refresh_token: None,
         }
     }
 }
@@ -544,6 +555,17 @@ pub struct SyncState {
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, CipherMapping>>,
 }
 
+/// 加密保存在 `.kvlt` 内的生成器历史记录（Wave C P2-8；仅在用户开启持久化时写入）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenHistoryEntry {
+    /// 生成类型标签（如 `"密码"` / `"助记词"` / `"PIN"` / `"用户名"`）。
+    pub kind: String,
+    /// 生成结果明文（随 `.kvlt` 整体加密，Drop 擦除）。
+    pub value: SecretString,
+    /// 生成时间（UTC）。
+    pub created_at: DateTime<Utc>,
+}
+
 /// 一个完整的保险库（解锁后的明文内存态；由 `store` 整体加密落盘）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vault {
@@ -561,6 +583,9 @@ pub struct Vault {
     /// WebAuthn 软件 Passkeys（Wave 7；旧保险库缺省为空 vec，向后兼容）。
     #[serde(default)]
     pub passkeys: Vec<crate::passkeys::PasskeyCredential>,
+    /// 可选加密持久化的生成器历史（Wave C P2-8；默认空且跳过序列化）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gen_history: Vec<GenHistoryEntry>,
 }
 
 impl Vault {

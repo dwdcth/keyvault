@@ -1,7 +1,6 @@
 //! 邮箱别名转发适配器：SimpleLogin / Addy.io / Firefox Relay / DuckDuckGo
 //! （Wave 4 四家）+ Fastmail / Forward Email / Cloudflare / ImprovMX /
-//! Mailcow / Migadu（Wave 10 Track C 六家，实现在 [`extra`]；Stalwart 无
-//! 公开简洁别名 REST，见 [`RelayProvider::Stalwart`] 注记）。
+//! Mailcow / Migadu / Stalwart（实现在 [`extra`]）。
 //!
 //! 契约见 `lib.rs`「email_relay」节：`base_url` 为空走 [`default_base_url`]；
 //! HTTP 走 `reqwest::blocking` + `timeout`；非 2xx → `Err(Format)`；网络 /
@@ -43,10 +42,7 @@ pub enum RelayProvider {
     Mailcow,
     /// Migadu（REST v1；Wave 10）。
     Migadu,
-    /// Stalwart（Wave 10）。**暂不支持创建**：Stalwart 无公开简洁的单目的
-    /// 别名 REST 端点——别名是账户 `aliases` 设置字段，须经管理 API
-    /// 读-改-写（鉴权与合并语义复杂，且无官方别名 CRUD 端点文档），
-    /// 见 Track C 报告注记。
+    /// Stalwart（JMAP `x:MaskedEmail/set` 扩展，自建服务；Wave C P1-16）。
     Stalwart,
 }
 
@@ -132,13 +128,8 @@ pub struct RelayConfig {
 ///
 /// `label` 为可选备注（部分服务作为别名描述 / note 上报）。非 2xx →
 /// `Err(Format)` 含状态码；网络 / JSON 解析失败 → `Err(Other)`；响应缺少
-/// 别名地址字段 → `Err(Format)`。Wave 10 新六家与 Stalwart 注记见 [`extra`]。
+/// 别名地址字段 → `Err(Format)`。Wave 10 / Wave C 扩展家见 [`extra`]。
 pub fn create_alias(cfg: &RelayConfig, label: Option<&str>) -> Result<String, CoreError> {
-    if cfg.provider == RelayProvider::Stalwart {
-        return Err(CoreError::Format(
-            "Stalwart 暂不支持：无公开简洁的别名创建 REST API（需经管理 API 读改写账户 aliases 设置）".into(),
-        ));
-    }
     match cfg.provider {
         RelayProvider::SimpleLogin
         | RelayProvider::AddyIo
@@ -336,14 +327,14 @@ mod tests {
         assert_eq!(default_base_url(RelayProvider::Mailcow), "");
     }
 
-    /// Stalwart 无公开简洁别名 REST → 明确报错而非静默失败。
+    /// Stalwart 为自建服务：base_url 为空时要求显式填写 API 基地址。
     #[test]
-    fn stalwart_rejects_with_documented_reason() {
+    fn stalwart_requires_base_url() {
         let err = create_alias(&cfg(RelayProvider::Stalwart, String::new()), None)
-            .expect_err("Stalwart 应拒绝");
+            .expect_err("缺基地址应报错");
         assert!(
-            matches!(err, CoreError::Format(ref msg) if msg.contains("Stalwart")),
-            "错误应说明原因: {err}"
+            matches!(err, CoreError::Format(ref msg) if msg.contains("基地址")),
+            "错误应说明需填基地址: {err}"
         );
     }
 

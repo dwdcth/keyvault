@@ -6,13 +6,18 @@
 //! 草稿行类型（[`UrlDraft`] / [`FieldDraft`]）也定义在此（编辑行 UI 的领域
 //! 形态；`edit.rs` 的 `EditDraft` 持有引用形态以免其突破行数红线）。
 
-use std::collections::BTreeSet;
-
 use cpui::{IconName, Ui};
 use keyvault_core::model::{CustomField, FieldKind, SecretString};
 
 use crate::app::KeyVaultApp;
 use crate::edit::KindDraft;
+use crate::i18n::{is_en, tr};
+
+#[path = "modals_tags.rs"]
+mod modals_tags;
+pub use modals_tags::render_tag_suggest;
+#[allow(unused_imports)]
+pub(crate) use modals_tags::suggest_tags;
 
 // ===== 草稿行类型 =====
 
@@ -59,7 +64,8 @@ impl FieldKindSel {
     ];
 }
 
-/// Bitwarden `LinkedId` 目标（1=用户名 2=密码 3=URI）。
+/// Bitwarden 兼容旧版 `LinkedId` 目标表（1=用户名 2=密码 3=URI）。
+#[allow(dead_code)]
 pub const LINKED_TARGETS: [(u32, &str); 3] = [(1, "用户名"), (2, "密码"), (3, "URI")];
 
 /// 可重复自定义字段行草稿（P0-3）。
@@ -188,9 +194,9 @@ fn area<'a>(l: &'static str, v: &'a mut String, ph: &'static str, h: f32) -> Kin
 /// 类型化字段区（编辑弹窗「类型」专属字段；`Env` 为整块 textarea）。
 pub fn render_kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut bool) {
     if let KindDraft::Env { vars } = &mut app.edit_draft.kind_draft {
-        super::modals::label_row(ui, "变量", |ui| {
+        super::modals::label_row(ui, tr("变量"), |ui| {
             ui.textarea(vars)
-                .placeholder("KEY=VALUE 每行一条")
+                .placeholder(tr("KEY=VALUE 每行一条"))
                 .h(120)
                 .w_fill()
                 .mono();
@@ -326,11 +332,12 @@ pub fn render_kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mu
 
 /// 渲染单条类型化行（按样式分流）。
 fn render_row(ui: &mut Ui<'_>, r: &mut KindRow<'_>, submitted: &mut bool) {
+    let label = tr(r.label);
     match r.style {
-        RowStyle::Text => super::modals::field(ui, r.label, |ui| {
+        RowStyle::Text => super::modals::field(ui, label, |ui| {
             *submitted |= ui.text_input(r.value).w_fill().response().submitted();
         }),
-        RowStyle::Secret => super::modals::field(ui, r.label, |ui| {
+        RowStyle::Secret => super::modals::field(ui, label, |ui| {
             *submitted |= ui
                 .text_input(r.value)
                 .password()
@@ -340,11 +347,11 @@ fn render_row(ui: &mut Ui<'_>, r: &mut KindRow<'_>, submitted: &mut bool) {
                 .response()
                 .submitted();
         }),
-        RowStyle::Mono => super::modals::field(ui, r.label, |ui| {
+        RowStyle::Mono => super::modals::field(ui, label, |ui| {
             *submitted |= ui.text_input(r.value).mono().w_fill().response().submitted();
         }),
-        RowStyle::Area(placeholder, h) => super::modals::label_row(ui, r.label, |ui| {
-            ui.textarea(r.value).placeholder(placeholder).h(h).w_fill().mono();
+        RowStyle::Area(placeholder, h) => super::modals::label_row(ui, label, |ui| {
+            ui.textarea(r.value).placeholder(tr(placeholder)).h(h).w_fill().mono();
         }),
     }
 }
@@ -352,7 +359,7 @@ fn render_row(ui: &mut Ui<'_>, r: &mut KindRow<'_>, submitted: &mut bool) {
 /// 编辑弹窗密码行：密码输入 + 一键生成强密码 + 哈希缓存强度徽章（绝不缓存明文）。
 pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut bool) {
     let mut gen_clicked = false;
-    super::modals::field(ui, "密码", |ui| {
+    super::modals::field(ui, tr("密码"), |ui| {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             *submitted |= ui
                 .text_input(&mut app.edit_draft.password)
@@ -367,7 +374,7 @@ pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &m
                 .small()
                 .icon_only()
                 .icon(IconName::Sparkle)
-                .tooltip("一键生成强密码")
+                .tooltip(tr("一键生成强密码"))
                 .clicked();
         });
     });
@@ -378,8 +385,8 @@ pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &m
             Err(_) => {
                 app.push_toast(
                     crate::toast_state::ToastTone::Info,
-                    "已按默认规则生成",
-                    "当前生成器配置无效，已临时使用默认强密码规则",
+                    tr("已按默认规则生成"),
+                    tr("当前生成器配置无效，已临时使用默认强密码规则"),
                 );
                 keyvault_core::generator::generate_password(&Default::default())
             }
@@ -391,7 +398,7 @@ pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &m
                     app.edit_draft.password_confirm = app.edit_draft.password.clone();
                 }
             }
-            Err(e) => app.toast_err("生成失败", e.to_string()),
+            Err(e) => app.toast_err(tr("生成失败"), e.to_string()),
         }
     }
     let pw_len = app.edit_draft.password.chars().count();
@@ -414,16 +421,18 @@ pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &m
             },
         );
         let (label, tone) = match score {
-            0 => ("极弱", cpui::Tone::Danger),
-            1 => ("较弱", cpui::Tone::Danger),
-            2 => ("一般", cpui::Tone::Warning),
-            3 => ("强", cpui::Tone::Success),
-            _ => ("极强", cpui::Tone::Success),
+            0 => (tr("极弱"), cpui::Tone::Danger),
+            1 => (tr("较弱"), cpui::Tone::Danger),
+            2 => (tr("一般"), cpui::Tone::Warning),
+            3 => (tr("强"), cpui::Tone::Success),
+            _ => (tr("极强"), cpui::Tone::Success),
         };
+        let badge_txt = if is_en() { format!("Strength: {label}") } else { format!("强度：{label}") };
+        let len_txt = if is_en() { format!("{pw_len} chars") } else { format!("{pw_len} 字符") };
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.container(cpui::Style::row().w(96)).children(|_| {});
-            ui.badge(format!("强度：{label}")).tone(tone);
-            ui.text(format!("{pw_len} 字符")).text_sm().muted();
+            ui.badge(badge_txt).tone(tone);
+            ui.text(len_txt).text_sm().muted();
         });
     }
 }
@@ -432,7 +441,8 @@ pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &m
 
 /// 多 URL 编辑区（仅登录类显示；增删 + 逐 URL 模式下拉）。
 pub fn render_url_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut bool) {
-    ui.text("网址（可多条，逐条匹配模式）").text_sm().muted();
+    ui.text(tr("网址（可多条，逐条匹配模式）")).text_sm().muted();
+    let mode_opts: Vec<(u8, &str)> = MATCH_MODE_OPTS.iter().map(|&(v, l)| (v, tr(l))).collect();
     let mut pending_remove: Option<usize> = None;
     let n = app.edit_draft.urls.len();
     for (idx, ud) in app.edit_draft.urls.iter_mut().enumerate() {
@@ -446,7 +456,7 @@ pub fn render_url_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut b
                     .response()
                     .submitted();
                 let mut mode_val = ud.match_mode.unwrap_or(0);
-                if ui.select(&mut mode_val, &MATCH_MODE_OPTS).w(120).changed() {
+                if ui.select(&mut mode_val, &mode_opts).w(120).changed() {
                     ud.match_mode = (mode_val != 0).then_some(mode_val);
                 }
                 if ui
@@ -455,7 +465,7 @@ pub fn render_url_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut b
                     .small()
                     .icon_only()
                     .icon(IconName::Trash)
-                    .tooltip("删除该网址")
+                    .tooltip(tr("删除该网址"))
                     .clicked()
                 {
                     pending_remove = Some(idx);
@@ -463,7 +473,7 @@ pub fn render_url_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut b
             });
         });
     }
-    if ui.button("＋ 添加网址").outline().small().icon(IconName::Plus).clicked() {
+    if ui.button(tr("＋ 添加网址")).outline().small().icon(IconName::Plus).clicked() {
         app.edit_draft.urls.push(UrlDraft {
             url: String::new(),
             match_mode: None,
@@ -486,23 +496,39 @@ enum FieldOp {
     Add,
 }
 
+/// 构建当前条目类型适用的 Linked 目标选项（若当前值为旧别名或跨类型 ID，保留在末尾以免被下拉丢弃）。
+fn linked_opts(tag: keyvault_core::model::ItemKindTag, cur: u32) -> Vec<(u32, &'static str)> {
+    let mut opts: Vec<(u32, &'static str)> = keyvault_core::model::linked_id::linked_targets_for_tag(tag)
+        .iter()
+        .map(|&(id, l)| (id, tr(l)))
+        .collect();
+    if !opts.iter().any(|(id, _)| *id == cur) {
+        opts.push((cur, tr(keyvault_core::model::linked_id::linked_id_label(cur))));
+    }
+    opts
+}
+
 /// 可重复自定义字段编辑区（类型 / 目标 / 名称 / 值 + 排序与删除）。
 pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut bool) {
-    ui.text("自定义字段").text_sm().muted();
+    ui.text(tr("自定义字段")).text_sm().muted();
+    let kind_opts: Vec<(FieldKindSel, &str)> =
+        FieldKindSel::OPTS.iter().map(|&(k, l)| (k, tr(l))).collect();
+    let kind_tag = app.edit_draft.kind_tag;
     let mut ops: Vec<FieldOp> = Vec::new();
     for (idx, fd) in app.edit_draft.fields.iter_mut().enumerate() {
         ui.key(("field_row", idx), |ui| {
             // 行 1：类型 + Linked 目标 + 名称 + 排序 / 删除。
             ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.select(&mut fd.kind, &FieldKindSel::OPTS).w(84);
+                ui.select(&mut fd.kind, &kind_opts).w(84);
                 if fd.kind == FieldKindSel::Linked {
                     ui.key("linked", |ui| {
-                        ui.select(&mut fd.linked, &LINKED_TARGETS).w(96);
+                        let opts = linked_opts(kind_tag, fd.linked);
+                        ui.select(&mut fd.linked, &opts).w(116);
                     });
                 }
                 *submitted |= ui
                     .text_input(&mut fd.label)
-                    .placeholder("字段名")
+                    .placeholder(tr("字段名"))
                     .w_fill()
                     .response()
                     .submitted();
@@ -512,7 +538,7 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
                     .small()
                     .icon_only()
                     .icon(IconName::ChevronUp)
-                    .tooltip("上移")
+                    .tooltip(tr("上移"))
                     .clicked()
                 {
                     ops.push(FieldOp::Up(idx));
@@ -523,7 +549,7 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
                     .small()
                     .icon_only()
                     .icon(IconName::ChevronDown)
-                    .tooltip("下移")
+                    .tooltip(tr("下移"))
                     .clicked()
                 {
                     ops.push(FieldOp::Down(idx));
@@ -534,7 +560,7 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
                     .small()
                     .icon_only()
                     .icon(IconName::Trash)
-                    .tooltip("删除字段")
+                    .tooltip(tr("删除字段"))
                     .clicked()
                 {
                     ops.push(FieldOp::Remove(idx));
@@ -543,7 +569,7 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
             // 行 2：值（布尔走开关）。
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.container(cpui::Style::row().w(90)).children(|ui| {
-                    ui.text("值").text_sm().muted();
+                    ui.text(tr("值")).text_sm().muted();
                 });
                 match fd.kind {
                     FieldKindSel::Boolean => {
@@ -552,7 +578,7 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
                             .changed();
                     }
                     FieldKindSel::Linked => {
-                        ui.text("值随链接目标自动填充")
+                        ui.text(tr("值随链接目标自动填充"))
                             .text_sm()
                             .muted()
                             .w_fill();
@@ -577,7 +603,7 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
             });
         });
     }
-    if ui.button("＋ 添加字段").outline().small().icon(IconName::Plus).clicked() {
+    if ui.button(tr("＋ 添加字段")).outline().small().icon(IconName::Plus).clicked() {
         ops.push(FieldOp::Add);
     }
     apply_field_ops(app, ops);
@@ -614,37 +640,37 @@ fn apply_field_ops(app: &mut KeyVaultApp, ops: Vec<FieldOp>) {
 pub fn render_meta_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut bool) {
     // 文件夹下拉（值 = 文件夹 ID；空串 = 无文件夹）。
     let mut folder_opts: Vec<(String, String)> =
-        vec![(String::new(), "无文件夹".to_owned())];
+        vec![(String::new(), tr("无文件夹").to_owned())];
     if let Some(vault) = app.vault.as_ref() {
         for f in &vault.folders {
             let depth = folder_depth(&vault.folders, &f.id, 0);
             folder_opts.push((f.id.clone(), format!("{}{}", "　".repeat(depth), f.name)));
         }
     }
-    super::modals::field(ui, "文件夹", |ui| {
+    super::modals::field(ui, tr("文件夹"), |ui| {
         ui.select(&mut app.edit_draft.folder, &folder_opts).w_fill().changed();
     });
     // 过期日期（YYYY-MM-DD 校验提示）。
     let expires_bad = !app.edit_draft.expires.trim().is_empty()
         && crate::edit::parse_expiry(&app.edit_draft.expires).is_none();
-    super::modals::field(ui, "过期日期", |ui| {
+    super::modals::field(ui, tr("过期日期"), |ui| {
         *submitted |= ui
             .text_input(&mut app.edit_draft.expires)
-            .placeholder("YYYY-MM-DD（留空不过期）")
+            .placeholder(tr("YYYY-MM-DD（留空不过期）"))
             .mono()
             .w_fill()
             .response()
             .submitted();
     });
     if expires_bad {
-        ui.alert("过期日期格式应为 YYYY-MM-DD（如 2030-12-31）。").warning();
+        ui.alert(tr("过期日期格式应为 YYYY-MM-DD（如 2030-12-31）。")).warning();
     }
     // reprompt 开关。
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.container(cpui::Style::row().w(96)).children(|ui| {
-            ui.text("主密码重验").text_sm().muted();
+            ui.text(tr("主密码重验")).text_sm().muted();
         });
-        ui.switch(&mut app.edit_draft.reprompt, "查看 / 复制密码与验证码前验证主密码")
+        ui.switch(&mut app.edit_draft.reprompt, tr("查看 / 复制密码与验证码前验证主密码"))
             .changed();
     });
 }
@@ -660,107 +686,9 @@ pub(crate) fn folder_depth(folders: &[keyvault_core::model::Folder], id: &str, g
     }
 }
 
-// ===== 标签建议芯片（P2-21）=====
-
-/// 未出现在当前输入中的建议标签（前缀优先，最多 8 个）。
-pub(crate) fn suggest_tags(input: &str, all_tags: &BTreeSet<String>) -> Vec<String> {
-    let used: Vec<String> = input
-        .split(',')
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let last = input
-        .rsplit(',')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
-    let mut prefixed: Vec<String> = Vec::new();
-    let mut rest: Vec<String> = Vec::new();
-    for tag in all_tags {
-        if used.contains(&tag.to_lowercase()) {
-            continue;
-        }
-        if last.is_empty() || tag.to_lowercase().starts_with(&last) {
-            prefixed.push(tag.clone());
-        } else {
-            rest.push(tag.clone());
-        }
-    }
-    let mut out = prefixed;
-    out.extend(rest);
-    out.truncate(8);
-    out
-}
-
-/// 标签输入下方的建议芯片条（点击追加到输入末尾）。
-pub fn render_tag_suggest(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let all_tags: BTreeSet<String> = app
-        .vault
-        .as_ref()
-        .map(|v| {
-            v.items
-                .iter()
-                .filter(|i| !i.deleted)
-                .flat_map(|i| i.tags.iter().cloned())
-                .collect::<BTreeSet<_>>()
-        })
-        .unwrap_or_default();
-    if all_tags.is_empty() {
-        return;
-    }
-    let input = app.edit_draft.tags.clone();
-    let suggestions = suggest_tags(&input, &all_tags);
-    if suggestions.is_empty() {
-        return;
-    }
-    let mut picked: Option<String> = None;
-    super::modals::label_row(ui, "常用标签", |ui| {
-        ui.flow().gap(6).children(|ui| {
-            for tag in &suggestions {
-                ui.key(("tag_suggest", tag.as_str()), |ui| {
-                    if ui
-                        .button(format!("+ {tag}"))
-                        .outline()
-                        .small()
-                        .tooltip("点击追加已有标签")
-                        .clicked()
-                    {
-                        picked = Some(tag.clone());
-                    }
-                });
-            }
-        });
-    });
-    if let Some(tag) = picked {
-        let draft = &mut app.edit_draft.tags;
-        let sep = if draft.trim_end().is_empty() { "" } else { ", " };
-        draft.push_str(sep);
-        draft.push_str(&tag);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 标签建议：去重已用、前缀优先、封顶 8。
-    #[test]
-    fn suggest_tags_filters_and_orders() {
-        let all: BTreeSet<String> = ["git", "github", "dev", "ops", "工作"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        // 空输入：全量（字典序）。
-        assert_eq!(suggest_tags("", &all).len(), 5);
-        // 已用标签不再建议；前缀优先。
-        let s = suggest_tags("git", &all);
-        assert_eq!(s.first().map(String::as_str), Some("github"));
-        assert!(!s.iter().any(|t| t == "git"), "已输入标签不应重复建议");
-        // 封顶 8。
-        let many: BTreeSet<String> = (0..20).map(|i| format!("tag{i:02}")).collect();
-        assert_eq!(suggest_tags("", &many).len(), 8);
-    }
 
     /// 字段行类型往返（Linked 目标 / Hidden 兼容位）。
     #[test]

@@ -41,6 +41,7 @@ fn test_vault() -> Vault {
     archived_at: None,
     password_history: Vec::new(),
     uri_match_modes: Default::default(),
+    custom_icon: None,
     };
     Vault {
         accounts: vec![account],
@@ -49,6 +50,7 @@ fn test_vault() -> Vault {
         sends: vec![],
         sync_state: Default::default(),
         passkeys: Vec::new(),
+        gen_history: Vec::new(),
     }
 }
 
@@ -255,6 +257,7 @@ fn relock_persists_modifications() {
     archived_at: None,
     password_history: Vec::new(),
     uri_match_modes: Default::default(),
+    custom_icon: None,
     });
 
     let file = open(&path).expect("打开失败");

@@ -17,6 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::app::KeyVaultApp;
 use crate::bus::{AppMsg, UiBus};
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
 
 const LOCAL_KEY: &str = "settings_crypto_local";
@@ -140,14 +141,14 @@ fn drain_outcomes(app: &mut KeyVaultApp, st: &mut CryptoState) {
                 if epoch != app.lock_epoch || app.locked { continue; }
                 match result {
                     Ok((mut vf, key)) if vf.path == app.vault_path => {
-                        let desc = format!("{} · {}", vf.cipher.display_name(), kdf_tier_name(&vf.kdf));
+                        let desc = format!("{} · {}", tr(vf.cipher.display_name()), tr(kdf_tier_name(&vf.kdf)));
                         vf.drop_ciphertext();
                         app.vault_file = Some(vf);
                         app.cached_master_key = Some(key);
-                        app.toast_ok("保险库已重新加密", desc);
+                        app.toast_ok(tr("保险库已重新加密"), desc);
                     }
                     Ok(_) => {}
-                    Err(e) => app.toast_err("重新加密失败", e),
+                    Err(e) => app.toast_err(tr("重新加密失败"), e),
                 }
             }
             CryptoOutcome::Keygen { tab, result: Ok(kp) } => {
@@ -156,33 +157,33 @@ fn drain_outcomes(app: &mut KeyVaultApp, st: &mut CryptoState) {
                     PqcTab::MlDsa87 => { st.mldsa.kp = Some(kp); st.mldsa.reveal_sk = false; }
                     PqcTab::MlKem1024 => { st.mlkem.kp = Some(kp); st.mlkem.reveal_sk = false; }
                 }
-                app.toast_ok("PQC 密钥对已生成", "私钥默认遮蔽，仅驻留当前会话内存");
+                app.toast_ok(tr("PQC 密钥对已生成"), tr("私钥默认遮蔽，仅驻留当前会话内存"));
             }
-            CryptoOutcome::Keygen { result: Err(e), .. } => app.toast_err("PQC 密钥生成失败", e),
+            CryptoOutcome::Keygen { result: Err(e), .. } => app.toast_err(tr("PQC 密钥生成失败"), e),
             CryptoOutcome::Signed { tab, result: Ok(sig) } => {
                 if tab == PqcTab::SlhDsa { st.slh.signature = sig; } else { st.mldsa.signature = sig; }
-                app.toast_ok("签名完成", "已生成 Base64 编码后量子签名");
+                app.toast_ok(tr("签名完成"), tr("已生成 Base64 编码后量子签名"));
             }
-            CryptoOutcome::Signed { result: Err(e), .. } => app.toast_err("PQC 签名失败", e),
+            CryptoOutcome::Signed { result: Err(e), .. } => app.toast_err(tr("PQC 签名失败"), e),
             CryptoOutcome::Verified { tab, result: Ok(ok) } => {
                 if tab == PqcTab::SlhDsa { st.slh.verify_ok = Some(ok); } else { st.mldsa.verify_ok = Some(ok); }
-                if ok { app.toast_ok("验签通过", "签名与公钥、原文一致"); }
-                else { app.toast_err("验签未通过", "签名或原文不匹配"); }
+                if ok { app.toast_ok(tr("验签通过"), tr("签名与公钥、原文一致")); }
+                else { app.toast_err(tr("验签未通过"), tr("签名或原文不匹配")); }
             }
-            CryptoOutcome::Verified { result: Err(e), .. } => app.toast_err("PQC 验签失败", e),
+            CryptoOutcome::Verified { result: Err(e), .. } => app.toast_err(tr("PQC 验签失败"), e),
             CryptoOutcome::Encapsulated(Ok((ct, ss))) => {
                 st.mlkem.encap_ct = ct;
                 st.mlkem.encap_ss = Some(ss);
                 st.mlkem.reveal_encap_ss = false;
-                app.toast_ok("封装完成", "共享密钥已默认遮蔽");
+                app.toast_ok(tr("封装完成"), tr("共享密钥已默认遮蔽"));
             }
-            CryptoOutcome::Encapsulated(Err(e)) => app.toast_err("ML-KEM 封装失败", e),
+            CryptoOutcome::Encapsulated(Err(e)) => app.toast_err(tr("ML-KEM 封装失败"), e),
             CryptoOutcome::Decapsulated(Ok(ss)) => {
                 st.mlkem.decap_ss = Some(ss);
                 st.mlkem.reveal_decap_ss = false;
-                app.toast_ok("解封装完成", "已恢复共享密钥（隐式拒绝语义）");
+                app.toast_ok(tr("解封装完成"), tr("已恢复共享密钥（隐式拒绝语义）"));
             }
-            CryptoOutcome::Decapsulated(Err(e)) => app.toast_err("ML-KEM 解封装失败", e),
+            CryptoOutcome::Decapsulated(Err(e)) => app.toast_err(tr("ML-KEM 解封装失败"), e),
         }
     }
 }
@@ -212,37 +213,37 @@ fn render_vault_crypto_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut Cry
     let mut want_rekey = false;
 
     ui.container(card).children(|ui| {
-        ui.heading("保险库加密算法与 KDF 档位（零椭圆曲线）");
+        ui.heading(tr("保险库加密算法与 KDF 档位（零椭圆曲线）"));
         if let Some((ver, c_name, tier, kdf)) = current {
-            row_field(ui, "当前算法", false, |ui| {
+            row_field(ui, tr("当前算法"), false, |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.badge(format!("KVLT v{ver}")).success();
-                    ui.text(c_name).text_sm().w_fill();
+                    ui.text(tr(c_name)).text_sm().w_fill();
                 });
             });
-            row_field(ui, "当前 Argon2id", false, |ui| {
-                ui.text(format!("{tier} · {} MiB / t={} / p={}", kdf.m_kib / 1024, kdf.t_cost, kdf.p_cost)).text_sm().mono().muted();
+            row_field(ui, tr("当前 Argon2id"), false, |ui| {
+                ui.text(format!("{} · {} MiB / t={} / p={}", tr(tier), kdf.m_kib / 1024, kdf.t_cost, kdf.p_cost)).text_sm().mono().muted();
             });
         } else {
-            row_field(ui, "当前保险库", false, |ui| { ui.badge("未打开本地保险库文件").tone(Tone::Neutral); });
+            row_field(ui, tr("当前保险库"), false, |ui| { ui.badge(tr("未打开本地保险库文件")).tone(Tone::Neutral); });
         }
         let cipher_opts = [
-            ("xchacha20".to_owned(), VaultCipher::XChaCha20Poly1305.display_name()),
-            ("aes256gcm".to_owned(), VaultCipher::Aes256Gcm.display_name()),
+            ("xchacha20".to_owned(), tr(VaultCipher::XChaCha20Poly1305.display_name())),
+            ("aes256gcm".to_owned(), tr(VaultCipher::Aes256Gcm.display_name())),
         ];
-        row_field(ui, "目标加密算法", false, |ui| { ui.select(&mut st.cipher_id, &cipher_opts).w_fill(); });
+        row_field(ui, tr("目标加密算法"), false, |ui| { ui.select(&mut st.cipher_id, &cipher_opts).w_fill(); });
         let kdf_opts = [
-            ("standard".to_owned(), "标准 64 MiB（t=3, p=4）"),
-            ("strong".to_owned(), "增强 128 MiB（t=4, p=4）"),
-            ("paranoid".to_owned(), "偏执 256 MiB（t=4, p=4）"),
+            ("standard".to_owned(), tr("标准 64 MiB（t=3, p=4）")),
+            ("strong".to_owned(), tr("增强 128 MiB（t=4, p=4）")),
+            ("paranoid".to_owned(), tr("偏执 256 MiB（t=4, p=4）")),
         ];
-        row_field(ui, "目标 KDF 档位", false, |ui| { ui.select(&mut st.kdf_tier, &kdf_opts).w_fill(); });
-        row_field(ui, "确认当前主密码", false, |ui| {
+        row_field(ui, tr("目标 KDF 档位"), false, |ui| { ui.select(&mut st.kdf_tier, &kdf_opts).w_fill(); });
+        row_field(ui, tr("确认当前主密码"), false, |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 let submitted = ui.text_input(&mut st.rekey_pw).password().revealable()
-                    .placeholder("输入当前主密码以确认重新加密").w_fill().response().submitted();
+                    .placeholder(tr("输入当前主密码以确认重新加密")).w_fill().response().submitted();
                 let disabled = st.busy || !has_vault || st.rekey_pw.is_empty();
-                if ui.button("重新加密当前保险库").primary().small().icon(IconName::ShieldCheck).disabled(disabled).clicked()
+                if ui.button(tr("重新加密当前保险库")).primary().small().icon(IconName::ShieldCheck).disabled(disabled).clicked()
                     || (submitted && !disabled)
                 {
                     want_rekey = true;
@@ -250,9 +251,9 @@ fn render_vault_crypto_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut Cry
             });
         });
         if st.busy {
-            ui.row().gap(8).items_center().children(|ui| { ui.spinner(); ui.text("后台密码运算中…").text_sm().muted(); });
+            ui.row().gap(8).items_center().children(|ui| { ui.spinner(); ui.text(tr("后台密码运算中…")).text_sm().muted(); });
         }
-        ui.text(".kvlt 从一开始就不使用椭圆曲线；浏览器桥接（X25519）与 Passkeys/Bitwarden（ES256/EdDSA）受外部协议强制约束，无法单方面替换。")
+        ui.text(tr(".kvlt 从一开始就不使用椭圆曲线；浏览器桥接（X25519）与 Passkeys/Bitwarden（ES256/EdDSA）受外部协议强制约束，无法单方面替换。"))
             .text_sm().muted();
     });
 
@@ -273,14 +274,14 @@ fn render_pqc_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut CryptoState)
     let card = card_style(&t);
     let (bus, lock_gen, busy) = (app.bus.clone(), LOCK_GEN.load(Ordering::Acquire), st.busy);
     ui.container(card).children(|ui| {
-        ui.heading("抗量子密码工具（FIPS 203 / 204 / 205 · 纯 Rust）");
+        ui.heading(tr("抗量子密码工具（FIPS 203 / 204 / 205 · 纯 Rust）"));
         ui.segmented(&mut st.tab).children(|g| {
-            g.item(PqcTab::SlhDsa, "SLH-DSA（纯哈希最保守）");
-            g.item(PqcTab::MlDsa87, "ML-DSA-87（CNSA 2.0 签名）");
-            g.item(PqcTab::MlKem1024, "ML-KEM-1024（密钥封装）");
+            g.item(PqcTab::SlhDsa, tr("SLH-DSA（纯哈希最保守）"));
+            g.item(PqcTab::MlDsa87, tr("ML-DSA-87（CNSA 2.0 签名）"));
+            g.item(PqcTab::MlKem1024, tr("ML-KEM-1024（密钥封装）"));
         });
         if busy {
-            ui.row().gap(8).items_center().children(|ui| { ui.spinner(); ui.text("后台运算中…").text_sm().muted(); });
+            ui.row().gap(8).items_center().children(|ui| { ui.spinner(); ui.text(tr("后台运算中…")).text_sm().muted(); });
         }
         match st.tab {
             PqcTab::SlhDsa => render_sign_tab(app, ui, &mut st.slh, PqcTab::SlhDsa, busy, &mut st.busy, bus, lock_gen),
@@ -299,7 +300,7 @@ fn render_sign_tab(
     let label = if is_slh { "SLH-DSA-SHAKE-128f" } else { "ML-DSA-87" };
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text(label).text_sm().muted().w_fill();
-        if ui.button("生成密钥对").primary().small().icon(IconName::Plus).disabled(busy).clicked() {
+        if ui.button(tr("生成密钥对")).primary().small().icon(IconName::Plus).disabled(busy).clicked() {
             *set_busy = true;
             spawn_job(bus.clone(), lock_gen, move || CryptoOutcome::Keygen {
                 tab, result: (if is_slh { pqc::slh_dsa_keygen() } else { pqc::ml_dsa_87_keygen() }).map_err(|e| e.to_string()),
@@ -310,21 +311,21 @@ fn render_sign_tab(
         s.verify_pk = kp.public_key_b64.clone();
         *s.sign_sk = kp.secret_key_b64.as_str().to_owned();
     }
-    row_field(ui, "签名私钥 (Base64)", true, |ui| { ui.textarea(&mut s.sign_sk).h(60).w_fill().mono(); });
-    row_field(ui, "待签消息", true, |ui| { ui.textarea(&mut s.sign_msg).h(52).w_fill().mono(); });
-    if ui.button("签名").primary().small().icon(IconName::Edit).disabled(busy || s.sign_sk.trim().is_empty()).clicked() {
+    row_field(ui, tr("签名私钥 (Base64)"), true, |ui| { ui.textarea(&mut s.sign_sk).h(60).w_fill().mono(); });
+    row_field(ui, tr("待签消息"), true, |ui| { ui.textarea(&mut s.sign_msg).h(52).w_fill().mono(); });
+    if ui.button(tr("签名")).primary().small().icon(IconName::Edit).disabled(busy || s.sign_sk.trim().is_empty()).clicked() {
         let (sk, msg) = (Zeroizing::new(s.sign_sk.trim().to_owned()), s.sign_msg.as_bytes().to_vec());
         *set_busy = true;
         spawn_job(bus.clone(), lock_gen, move || CryptoOutcome::Signed {
             tab, result: (if is_slh { pqc::slh_dsa_sign(&sk, &msg) } else { pqc::ml_dsa_87_sign(&sk, &msg) }).map_err(|e| e.to_string()),
         });
     }
-    if !s.signature.is_empty() { copy_output(app, ui, "签名结果", &s.signature, "PQC 签名"); }
-    row_field(ui, "验签公钥 (Base64)", true, |ui| { ui.textarea(&mut s.verify_pk).h(52).w_fill().mono(); });
-    row_field(ui, "原文", true, |ui| { ui.textarea(&mut s.verify_msg).h(52).w_fill().mono(); });
-    row_field(ui, "签名 (Base64)", true, |ui| { ui.textarea(&mut s.verify_sig).h(60).w_fill().mono(); });
+    if !s.signature.is_empty() { copy_output(app, ui, tr("签名结果"), &s.signature, tr("PQC 签名")); }
+    row_field(ui, tr("验签公钥 (Base64)"), true, |ui| { ui.textarea(&mut s.verify_pk).h(52).w_fill().mono(); });
+    row_field(ui, tr("原文"), true, |ui| { ui.textarea(&mut s.verify_msg).h(52).w_fill().mono(); });
+    row_field(ui, tr("签名 (Base64)"), true, |ui| { ui.textarea(&mut s.verify_sig).h(60).w_fill().mono(); });
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        if ui.button("验证签名").primary().small().icon(IconName::ShieldCheck)
+        if ui.button(tr("验证签名")).primary().small().icon(IconName::ShieldCheck)
             .disabled(busy || s.verify_pk.trim().is_empty() || s.verify_sig.trim().is_empty()).clicked()
         {
             let (pk, sig, msg) = (s.verify_pk.trim().to_owned(), s.verify_sig.trim().to_owned(), s.verify_msg.as_bytes().to_vec());
@@ -334,9 +335,9 @@ fn render_sign_tab(
             });
         }
         match s.verify_ok {
-            Some(true) => { ui.badge("验签通过").success(); }
-            Some(false) => { ui.badge("验签失败").danger(); }
-            None => { ui.badge("尚未验证").tone(Tone::Neutral); }
+            Some(true) => { ui.badge(tr("验签通过")).success(); }
+            Some(false) => { ui.badge(tr("验签失败")).danger(); }
+            None => { ui.badge(tr("尚未验证")).tone(Tone::Neutral); }
         }
     });
 }
@@ -346,8 +347,8 @@ fn render_kem_tab(
     busy: bool, set_busy: &mut bool, bus: Option<UiBus>, lock_gen: u64,
 ) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text("ML-KEM-1024（FIPS 203 · 隐式拒绝）").text_sm().muted().w_fill();
-        if ui.button("生成密钥对").primary().small().icon(IconName::Plus).disabled(busy).clicked() {
+        ui.text(tr("ML-KEM-1024（FIPS 203 · 隐式拒绝）")).text_sm().muted().w_fill();
+        if ui.button(tr("生成密钥对")).primary().small().icon(IconName::Plus).disabled(busy).clicked() {
             *set_busy = true;
             spawn_job(bus.clone(), lock_gen, || CryptoOutcome::Keygen { tab: PqcTab::MlKem1024, result: pqc::ml_kem_1024_keygen().map_err(|e| e.to_string()) });
         }
@@ -356,50 +357,55 @@ fn render_kem_tab(
         k.encap_pk = kp.public_key_b64.clone();
         *k.decap_sk = kp.secret_key_b64.as_str().to_owned();
     }
-    row_field(ui, "封装公钥 (Base64)", true, |ui| { ui.textarea(&mut k.encap_pk).h(52).w_fill().mono(); });
-    if ui.button("封装生成共享密钥").primary().small().icon(IconName::Lock).disabled(busy || k.encap_pk.trim().is_empty()).clicked() {
+    row_field(ui, tr("封装公钥 (Base64)"), true, |ui| { ui.textarea(&mut k.encap_pk).h(52).w_fill().mono(); });
+    if ui.button(tr("封装生成共享密钥")).primary().small().icon(IconName::Lock).disabled(busy || k.encap_pk.trim().is_empty()).clicked() {
         let pk = k.encap_pk.trim().to_owned();
         *set_busy = true;
         spawn_job(bus.clone(), lock_gen, move || CryptoOutcome::Encapsulated(pqc::ml_kem_1024_encapsulate(&pk).map_err(|e| e.to_string())));
     }
-    if !k.encap_ct.is_empty() { copy_output(app, ui, "密文 (CT)", &k.encap_ct, "ML-KEM 密文"); }
-    if let Some(ss) = k.encap_ss.as_ref() { secret_output(app, ui, "封装共享密钥", ss.as_str(), &mut k.reveal_encap_ss, "ML-KEM 共享密钥"); }
-    row_field(ui, "解封装私钥种子", true, |ui| { ui.textarea(&mut k.decap_sk).h(52).w_fill().mono(); });
-    row_field(ui, "密文 (Base64)", true, |ui| { ui.textarea(&mut k.decap_ct).h(52).w_fill().mono(); });
-    if ui.button("解封装恢复共享密钥").primary().small().icon(IconName::Key)
+    if !k.encap_ct.is_empty() { copy_output(app, ui, tr("密文 (CT)"), &k.encap_ct, tr("ML-KEM 密文")); }
+    if let Some(ss) = k.encap_ss.as_ref() { secret_output(app, ui, tr("封装共享密钥"), ss.as_str(), &mut k.reveal_encap_ss, tr("ML-KEM 共享密钥")); }
+    row_field(ui, tr("解封装私钥种子"), true, |ui| { ui.textarea(&mut k.decap_sk).h(52).w_fill().mono(); });
+    row_field(ui, tr("密文 (Base64)"), true, |ui| { ui.textarea(&mut k.decap_ct).h(52).w_fill().mono(); });
+    if ui.button(tr("解封装恢复共享密钥")).primary().small().icon(IconName::Key)
         .disabled(busy || k.decap_sk.trim().is_empty() || k.decap_ct.trim().is_empty()).clicked()
     {
         let (dk, ct) = (Zeroizing::new(k.decap_sk.trim().to_owned()), k.decap_ct.trim().to_owned());
         *set_busy = true;
         spawn_job(bus, lock_gen, move || CryptoOutcome::Decapsulated(pqc::ml_kem_1024_decapsulate(&dk, &ct).map_err(|e| e.to_string())));
     }
-    if let Some(ss) = k.decap_ss.as_ref() { secret_output(app, ui, "解封装共享密钥", ss.as_str(), &mut k.reveal_decap_ss, "ML-KEM 共享密钥"); }
+    if let Some(ss) = k.decap_ss.as_ref() { secret_output(app, ui, tr("解封装共享密钥"), ss.as_str(), &mut k.reveal_decap_ss, tr("ML-KEM 共享密钥")); }
 }
 
 fn render_keypair(app: &mut KeyVaultApp, ui: &mut Ui<'_>, kp: Option<&PqcKeyPair>, reveal_sk: &mut bool, label: &str) -> bool {
     let Some(kp) = kp else { return false; };
     let mut do_fill = false;
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text("公钥指纹").text_sm().muted().w(LABEL_W);
+        ui.text(tr("公钥指纹")).text_sm().muted().w(LABEL_W);
         ui.text(&kp.fingerprint).text_sm().mono().truncate().w_fill();
-        if ui.button("复制指纹").ghost().small().icon(IconName::Copy).clicked() { app.copy_secret(&kp.fingerprint, label); }
-        if ui.button("填入下方").outline().small().clicked() { do_fill = true; }
+        if ui.button(tr("复制指纹")).ghost().small().icon(IconName::Copy).clicked() { app.copy_secret(&kp.fingerprint, label); }
+        if ui.button(tr("填入下方")).outline().small().clicked() { do_fill = true; }
     });
-    copy_output(app, ui, "公钥 (Base64)", &kp.public_key_b64, label);
-    secret_output(app, ui, "私钥 / 种子", kp.secret_key_b64.as_str(), reveal_sk, label);
+    copy_output(app, ui, tr("公钥 (Base64)"), &kp.public_key_b64, label);
+    secret_output(app, ui, tr("私钥 / 种子"), kp.secret_key_b64.as_str(), reveal_sk, label);
     do_fill
 }
 
 fn copy_output(app: &mut KeyVaultApp, ui: &mut Ui<'_>, title: &str, text: &str, copy_label: &str) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text(format!("{title}（{} 字节）", text.len())).text_sm().muted().w_fill();
-        if ui.button("复制").ghost().small().icon(IconName::Copy).clicked() {
-            if crate::platform::copy_text(text) { app.toast_ok("已复制", copy_label); }
-            else { app.toast_err("复制失败", "剪贴板不可用"); }
+        ui.text(if is_en() { format!("{title} ({} bytes)", text.len()) } else { format!("{title}（{} 字节）", text.len()) }).text_sm().muted().w_fill();
+        if ui.button(tr("复制")).ghost().small().icon(IconName::Copy).clicked() {
+            if crate::platform::copy_text(text) { app.toast_ok(tr("已复制"), copy_label); }
+            else { app.toast_err(tr("复制失败"), tr("剪贴板不可用")); }
         }
     });
     let shown = if text.chars().count() > PREVIEW_MAX_CHARS {
-        format!("{}…（已截断，共 {} 字符，请点击复制）", text.chars().take(PREVIEW_MAX_CHARS).collect::<String>(), text.len())
+        let head = text.chars().take(PREVIEW_MAX_CHARS).collect::<String>();
+        if is_en() {
+            format!("{head}… (truncated, {} chars total; click Copy)", text.len())
+        } else {
+            format!("{head}…（已截断，共 {} 字符，请点击复制）", text.len())
+        }
     } else { text.to_owned() };
     mono_box(ui, &shown);
 }
@@ -407,10 +413,10 @@ fn copy_output(app: &mut KeyVaultApp, ui: &mut Ui<'_>, title: &str, text: &str, 
 fn secret_output(app: &mut KeyVaultApp, ui: &mut Ui<'_>, title: &str, secret: &str, reveal: &mut bool, label: &str) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text(title).text_sm().muted().w(LABEL_W);
-        ui.text(if *reveal { "明文显示中" } else { "已遮蔽" }).text_sm().muted().w_fill();
+        ui.text(tr(if *reveal { "明文显示中" } else { "已遮蔽" })).text_sm().muted().w_fill();
         if ui.button("").ghost().small().icon_only().icon(if *reveal { IconName::EyeOff } else { IconName::Eye })
-            .tooltip(if *reveal { "隐藏" } else { "显示" }).clicked() { *reveal = !*reveal; }
-        if ui.button("复制").ghost().small().icon(IconName::Copy).clicked() { app.copy_secret(secret, label); }
+            .tooltip(tr(if *reveal { "隐藏" } else { "显示" })).clicked() { *reveal = !*reveal; }
+        if ui.button(tr("复制")).ghost().small().icon(IconName::Copy).clicked() { app.copy_secret(secret, label); }
     });
     if *reveal { mono_box(ui, secret); }
 }

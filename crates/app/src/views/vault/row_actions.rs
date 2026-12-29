@@ -7,6 +7,7 @@ use chrono::Utc;
 use cpui::Ui;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::views::modals_reprompt::{guard, PendingSecret};
 
 /// 表格行延迟动作（在 `.show()` 闭包外统一派发）。
@@ -37,18 +38,23 @@ pub(crate) fn open_duplicate(app: &mut KeyVaultApp, item_id: &str) {
     app.open_edit(Some(item_id));
     app.edit_draft.editing_id = None;
     let trimmed = app.edit_draft.name.trim_end();
-    let base = trimmed.strip_suffix(" (副本)").unwrap_or(trimmed).to_owned();
+    let suffix = if is_en() { " (copy)" } else { " (副本)" };
+    let base = trimmed
+        .strip_suffix(" (副本)")
+        .or_else(|| trimmed.strip_suffix(" (copy)"))
+        .unwrap_or(trimmed)
+        .to_owned();
     app.edit_draft.name = if base.is_empty() {
-        "副本".to_owned()
+        tr("副本").to_owned()
     } else {
-        format!("{base} (副本)")
+        format!("{base}{suffix}")
     };
     app.edit_draft.password_confirm = app.edit_draft.password.clone();
     if has_attachments {
         app.push_toast(
             crate::toast_state::ToastTone::Info,
-            "已复制为新草稿",
-            "原条目附件未自动复制，保存后可按需重新添加",
+            tr("已复制为新草稿"),
+            tr("原条目附件未自动复制，保存后可按需重新添加"),
         );
     }
 }
@@ -58,7 +64,7 @@ pub(super) fn toggle_favorite_and_save(app: &mut KeyVaultApp, id: &str) {
     if apply_toggle_favorite(app, id)
         && let Err(e) = app.save_vault()
     {
-        app.toast_err("保存失败", e.to_string());
+        app.toast_err(tr("保存失败"), e.to_string());
     }
 }
 
@@ -66,9 +72,10 @@ pub(super) fn toggle_favorite_and_save(app: &mut KeyVaultApp, id: &str) {
 pub(super) fn restore_and_save(app: &mut KeyVaultApp, id: &str) {
     if apply_restore(app, id) {
         if let Err(e) = app.save_vault() {
-            app.toast_err("保存失败", e.to_string());
+            app.toast_err(tr("保存失败"), e.to_string());
         } else {
-            app.toast_ok("已恢复", "条目已移回密码库");
+            crate::views::accounts_sync::queue_remote_restore(app, &[id.to_owned()]);
+            app.toast_ok(tr("已恢复"), tr("条目已移回密码库"));
         }
         app.refresh_watchtower();
     }
@@ -99,7 +106,7 @@ pub(super) fn dispatch(
                 .map(|it| it.username.clone())
                 .unwrap_or_default();
             if !username.is_empty() {
-                app.copy_secret(&username, "用户名");
+                app.copy_secret(&username, tr("用户名"));
             }
         }
         RowAction::CopyPassword { id, reprompt } => {
@@ -108,7 +115,7 @@ pub(super) fn dispatch(
                     .item(Some(id.as_str()))
                     .map(|it| it.password.as_str().to_owned());
                 if let Some(pw) = pw {
-                    app.copy_secret(&pw, "密码");
+                    app.copy_secret(&pw, tr("密码"));
                 }
             }
         }

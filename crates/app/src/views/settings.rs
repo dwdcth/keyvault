@@ -15,6 +15,7 @@ use cpui::{Color, FileDialog, IconName, Style, Tone, Ui};
 use keyvault_core::config::ThemeMode;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::platform;
 use crate::theme::{ACCENT_PRESETS, card_style};
 
@@ -131,12 +132,22 @@ fn poll_file_dialogs(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let exported = app.vault.as_ref().map(keyvault_core::export::export_json);
         match exported {
             Some(Ok(text)) => match std::fs::write(p, text) {
-                Ok(()) => app.toast_ok("已导出", format!("JSON 已写入 {}", p.display())),
-                Err(e) => app.toast_err("导出失败", e.to_string()),
+                Ok(()) => app.toast_ok(tr("已导出"), if is_en() { format!("JSON written to {}", p.display()) } else { format!("JSON 已写入 {}", p.display()) }),
+                Err(e) => app.toast_err(tr("导出失败"), e.to_string()),
             },
-            Some(Err(e)) => app.toast_err("导出失败", e.to_string()),
-            None => app.toast_err("导出失败", "保险库未解锁"),
+            Some(Err(e)) => app.toast_err(tr("导出失败"), e.to_string()),
+            None => app.toast_err(tr("导出失败"), tr("保险库未解锁")),
         }
+    }
+}
+
+/// 规范化界面字体族配置值（未知值回退 `"system"`）。
+fn normalize_font_family(family: &str) -> &'static str {
+    match family {
+        "sans" => "sans",
+        "serif" => "serif",
+        "mono" => "mono",
+        _ => "system",
     }
 }
 
@@ -167,11 +178,11 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ThemeMode::Dark => "dark".to_owned(),
         };
         let options = [
-            ("system".to_owned(), "跟随系统"),
-            ("light".to_owned(), "浅色"),
-            ("dark".to_owned(), "深色"),
+            ("system".to_owned(), tr("跟随系统")),
+            ("light".to_owned(), tr("浅色")),
+            ("dark".to_owned(), tr("深色")),
         ];
-        form_row(ui, "主题", |ui| {
+        form_row(ui, tr("主题"), |ui| {
             if ui.select(&mut theme_val, &options).w(160).changed() {
                 app.set_theme = match theme_val.as_str() {
                     "light" => ThemeMode::Light,
@@ -186,7 +197,7 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut picked: Option<u32> = None;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.container(Style::row().w(156).items_center()).children(|ui| {
-                ui.text("强调色").text_sm().muted();
+                ui.text(tr("强调色")).text_sm().muted();
             });
             ui.flow().gap(8).children(|ui| {
                 for preset in ACCENT_PRESETS {
@@ -222,21 +233,21 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 紧凑模式。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.container(Style::row().w(156).items_center()).children(|ui| {
-                ui.text("密度").text_sm().muted();
+                ui.text(tr("密度")).text_sm().muted();
             });
-            ui.switch(&mut app.set_compact, "紧凑模式（更小的间距与行高）").changed();
+            ui.switch(&mut app.set_compact, tr("紧凑模式（更小的间距与行高）")).changed();
         });
 
         // AMOLED 纯黑（立即生效并持久化；仅深色模式生效）。
-        form_row(ui, "AMOLED 纯黑", |ui| {
+        form_row(ui, tr("AMOLED 纯黑"), |ui| {
             ui.column().w_fill().gap(2).children(|ui| {
                 if ui
-                    .switch(&mut app.cfg.display.amoled, "启用纯黑背景")
+                    .switch(&mut app.cfg.display.amoled, tr("启用纯黑背景"))
                     .changed()
                 {
                     app.save_cfg();
                 }
-                ui.text("仅在深色模式下生效（背景切换为 #000000），浅色模式不受影响")
+                ui.text(tr("仅在深色模式下生效（背景切换为 #000000），浅色模式不受影响"))
                     .text_sm()
                     .muted();
             });
@@ -246,7 +257,7 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let cur_zoom = keyvault_core::config::clamp_zoom_pct(app.cfg.display.ui_zoom_pct);
         let mut zoom_val = cur_zoom.to_string();
         let zoom_opts = zoom_pct_options(cur_zoom);
-        form_row(ui, "界面缩放", |ui| {
+        form_row(ui, tr("界面缩放"), |ui| {
             if ui.select(&mut zoom_val, &zoom_opts).w(160).changed()
                 && let Ok(pct) = zoom_val.parse::<u16>()
             {
@@ -259,7 +270,7 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let cur_text = keyvault_core::config::clamp_zoom_pct(app.cfg.display.text_scale_pct);
         let mut text_val = cur_text.to_string();
         let text_opts = zoom_pct_options(cur_text);
-        form_row(ui, "字号缩放", |ui| {
+        form_row(ui, tr("字号缩放"), |ui| {
             if ui.select(&mut text_val, &text_opts).w(160).changed()
                 && let Ok(pct) = text_val.parse::<u16>()
             {
@@ -268,33 +279,53 @@ fn render_appearance(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
+        // 界面字体（立即生效并持久化）。
+        let mut font_val = normalize_font_family(&app.cfg.display.font_family).to_owned();
+        let font_opts = [
+            ("system".to_owned(), tr("系统默认")),
+            ("sans".to_owned(), tr("无衬线")),
+            ("serif".to_owned(), tr("衬线")),
+            ("mono".to_owned(), tr("等宽")),
+        ];
+        form_row(ui, tr("界面字体"), |ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                if ui.select(&mut font_val, &font_opts).w(160).changed() {
+                    app.cfg.display.font_family = normalize_font_family(&font_val).to_owned();
+                    app.save_cfg();
+                }
+                ui.text(tr("按跨平台回退列表切换界面字体；缺少对应字体时自动回退至系统默认"))
+                    .text_sm()
+                    .muted();
+            });
+        });
+
         // 网站图标隐私开关 + 清空缓存按钮（立即生效并持久化）。
         let mut clear_favicons = false;
-        form_row(ui, "网站图标", |ui| {
+        form_row(ui, tr("网站图标"), |ui| {
             ui.column().w_fill().gap(4).children(|ui| {
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     if ui
                         .switch(
                             &mut app.cfg.display.favicon_enabled,
-                            "联网拉取网站图标（Favicon）",
+                            tr("联网拉取网站图标（Favicon）"),
                         )
                         .changed()
                     {
                         crate::favicons::set_enabled(app.cfg.display.favicon_enabled);
                         app.save_cfg();
                     }
-                    if ui.button("清空图标缓存").outline().small().clicked() {
+                    if ui.button(tr("清空图标缓存")).outline().small().clicked() {
                         clear_favicons = true;
                     }
                 });
-                ui.text("开启后将向保存的网址域名直连请求图标（仅 HTTPS、拒绝内网/IP），关闭时不产生任何网络或磁盘访问")
+                ui.text(tr("开启后将向保存的网址域名直连请求图标（仅 HTTPS、拒绝内网/IP），关闭时不产生任何网络或磁盘访问"))
                     .text_sm()
                     .muted();
             });
         });
         if clear_favicons {
             crate::favicons::clear_cache();
-            app.toast_ok("已清空图标缓存", "本地 Favicon 缓存已清除");
+            app.toast_ok(tr("已清空图标缓存"), tr("本地 Favicon 缓存已清除"));
         }
     });
 }
@@ -313,12 +344,12 @@ fn auto_lock_options(cur: u32, lock_on_close: bool) -> Vec<(String, String)> {
         (60, "60 分钟"),
     ]
     .iter()
-    .map(|(v, l)| (v.to_string(), (*l).to_owned()))
+    .map(|(v, l)| (v.to_string(), tr(l).to_owned()))
     .collect();
     if !lock_on_close && !matches!(cur, 0 | 5 | 10 | 15 | 30 | 60) {
-        opts.push((cur.to_string(), format!("{cur} 分钟")));
+        opts.push((cur.to_string(), if is_en() { format!("{cur} min") } else { format!("{cur} 分钟") }));
     }
-    opts.push(("close".to_owned(), "关闭窗口时".to_owned()));
+    opts.push(("close".to_owned(), tr("关闭窗口时").to_owned()));
     opts
 }
 
@@ -362,7 +393,7 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             app.set_auto_lock.to_string()
         };
         let lock_opts = auto_lock_options(app.set_auto_lock, lock_on_close);
-        form_row(ui, "自动锁定", |ui| {
+        form_row(ui, tr("自动锁定"), |ui| {
             if ui.select(&mut lock_val, &lock_opts).w(160).changed() {
                 apply_auto_lock_choice(app, &lock_val);
             }
@@ -370,13 +401,15 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 剪贴板清空秒数（0 = 不清空）。
         let mut clip_secs = app.set_clip_clear;
-        form_row(ui, "剪贴板清空", |ui| {
+        form_row(ui, tr("剪贴板清空"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
                 if ui.slider(&mut clip_secs, 0..=120).w(220).changed() {
                     app.set_clip_clear = clip_secs;
                 }
                 ui.text(if clip_secs == 0 {
-                    "不清空".to_owned()
+                    tr("不清空").to_owned()
+                } else if is_en() {
+                    format!("{clip_secs} s")
                 } else {
                     format!("{clip_secs} 秒")
                 })
@@ -388,12 +421,12 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 关闭窗口时驻留托盘。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.container(Style::row().w(156).items_center()).children(|ui| {
-                ui.text("窗口关闭").text_sm().muted();
+                ui.text(tr("窗口关闭")).text_sm().muted();
             });
-            ui.switch(&mut app.set_close_tray, "关闭窗口时驻留托盘").changed();
+            ui.switch(&mut app.set_close_tray, tr("关闭窗口时驻留托盘")).changed();
         });
 
-        ui.text("关闭主窗驻留托盘时自动销毁渲染器与字体缓存、清空 UI 缓存并向系统归还堆内存；「自动锁定」选「关闭窗口时」则同时清空明文。其余设置点击页头「保存设置」写入 config.toml。")
+        ui.text(tr("关闭主窗驻留托盘时自动销毁渲染器与字体缓存、清空 UI 缓存并向系统归还堆内存；「自动锁定」选「关闭窗口时」则同时清空明文。其余设置点击页头「保存设置」写入 config.toml。"))
             .text_sm()
             .muted();
     });
@@ -402,11 +435,11 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 /// 热键行的注册 / 解析状态徽章。
 fn hotkey_badge(ui: &mut Ui<'_>, draft: &str, registered: bool) {
     if !draft.is_empty() && platform::parse_shortcut(draft).is_none() {
-        ui.badge("无法解析").danger();
+        ui.badge(tr("无法解析")).danger();
     } else if registered {
-        ui.badge("已注册").success();
+        ui.badge(tr("已注册")).success();
     } else {
-        ui.badge("未注册").warning();
+        ui.badge(tr("未注册")).warning();
     }
 }
 
@@ -417,7 +450,7 @@ fn render_hotkeys(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         ui.heading(crate::i18n::tr("全局热键"));
 
-        form_row(ui, "唤出主窗", |ui| {
+        form_row(ui, tr("唤出主窗"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut app.set_hotkey_show)
                     .placeholder("ctrl-alt-k")
@@ -431,7 +464,7 @@ fn render_hotkeys(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
 
-        form_row(ui, "快速搜索", |ui| {
+        form_row(ui, tr("快速搜索"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut app.set_hotkey_search)
                     .placeholder("ctrl-alt-f")
@@ -445,7 +478,7 @@ fn render_hotkeys(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
 
-        ui.text("格式如 ctrl-alt-k；保存设置后重新注册。红色「无法解析」= 格式不合法（需 mod-key 形式，如 ctrl-alt-k / shift-f2）。")
+        ui.text(tr("格式如 ctrl-alt-k；保存设置后重新注册。红色「无法解析」= 格式不合法（需 mod-key 形式，如 ctrl-alt-k / shift-f2）。"))
             .text_sm()
             .muted();
     });
@@ -465,17 +498,17 @@ fn render_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.row().w(156).gap(6).items_center().children(|ui| {
                 ui.text("git-ssh").text_sm().muted();
                 if app.set_git_ok {
-                    ui.badge("已识别").tone(Tone::Success);
+                    ui.badge(tr("已识别")).tone(Tone::Success);
                 } else {
-                    ui.badge("未找到").tone(Tone::Warning);
+                    ui.badge(tr("未找到")).tone(Tone::Warning);
                 }
             });
-            ui.text_input(&mut app.set_git_path).placeholder("留空自动探测").w_fill();
-            if ui.button("浏览").outline().small().clicked() {
+            ui.text_input(&mut app.set_git_path).placeholder(tr("留空自动探测")).w_fill();
+            if ui.button(tr("浏览")).outline().small().clicked() {
                 open_git_picker = true;
             }
             // 恢复自动探测：清空守卫，让下一轮探测重新回填。
-            if ui.button("恢复自动探测").ghost().small().clicked() {
+            if ui.button(tr("恢复自动探测")).ghost().small().clicked() {
                 app.set_git_autofilled = false;
                 app.set_git_path.clear();
             }
@@ -484,26 +517,26 @@ fn render_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 浏览器路径行。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.row().w(156).gap(6).items_center().children(|ui| {
-                ui.text("浏览器").text_sm().muted();
+                ui.text(tr("浏览器")).text_sm().muted();
                 if app.set_browser_ok {
-                    ui.badge("已识别").tone(Tone::Success);
+                    ui.badge(tr("已识别")).tone(Tone::Success);
                 } else {
-                    ui.badge("未找到").tone(Tone::Warning);
+                    ui.badge(tr("未找到")).tone(Tone::Warning);
                 }
             });
             ui.text_input(&mut app.set_browser_path)
-                .placeholder("留空自动探测（xdg-open）")
+                .placeholder(tr("留空自动探测（xdg-open）"))
                 .w_fill();
-            if ui.button("浏览").outline().small().clicked() {
+            if ui.button(tr("浏览")).outline().small().clicked() {
                 open_browser_picker = true;
             }
-            if ui.button("恢复自动探测").ghost().small().clicked() {
+            if ui.button(tr("恢复自动探测")).ghost().small().clicked() {
                 app.set_browser_autofilled = false;
                 app.set_browser_path.clear();
             }
         });
 
-        ui.text("工具路径保存后生效；「浏览」选择本机可执行文件。")
+        ui.text(tr("工具路径保存后生效；「浏览」选择本机可执行文件。"))
             .text_sm()
             .muted();
     });
@@ -512,13 +545,13 @@ fn render_tools(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if open_git_picker {
         ui.show_file_dialog(
             "pick_git_tool",
-            FileDialog::open_file().title("选择 git-ssh 可执行文件"),
+            FileDialog::open_file().title(tr("选择 git-ssh 可执行文件")),
         );
     }
     if open_browser_picker {
         ui.show_file_dialog(
             "pick_browser_path",
-            FileDialog::open_file().title("选择浏览器可执行文件"),
+            FileDialog::open_file().title(tr("选择浏览器可执行文件")),
         );
     }
 }
@@ -535,11 +568,11 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 明文 JSON 导出（选择保存路径）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.column().w_fill().children(|ui| {
-                ui.text("JSON 明文导出包含全部敏感信息，请妥善保管。")
+                ui.text(tr("JSON 明文导出包含全部敏感信息，请妥善保管。"))
                     .text_sm()
                     .muted();
             });
-            if ui.button("导出 JSON").outline().small().icon(IconName::Download).clicked() {
+            if ui.button(tr("导出 JSON")).outline().small().icon(IconName::Download).clicked() {
                 export_json_clicked = true;
             }
         });
@@ -547,11 +580,11 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 创建加密备份（弹窗收口见 modals.rs）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.column().w_fill().children(|ui| {
-                ui.text("以口令加密的完整备份文件（.kvbak，Argon2id + XChaCha20）。")
+                ui.text(tr("以口令加密的完整备份文件（.kvbak，Argon2id + XChaCha20）。"))
                     .text_sm()
                     .muted();
             });
-            if ui.button("创建加密备份")
+            if ui.button(tr("创建加密备份"))
                 .primary()
                 .small()
                 .icon(IconName::Lock)
@@ -563,13 +596,13 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 保险库文件路径 + 打开目录。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("保险库文件").text_sm().muted();
+            ui.text(tr("保险库文件")).text_sm().muted();
             ui.text(app.vault_path.display().to_string())
                 .text_sm()
                 .mono()
                 .muted()
                 .truncate();
-            if ui.button("打开目录").ghost().small().icon(IconName::FolderOpen).clicked() {
+            if ui.button(tr("打开目录")).ghost().small().icon(IconName::FolderOpen).clicked() {
                 open_vault_dir = true;
             }
         });
@@ -579,7 +612,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             "pick_export_json",
             FileDialog::save_file()
-                .title("导出 JSON")
+                .title(tr("导出 JSON"))
                 .file_name("keyvault-export.json"),
         );
     }
@@ -682,5 +715,14 @@ mod tests {
         assert!(custom_opts.iter().any(|(v, l)| v == "105" && l == "105%"));
         let zero_opts = zoom_pct_options(0);
         assert_eq!(zero_opts.len(), 6);
+    }
+
+    #[test]
+    fn normalize_font_family_validates_known_values() {
+        assert_eq!(normalize_font_family("system"), "system");
+        assert_eq!(normalize_font_family("sans"), "sans");
+        assert_eq!(normalize_font_family("serif"), "serif");
+        assert_eq!(normalize_font_family("mono"), "mono");
+        assert_eq!(normalize_font_family("comic-sans"), "system");
     }
 }

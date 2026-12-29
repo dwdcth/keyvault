@@ -129,6 +129,8 @@ impl App for KeyVaultApp {
             ui.request_repaint_after(std::time::Duration::from_secs(1));
         } else if crate::bw_auto_sync::has_pending_push(self) {
             ui.request_repaint_after(std::time::Duration::from_secs(5));
+        } else if !self.locked && crate::views::modals_kdbx::has_kdbx_accounts(self) {
+            ui.request_repaint_after(std::time::Duration::from_secs(30));
         } else if crate::bw_auto_sync::has_periodic_enabled(self)
             || crate::remote_sync_ui::has_periodic_enabled(self)
         {
@@ -306,8 +308,7 @@ impl App for KeyVaultApp {
                     self.request_open_main(None);
                     self.quick_search_trigger = true;
                 } else if Some(shortcut) == self.hotkey_autotype {
-                    self.request_open_main(None);
-                    crate::views::quick_search::trigger_auto_type();
+                    crate::autotype::window::handle_auto_type_hotkey(self);
                 }
             }
         }
@@ -405,6 +406,7 @@ impl App for KeyVaultApp {
                     }
                     match *result {
                         Ok(SyncOutcome { client, sync }) => {
+                            let rotated_refresh = client.refresh_token().map(str::to_owned);
                             // 仅在非自动同步、当前无会话或同一账户时安装会话（防后台同步劫持活跃会话）。
                             let install_session = !is_auto
                                 || self.bw_session.is_none()
@@ -427,6 +429,7 @@ impl App for KeyVaultApp {
                                     vault.sync_state.account_prefs.remove(&account_id);
                                 }
                             }
+                            crate::views::accounts_sync::persist_refresh_token(self, &account_id, rotated_refresh.as_deref());
                             let mut report = self
                                 .vault
                                 .as_mut()
@@ -696,7 +699,17 @@ impl App for KeyVaultApp {
                             let count = items.len();
                             if let Some(vault) = self.vault.as_mut() {
                                 vault.merge_folders(folders);
-                                vault.items.extend(items);
+                                for item in items {
+                                    if let Some(existing) = vault.items.iter_mut().find(|x| x.id == item.id) {
+                                        *existing = item;
+                                    } else {
+                                        vault.items.push(item);
+                                    }
+                                }
+                                if let Some(account) = vault.accounts.iter_mut().find(|a| a.id == account_id) {
+                                    account.last_sync_at = Some(chrono::Utc::now());
+                                    account.updated_at = chrono::Utc::now();
+                                }
                             }
                             if let Err(e) = self.save_vault() {
                                 self.toast_err("保存失败", e.to_string());
@@ -746,22 +759,8 @@ impl App for KeyVaultApp {
             }
         }
 
-        // ===== 自动同步调度 =====
-        crate::bw_auto_sync::poll(self);
-        crate::remote_sync_ui::poll(self);
-        if let Some(deadline) = self.clipboard_deadline
-            && std::time::Instant::now() >= deadline
-        {
-            self.clear_clipboard_now();
-            self.push_toast(ToastTone::Info, "剪贴板已清空", "敏感内容已按设置自动清除");
-        }
-        if !self.locked
-            && let Some(deadline) = self.auto_lock_deadline
-            && std::time::Instant::now() >= deadline
-        {
-            self.lock_now();
-            self.push_toast(ToastTone::Warning, "已自动锁定", "长时间无操作");
-        }
+        // ===== 自动同步调度与外部 KDBX 变更监测 =====
+        crate::app_run_poll::tick(self);
         if self.drive_tray_window_lifecycle(app) {
             crate::browser::stop_bridge(self);
             crate::ssh_agent_ui::stop(self);

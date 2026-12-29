@@ -23,7 +23,8 @@
 //!
 //! ## 铁律
 //!
-//! - **绝不编造域名清单**：索引只来自网络拉取或测试显式注入；
+//! - 内置离线快照（`crates/core/data/{tfa,passkeys}_snapshot.json`）仅作为
+//!   无在线缓存时的基线；完整实时索引来自网络拉取并缓存到本地；
 //! - 缓存目录参数化（默认 `$XDG_DATA_HOME/keyvault/watchtower/`），
 //!   测试一律 tempdir 隔离，严禁读写真实用户数据目录；
 //! - 网络失败 / 解析失败全部 `Err(CoreError)` 上抛由调用方降级，**绝不 panic**。
@@ -31,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -60,6 +61,35 @@ const TFA_INDEX_FILE: &str = "2fa_index.json";
 const PASSKEYS_INDEX_FILE: &str = "passkeys_index.json";
 const BREACHES_INDEX_FILE: &str = "breaches_index.json";
 const META_FILE: &str = "meta.json";
+
+/// 内置离线 2FA（TOTP）域名快照 JSON（无在线缓存时作为基线）。
+const TFA_SNAPSHOT_JSON: &str = include_str!("../data/tfa_snapshot.json");
+/// 内置离线 Passkey（无密码登录）域名快照 JSON（无在线缓存时作为基线）。
+const PASSKEYS_SNAPSHOT_JSON: &str = include_str!("../data/passkeys_snapshot.json");
+
+/// 解析快照 JSON 字符串数组为归一域名集合。
+fn parse_snapshot(json: &str) -> BTreeSet<String> {
+    serde_json::from_str::<Vec<String>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| normalize_domain(&d))
+        .filter(|d| !d.is_empty())
+        .collect()
+}
+
+/// 内置离线 2FA（TOTP）支持站点域名集（`OnceLock` 单次解析缓存）。
+pub fn embedded_tfa_domains() -> BTreeSet<String> {
+    static SNAPSHOT: OnceLock<BTreeSet<String>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| parse_snapshot(TFA_SNAPSHOT_JSON)).clone()
+}
+
+/// 内置离线 Passkey（无密码登录）支持站点域名集（`OnceLock` 单次解析缓存）。
+pub fn embedded_passkey_domains() -> BTreeSet<String> {
+    static SNAPSHOT: OnceLock<BTreeSet<String>> = OnceLock::new();
+    SNAPSHOT
+        .get_or_init(|| parse_snapshot(PASSKEYS_SNAPSHOT_JSON))
+        .clone()
+}
 
 /// 单一数据源的域名索引（2fa / passkeys 共用形态）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,15 +586,33 @@ pub fn url_host(url: &str) -> Option<String> {
     parsed.host_str().map(|h| h.to_ascii_lowercase())
 }
 
-/// host 是否命中索引域名（全等或为索引域名的子域——`a.b.example.com`
-/// 命中索引中的 `example.com`；不依赖 publicsuffix 列表，反向不算）。
+/// host 是否命中索引域名（全等或为索引域名的子域——经 Mozilla PSL
+/// `psl::domain()` 约束上溯下界，确保 `example.co.uk` / `foo.com.cn` /
+/// `bar.co.jp` 等多标签公共后缀绝不误上溯到 `co.uk` / `com.cn` / `co.jp`；
+/// 保留域如 `.test` 不在 PSL 中时回退至少两标签逐级上溯）。
 pub fn host_in_index(index: &BTreeSet<String>, host: &str) -> bool {
-    let host = host.trim().to_ascii_lowercase();
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host.is_empty() {
+        return false;
+    }
+    let floor: Option<&str> = psl::domain(host.as_bytes())
+        .filter(|d| d.suffix().is_known())
+        .and_then(|d| std::str::from_utf8(d.as_bytes()).ok());
+    // host 自身即为已知公共后缀（如 `co.uk` / `com.cn` / `co.jp`）时拒绝命中。
+    if floor.is_none()
+        && psl::suffix(host.as_bytes())
+            .is_some_and(|s| s.is_known() && s.as_bytes() == host.as_bytes())
+    {
+        return false;
+    }
     let mut candidate: &str = host;
     loop {
         if index.contains(candidate) {
             return true;
+        }
+        if floor == Some(candidate) {
+            return false;
         }
         match candidate.split_once('.') {
             Some((_, rest)) if rest.contains('.') => candidate = rest,
@@ -578,3 +626,59 @@ pub fn host_in_index(index: &BTreeSet<String>, host: &str) -> bool {
 #[cfg(test)]
 #[path = "watchtower_extra_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod psl_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_snapshots_parse_and_contain_major_domains() {
+        let tfa = embedded_tfa_domains();
+        assert!(tfa.len() >= 120, "2FA 快照应覆盖主流站点，实际 {}", tfa.len());
+        assert!(tfa.contains("github.com"));
+        assert!(tfa.contains("google.com"));
+        assert!(tfa.contains("aliyun.com"));
+        assert!(tfa.contains("feishu.cn"));
+
+        let pk = embedded_passkey_domains();
+        assert!(pk.len() >= 60, "Passkey 快照应覆盖主流站点，实际 {}", pk.len());
+        assert!(pk.contains("google.com"));
+        assert!(pk.contains("apple.com"));
+        assert!(pk.contains("github.com"));
+        assert!(pk.contains("microsoft.com"));
+    }
+
+    #[test]
+    fn host_in_index_respects_multilabel_public_suffixes() {
+        let index: BTreeSet<String> = [
+            "co.uk",
+            "com.cn",
+            "co.jp",
+            "github.io",
+            "example.co.uk",
+            "foo.com.cn",
+            "bar.co.jp",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        // 自身与子域精确命中 eTLD+1。
+        assert!(host_in_index(&index, "example.co.uk"));
+        assert!(host_in_index(&index, "login.example.co.uk"));
+        assert!(host_in_index(&index, "WWW.Login.Foo.Com.Cn."));
+        assert!(host_in_index(&index, "sub.bar.co.jp"));
+
+        // 绝不越过 eTLD+1 上溯到多标签公共后缀。
+        assert!(!host_in_index(&index, "other.co.uk"));
+        assert!(!host_in_index(&index, "other.com.cn"));
+        assert!(!host_in_index(&index, "other.co.jp"));
+        assert!(!host_in_index(&index, "evil.github.io"));
+
+        // 裸公共后缀自身也不得命中。
+        assert!(!host_in_index(&index, "co.uk"));
+        assert!(!host_in_index(&index, "com.cn"));
+        assert!(!host_in_index(&index, "co.jp"));
+        assert!(!host_in_index(&index, "www.co.uk"));
+    }
+}

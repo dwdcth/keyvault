@@ -33,6 +33,13 @@
 #[path = "watchtower_extra.rs"]
 pub mod extra;
 
+#[path = "watchtower_ssh.rs"]
+mod ssh_cert;
+use ssh_cert::ssh_cert_weakness;
+#[cfg(test)]
+use ssh_cert::rsa_modulus_bits;
+use ssh_cert::ssh_key_weakness;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{Duration, NaiveDate, Utc};
@@ -533,7 +540,7 @@ pub fn scan_with(
         }
     }
 
-    // === 13. 弱 SSH 密钥（DSA / RSA < 3072 位；解析失败不报） ===
+    // === 13. 弱 SSH 密钥（DSA / RSA < 3072 位；兼查 OpenSSH 证书到期与算法） ===
     if on(Check::WeakSshKey) {
         for item in &alive {
             let ItemKind::SshKey(data) = &item.kind else {
@@ -544,6 +551,13 @@ pub fn scan_with(
                     check: Check::WeakSshKey,
                     item_id: item.id.clone(),
                     detail: reason.to_owned(),
+                });
+            }
+            if let Some(reason) = ssh_cert_weakness(&data.certificate) {
+                findings.push(WatchtowerFinding {
+                    check: Check::WeakSshKey,
+                    item_id: item.id.clone(),
+                    detail: reason,
                 });
             }
         }
@@ -699,56 +713,6 @@ fn kind_expiry_date(kind: &ItemKind) -> Option<NaiveDate> {
         }
         _ => None,
     }
-}
-
-/// SSH 公钥弱点判定（P2-4；解析失败 / 未知算法 → `None` 不报）：
-/// - `ssh-dss`：DSA 已淘汰，恒弱；
-/// - `ssh-rsa`：模数位长 < 3072 视为弱。
-fn ssh_key_weakness(public_key: &str) -> Option<&'static str> {
-    let mut parts = public_key.split_whitespace();
-    let algo = parts.next()?;
-    let blob_b64 = parts.next()?;
-    match algo {
-        "ssh-dss" => Some("DSA 算法已淘汰（建议 Ed25519）"),
-        "ssh-rsa" => {
-            let bits = rsa_modulus_bits(blob_b64)?;
-            if bits < 3072 {
-                Some("RSA 密钥位长低于 3072（建议 4096 或 Ed25519）")
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// 从 OpenSSH RSA 公钥 blob（base64）解析模数位长。
-///
-/// blob 布局：`string "ssh-rsa" | string e | string n`；n 前导零字节不计，
-/// 首个有效字节再减去前导零位。
-fn rsa_modulus_bits(blob_b64: &str) -> Option<u32> {
-    use base64::Engine as _;
-    let blob = base64::engine::general_purpose::STANDARD.decode(blob_b64).ok()?;
-    /// 读一个 SSH string（4 字节大端长度 + 内容），游标前移。
-    fn read_string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
-        if rest.len() < 4 {
-            return None;
-        }
-        let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-        // P2：checked_add 防 `4 + len` 在 32 位目标上回绕（超长 len 时
-        // 切片 panic → 这里返回 None 安全跳过）。
-        let end = 4usize.checked_add(len)?;
-        let out = rest.get(..end)?;
-        *rest = &rest[end..];
-        Some(out)
-    }
-    let mut rest = blob.as_slice();
-    let _algo = read_string(&mut rest)?;
-    let _exponent = read_string(&mut rest)?;
-    let modulus = read_string(&mut rest)?;
-    let significant = modulus.iter().position(|b| *b != 0)?;
-    let leading_zero_bits = modulus[significant].leading_zeros();
-    Some(((modulus.len() - significant) * 8) as u32 - leading_zero_bits)
 }
 
 /// 计算密码的 HIBP SHA-1 前缀：SHA-1 摘要的前 5 位大写 hex 字符。

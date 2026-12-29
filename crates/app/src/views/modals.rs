@@ -10,14 +10,18 @@ use cpui::{FileDialog, IconName, Style, Ui};
 use keyvault_core::model::{Account, AccountKind, ItemKindTag, Vault};
 
 use crate::app::{KeyVaultApp, ToastTone};
-use crate::bus::AppMsg;
 use crate::edit::{AddAccountKind, EditDraft};
+use crate::i18n::{is_en, tr};
+
+#[path = "modals_edit_extra.rs"]
+pub mod modals_edit_extra;
 
 /// 弹窗总入口：解锁态每帧由 `App::ui`（app_run.rs）无条件调用。
 pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 一次性触发器（bool 置位型）=====
     if app.modal_edit_open {
         app.modal_edit_open = false;
+        modals_edit_extra::clear_pending_attachments();
         ui.open_dialog("edit_item");
     }
     if app.modal_hotkeys_open {
@@ -32,7 +36,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.open_dialog("confirm_delete");
     }
 
-    // ===== .kdbx 路径文件对话框结果轮询（每帧、无条件）=====
+    // ===== .kdbx 路径与密钥文件对话框结果轮询（每帧、无条件）=====
     if let Some(paths) = ui.file_dialog_result("pick_kdbx_path")
         && let Some(p) = paths.first()
     {
@@ -42,6 +46,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 *file_path = s;
             }
     }
+    super::modals_kdbx::poll_add_keyfile(ui);
 
     // ===== 声明（每帧无条件）=====
     render_edit_item(app, ui);
@@ -65,6 +70,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 遮罩 / Esc 关闭后的状态清理（须在声明之后询问）=====
     if ui.dialog_dismissed("add_account") {
         app.modal_add_account = None;
+        super::modals_kdbx::clear_add_keyfile();
     }
     if ui.dialog_dismissed("confirm_delete") {
         app.modal_confirm_delete = None;
@@ -76,10 +82,12 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 /// 条目编辑弹窗（key = "edit_item"）：类型 flow 芯片条（P1-11 替换
 /// segmented）+ 基本字段 + 类型化字段 + 保存校验。
 fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // 文件对话框结果须每帧无条件轮询（不可置于 ui.dialog 闭包内）。
+    modals_edit_extra::poll_file_dialog(app, ui);
     let title = if app.edit_draft.editing_id.is_some() {
-        "编辑条目"
+        tr("编辑条目")
     } else {
-        "新建条目"
+        tr("新建条目")
     };
     ui.dialog("edit_item").title(title).children(|ui| {
         let mut submitted = false;
@@ -109,9 +117,9 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let active = app.edit_draft.kind_tag == kind;
                 ui.key(label, |ui| {
                     let chip = if active {
-                        ui.button(label).primary().small()
+                        ui.button(tr(label)).primary().small()
                     } else {
-                        ui.button(label).outline().small()
+                        ui.button(tr(label)).outline().small()
                     };
                     if chip.clicked() && !active {
                         picked_kind = Some(kind);
@@ -141,16 +149,23 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         // 待确认的类型切换横幅（确认 → 清空并切换；取消 → 放弃）。
         if let Some(target) = app.edit_draft.pending_kind {
-            ui.alert(format!(
-                "切换类型到「{}」将清空当前类型已填写的专有字段（如卡号 / 私钥），确定继续？",
-                target.label()
-            ))
-            .warning();
+            let warn = if is_en() {
+                format!(
+                    "Switching type to \"{}\" will clear type-specific fields (e.g. card number / private key). Continue?",
+                    tr(target.label())
+                )
+            } else {
+                format!(
+                    "切换类型到「{}」将清空当前类型已填写的专有字段（如卡号 / 私钥），确定继续？",
+                    target.label()
+                )
+            };
+            ui.alert(warn).warning();
             let mut confirm_switch = false;
             let mut cancel_switch = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                cancel_switch = ui.button("保持当前类型").outline().small().clicked();
-                confirm_switch = ui.button("确认切换").danger().small().clicked();
+                cancel_switch = ui.button(tr("保持当前类型")).outline().small().clicked();
+                confirm_switch = ui.button(tr("确认切换")).danger().small().clicked();
             });
             if confirm_switch {
                 // P1-11：确认切换离开登录类型时同样清理隐藏凭据草稿
@@ -176,30 +191,23 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let show_username =
             matches!(tag, ItemKindTag::Login | ItemKindTag::SshKey | ItemKindTag::Env);
         let show_secret = matches!(tag, ItemKindTag::Login);
-        field(ui, "名称", |ui| {
+        field(ui, tr("名称"), |ui| {
             submitted |= ui
                 .text_input(&mut app.edit_draft.name)
-                .placeholder("条目名称")
+                .placeholder(tr("条目名称"))
                 .autofocus()
                 .w_fill()
                 .response()
                 .submitted();
         });
         if show_username {
-            field(ui, "用户名", |ui| {
-                submitted |= ui
-                    .text_input(&mut app.edit_draft.username)
-                    .placeholder("用户名或邮箱")
-                    .w_fill()
-                    .response()
-                    .submitted();
-            });
+            modals_edit_extra::render_username_row(app, ui, &mut submitted);
         }
         if show_secret {
             super::modals_fields::render_password_row(app, ui, &mut submitted);
             // 确认密码仅在新建登录条目时需要（编辑已有条目不强制再次确认）。
             if app.edit_draft.editing_id.is_none() {
-                field(ui, "确认密码", |ui| {
+                field(ui, tr("确认密码"), |ui| {
                     submitted |= ui
                         .text_input(&mut app.edit_draft.password_confirm)
                         .password()
@@ -209,29 +217,29 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .submitted();
                 });
             }
-            field(ui, "TOTP 密钥", |ui| {
+            field(ui, tr("TOTP 密钥"), |ui| {
                 submitted |= ui
                     .text_input(&mut app.edit_draft.totp)
-                    .placeholder("Base32 或 otpauth:// URI")
+                    .placeholder(tr("Base32 或 otpauth:// URI"))
                     .w_fill()
                     .mono()
                     .response()
                     .submitted();
             });
         }
-        field(ui, "标签", |ui| {
+        field(ui, tr("标签"), |ui| {
             submitted |= ui
                 .text_input(&mut app.edit_draft.tags)
-                .placeholder("逗号分隔，如 工作, 开发")
+                .placeholder(tr("逗号分隔，如 工作, 开发"))
                 .w_fill()
                 .response()
                 .submitted();
         });
         // 标签建议芯片（P2-21：复用库内已有标签）。
         super::modals_fields::render_tag_suggest(app, ui);
-        label_row(ui, "备注", |ui| {
+        label_row(ui, tr("备注"), |ui| {
             ui.textarea(&mut app.edit_draft.notes)
-                .placeholder("备注（Markdown）")
+                .placeholder(tr("备注（Markdown）"))
                 .h(96)
                 .w_fill();
         });
@@ -239,9 +247,9 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 收藏。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.container(Style::row().w(96).items_center()).children(|ui| {
-                ui.text("收藏").text_sm().muted();
+                ui.text(tr("收藏")).text_sm().muted();
             });
-            ui.switch(&mut app.edit_draft.favorite, "加入收藏夹").changed();
+            ui.switch(&mut app.edit_draft.favorite, tr("加入收藏夹")).changed();
         });
         // 文件夹 / 过期日期 / 主密码重验（P1-6 / P1-3）。
         super::modals_fields::render_meta_rows(app, ui, &mut submitted);
@@ -250,36 +258,36 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         super::modals_fields::render_kind_fields(app, ui, &mut submitted);
         // Wave 10 Track E：Auto-Type 序列行（自定义字段草稿）。
         crate::autotype_ui::render_edit_row(app, ui);
-        // 多 URL + 逐 URL 匹配模式（P1-1，登录类）。
-        if show_secret {
-            super::modals_fields::render_url_rows(app, ui, &mut submitted);
-        }
+        // 多 URL + 逐 URL 匹配模式（P1-1；非登录类点击「添加网址」展开）。
+        modals_edit_extra::render_urls_section(app, ui, show_secret, &mut submitted);
         // 自定义字段可重复行（P0-3）。
         super::modals_fields::render_field_rows(app, ui, &mut submitted);
+        // 内联附件区（P1-6）。
+        modals_edit_extra::render_attachments_section(app, ui);
         });
 
         // 未保存修改放弃确认横幅（置于滚动区外，始终可见）。
         let mut keep_editing = false;
         let mut discard_now = false;
         if app.edit_draft.confirm_discard {
-            ui.alert("有未保存的修改，确定放弃？").warning();
+            ui.alert(tr("有未保存的修改，确定放弃？")).warning();
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                keep_editing = ui.button("继续编辑").outline().small().clicked();
-                discard_now = ui.button("放弃修改").danger().small().clicked();
+                keep_editing = ui.button(tr("继续编辑")).outline().small().clicked();
+                discard_now = ui.button(tr("放弃修改")).danger().small().clicked();
             });
         }
 
         // 底部固定操作栏（滚出可视区外，始终可见取消 / 保存；支持 Cmd/Ctrl+S）。
         ui.separator();
         let save_shortcut = ui.shortcut_pressed(cpui::Shortcut::command('s'));
-        let save_tip = format!("保存条目（{}）", super::keyboard::key_hint("S"));
+        let key_s = super::keyboard::key_hint("S");
+        let save_tip = if is_en() { format!("Save item ({key_s})") } else { format!("保存条目（{key_s}）") };
+        let bar_hint = if is_en() { format!("{key_s} Save · Esc Cancel") } else { format!("{key_s} 保存 · Esc 取消") };
         ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
-            ui.text(format!("{} 保存 · Esc 取消", super::keyboard::key_hint("S")))
-                .text_sm()
-                .muted();
+            ui.text(bar_hint).text_sm().muted();
             ui.row().gap(8).children(|ui| {
-                cancel = ui.button("取消").outline().small().clicked();
-                save = ui.button("保存").primary().small().tooltip(&save_tip).clicked();
+                cancel = ui.button(tr("取消")).outline().small().clicked();
+                save = ui.button(tr("保存")).primary().small().tooltip(&save_tip).clicked();
             });
         });
 
@@ -288,12 +296,14 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             app.edit_draft.confirm_discard = false;
         } else if discard_now {
             app.edit_draft.confirm_discard = false;
+            modals_edit_extra::clear_pending_attachments();
             ui.close_dialog("edit_item");
         } else if cancel {
             if app.edit_draft.is_dirty(app.vault.as_ref()) {
                 app.edit_draft.confirm_discard = true;
             } else {
                 app.edit_draft.confirm_discard = false;
+                modals_edit_extra::clear_pending_attachments();
                 ui.close_dialog("edit_item");
             }
         } else if save || ((save_shortcut || submitted) && app.edit_draft.pending_kind.is_none()) {
@@ -307,18 +317,29 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let expires_bad = !app.edit_draft.expires.trim().is_empty()
                 && crate::edit::parse_expiry(&app.edit_draft.expires).is_none();
             if name_empty {
-                app.push_toast(ToastTone::Warning, "请填写名称", "名称不能为空");
+                app.push_toast(ToastTone::Warning, tr("请填写名称"), tr("名称不能为空"));
             } else if pw_mismatch {
-                app.push_toast(ToastTone::Warning, "密码不一致", "请完整填写确认密码且两次输入相同");
+                app.push_toast(ToastTone::Warning, tr("密码不一致"), tr("请完整填写确认密码且两次输入相同"));
             } else if expires_bad {
-                app.push_toast(ToastTone::Warning, "过期日期格式错误", "请按 YYYY-MM-DD 填写（如 2030-12-31）");
+                app.push_toast(ToastTone::Warning, tr("过期日期格式错误"), tr("请按 YYYY-MM-DD 填写（如 2030-12-31）"));
             } else {
+                let was_new = app.edit_draft.editing_id.is_none();
+                let saved_name = app.edit_draft.name.trim().to_owned();
                 match app.commit_edit() {
                     Ok(()) => {
+                        if was_new
+                            && let Some(new_id) =
+                                modals_edit_extra::last_created_id(app, &saved_name)
+                        {
+                            modals_edit_extra::flush_pending_attachments(app, &new_id);
+                            modals_edit_extra::flush_pending_icon(app, &new_id);
+                        } else {
+                            modals_edit_extra::clear_pending_attachments();
+                        }
                         app.edit_draft.confirm_discard = false;
                         ui.close_dialog("edit_item");
                     }
-                    Err(e) => app.toast_err("保存失败", e.to_string()),
+                    Err(e) => app.toast_err(tr("保存失败"), e.to_string()),
                 }
             }
         }
@@ -329,6 +350,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.open_dialog("edit_item");
         } else {
             app.edit_draft.confirm_discard = false;
+            modals_edit_extra::clear_pending_attachments();
         }
     }
 }
@@ -388,17 +410,17 @@ impl AccountKindIdx {
 
 /// 添加账户弹窗（key = "add_account"）：显示名 + 三枚类型胶囊 + 类型化字段 + 创建。
 fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    ui.dialog("add_account").title("添加账户").children(|ui| {
+    ui.dialog("add_account").title(tr("添加账户")).children(|ui| {
         // 草稿不存在时（关闭后的淡出帧）跳过内容。
         let Some(draft) = app.modal_add_account.as_mut() else {
             return;
         };
 
         let mut submitted = false;
-        field(ui, "显示名", |ui| {
+        field(ui, tr("显示名"), |ui| {
             submitted |= ui
                 .text_input(&mut draft.label)
-                .placeholder("如：个人 Bitwarden")
+                .placeholder(tr("如：个人 Bitwarden"))
                 .autofocus()
                 .w_fill()
                 .response()
@@ -408,7 +430,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 类型三枚胶囊（当前项 primary，其余 outline）。
         let current = AccountKindIdx::of(&draft.kind);
         let mut pending_kind: Option<AccountKindIdx> = None;
-        field(ui, "类型", |ui| {
+        field(ui, tr("类型"), |ui| {
             ui.row().gap(6).children(|ui| {
                 for kind in [
                     AccountKindIdx::Local,
@@ -417,7 +439,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 ] {
                     let active = current == kind;
                     ui.key(AccountKindIdx::KEY[kind.idx()], |ui| {
-                        let label = AccountKindIdx::LABEL[kind.idx()];
+                        let label = tr(AccountKindIdx::LABEL[kind.idx()]);
                         let clicked = if active {
                             ui.button(label).primary().small().clicked()
                         } else {
@@ -431,6 +453,9 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
         if let Some(kind) = pending_kind {
+            if kind != current {
+                super::modals_kdbx::clear_add_keyfile();
+            }
             draft.kind = kind.rebuild();
         }
 
@@ -438,13 +463,13 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut open_kdbx_picker = false;
         let kind_invalid = match &mut draft.kind {
             AddAccountKind::Local => {
-                ui.text("本地账户直接保存于本地保险库，无需额外配置。")
+                ui.text(tr("本地账户直接保存于本地保险库，无需额外配置。"))
                     .text_sm()
                     .muted();
                 false
             }
             AddAccountKind::Bitwarden { server_url, email } => {
-                field(ui, "服务器", |ui| {
+                field(ui, tr("服务器"), |ui| {
                     submitted |= ui
                         .text_input(server_url)
                         .placeholder("https://vault.bitwarden.com")
@@ -452,10 +477,10 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .response()
                         .submitted();
                 });
-                field(ui, "邮箱", |ui| {
+                field(ui, tr("邮箱"), |ui| {
                     submitted |= ui
                         .text_input(email)
-                        .placeholder("登录邮箱")
+                        .placeholder(tr("登录邮箱"))
                         .w_fill()
                         .response()
                         .submitted();
@@ -463,33 +488,13 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 server_url.trim().is_empty() || email.trim().is_empty()
             }
             AddAccountKind::Kdbx { file_path, password } => {
-                field(ui, "文件路径", |ui| {
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        submitted |= ui
-                            .text_input(file_path)
-                            .placeholder("vault.kdbx")
-                            .w_fill()
-                            .response()
-                            .submitted();
-                        if ui.button("浏览").outline().small().clicked() {
-                            open_kdbx_picker = true;
-                        }
-                    });
-                });
-                field(ui, "主密码", |ui| {
-                    submitted |= ui
-                        .text_input(password)
-                        .password()
-                        .revealable()
-                        .placeholder("导入 .kdbx 用，用后即弃")
-                        .w_fill()
-                        .response()
-                        .submitted();
-                });
-                ui.text("创建时将尝试按主密码导入该 KeePass 文件的条目。")
-                    .text_sm()
-                    .muted();
-                file_path.trim().is_empty()
+                super::modals_kdbx::render_add_kdbx_fields(
+                    ui,
+                    file_path,
+                    password,
+                    &mut submitted,
+                    &mut open_kdbx_picker,
+                )
             }
         };
 
@@ -499,9 +504,9 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut cancel = false;
         let mut create = false;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            cancel = ui.button("取消").outline().small().clicked();
+            cancel = ui.button(tr("取消")).outline().small().clicked();
             create = ui
-                .button("创建")
+                .button(tr("创建"))
                 .primary()
                 .small()
                 .icon(IconName::Plus)
@@ -512,6 +517,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 草稿借用到 can_create 为止；此后 take() 取回所有权重建账户。
         if cancel {
             app.modal_add_account = None;
+            super::modals_kdbx::clear_add_keyfile();
             ui.close_dialog("add_account");
         } else if create || (submitted && can_create) {
             create_account(app);
@@ -522,7 +528,7 @@ fn render_add_account(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if open_kdbx_picker {
             ui.show_file_dialog(
                 "pick_kdbx_path",
-                FileDialog::open_file().title("选择 KeePass 数据库 (.kdbx)"),
+                FileDialog::open_file().title(tr("选择 KeePass 数据库 (.kdbx)")),
             );
         }
     });
@@ -556,7 +562,8 @@ fn create_account(app: &mut KeyVaultApp) {
         },
     };
     let label = draft.label.trim().to_owned();
-    app.toast_ok("账户已添加", format!("「{label}」已保存"));
+    let saved_msg = if is_en() { format!("\"{label}\" saved") } else { format!("「{label}」已保存") };
+    app.toast_ok(tr("账户已添加"), saved_msg);
     if let Some(vault) = app.vault.as_mut() {
         vault.accounts.push(Account {
             id: id.clone(),
@@ -570,40 +577,13 @@ fn create_account(app: &mut KeyVaultApp) {
         });
     }
 
-    // Kdbx 且密码非空：后台导入条目（Wave 8 卸载：解密 + 解析重活在
-    // UiBus 线程，UI 零阻塞），结果经 `KdbxImportDone` 回来后并入 + 落盘。
-    // 失败仅 Toast，账户保留（用户可再试）。口令经 `SecretString` 移交
-    // （Drop 即擦除，不驻留裸 String）。
+    // Kdbx 且（密码非空或已选密钥文件）：委托 modals_kdbx 后台导入（含附件与图标）。
     if let AddAccountKind::Kdbx { file_path, password } = &draft.kind {
-        let path = file_path.trim().to_owned();
-        if !path.is_empty() && !password.is_empty() {
-            if let Some(bus) = app.bus.clone() {
-                let password = keyvault_core::model::SecretString::new(password.clone());
-                let account_id = id.clone();
-                let epoch = app.lock_epoch;
-                bus.spawn(move |bus| {
-                    let result = keyvault_core::kdbx::import_kdbx_ex(
-                        std::path::Path::new(&path),
-                        Some(password.as_str()),
-                        None,
-                        None,
-                    )
-                    .map(|imp| (imp.label, imp.items, imp.folders))
-                    .map_err(|e| e.to_string());
-                    bus.send(AppMsg::KdbxImportDone {
-                        epoch,
-                        account_id,
-                        result: Box::new(result),
-                    });
-                });
-            } else {
-                app.toast_err("导入未发起", "消息总线不可用");
-            }
-        }
+        super::modals_kdbx::spawn_initial_import(app, &id, file_path, password);
     }
 
     if let Err(e) = app.save_vault() {
-        app.toast_err("保存失败", e.to_string());
+        app.toast_err(tr("保存失败"), e.to_string());
     }
     app.refresh_watchtower();
     app.modal_add_account = None;
@@ -620,18 +600,20 @@ fn render_confirm_delete(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let (name, deleted) = app
         .item(Some(&id))
         .map(|item| (item.name.clone(), item.deleted))
-        .unwrap_or_else(|| ("未知条目".to_owned(), false));
+        .unwrap_or_else(|| (tr("未知条目").to_owned(), false));
     let (title, body, confirm_label) = if deleted {
         (
-            "彻底删除条目",
-            format!("「{name}」将从回收站彻底删除，此操作不可恢复。"),
-            "彻底删除",
+            tr("彻底删除条目"),
+            if is_en() { format!("\"{name}\" will be permanently deleted from Trash. This cannot be undone.") }
+            else { format!("「{name}」将从回收站彻底删除，此操作不可恢复。") },
+            tr("彻底删除"),
         )
     } else {
         (
-            "移入回收站",
-            format!("「{name}」将移入回收站，可在密码库「显示回收站」中恢复。"),
-            "移入回收站",
+            tr("移入回收站"),
+            if is_en() { format!("\"{name}\" will be moved to Trash and can be restored from \"Show trash\".") }
+            else { format!("「{name}」将移入回收站，可在密码库「显示回收站」中恢复。") },
+            tr("移入回收站"),
         )
     };
 
@@ -640,7 +622,7 @@ fn render_confirm_delete(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut cancel = false;
         let mut confirmed = false;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            let cancel_resp = ui.button("取消").outline().small().response();
+            let cancel_resp = ui.button(tr("取消")).outline().small().response();
             let confirm_resp = ui.button(confirm_label).danger().small().response();
             ui.focus_on_open(if deleted { &cancel_resp } else { &confirm_resp });
             cancel = cancel_resp.clicked();
@@ -656,11 +638,11 @@ fn render_confirm_delete(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             match app.delete_item(&id) {
                 Ok(()) => {
                     app.toast_ok(
-                        "已删除",
-                        if deleted { "条目已彻底删除" } else { "已移入回收站" },
+                        tr("已删除"),
+                        tr(if deleted { "条目已彻底删除" } else { "已移入回收站" }),
                     );
                 }
-                Err(e) => app.toast_err("删除失败", e.to_string()),
+                Err(e) => app.toast_err(tr("删除失败"), e.to_string()),
             }
             app.modal_confirm_delete = None;
             ui.close_dialog("confirm_delete");

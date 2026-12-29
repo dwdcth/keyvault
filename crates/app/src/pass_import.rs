@@ -270,6 +270,7 @@ pub fn parse_pass_plaintext(rel_path: &Path, text: &str) -> (VaultItem, Vec<Stri
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: BTreeMap::new(),
+        custom_icon: None,
     };
     (item, folders)
 }

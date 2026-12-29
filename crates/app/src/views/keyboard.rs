@@ -36,6 +36,7 @@ const ALL_MODAL_KEYS: &[&str] = &[
     "cloud_send_delete_confirm",
     "cloud_send_edit",
     "rules_restore_confirm",
+    "lock_restore",
 ];
 
 /// 密码库页内搜索框的一次性聚焦触发槽（跨 shell 与 vault 作用域）。

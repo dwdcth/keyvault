@@ -44,6 +44,10 @@ pub enum NegField {
     Email,
     /// `-attachment:`。
     Attachment,
+    /// `-password:`。
+    Password,
+    /// `-card-number:` / `-card:`。
+    CardNumber,
 }
 
 /// 解析后的结构化查询（全部维度 AND 组合）。
@@ -78,6 +82,10 @@ pub struct ParsedQuery {
     pub field: Vec<String>,
     /// `attachment:` 限定（附件名子串，Wave 10）。
     pub attachment: Vec<String>,
+    /// `password:` 限定（明文密码子串，大小写不敏感，Wave B3）。
+    pub password: Vec<String>,
+    /// `card-number:` / `card:` 限定（忽略 ASCII 空格与连字符匹配卡号，Wave B3）。
+    pub card_number: Vec<String>,
     /// 否定子串限定（`-user:x` 等；命中即排除）。
     pub neg: Vec<(NegField, String)>,
     /// `has:totp` / `-has:totp` → `Some(true)` / `Some(false)`。
@@ -223,6 +231,8 @@ fn classify_limiter(token: &str, q: &mut ParsedQuery, negated: bool) -> bool {
         "field" => Some(NegField::Field),
         "email" => Some(NegField::Email),
         "attachment" | "file" => Some(NegField::Attachment),
+        "password" => Some(NegField::Password),
+        "card-number" | "card" => Some(NegField::CardNumber),
         _ => None,
     };
     if let Some(dim) = dim {
@@ -240,6 +250,8 @@ fn classify_limiter(token: &str, q: &mut ParsedQuery, negated: bool) -> bool {
                 NegField::Field => q.field.push(value),
                 NegField::Email => q.email.push(value),
                 NegField::Attachment => q.attachment.push(value),
+                NegField::Password => q.password.push(value),
+                NegField::CardNumber => q.card_number.push(value),
             }
         }
         return true;
@@ -374,6 +386,16 @@ pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bo
             return false;
         }
     }
+    for v in &q.password {
+        if !contains_ci(item.password.as_str(), v) {
+            return false;
+        }
+    }
+    for v in &q.card_number {
+        if !card_number_hit(item, v) {
+            return false;
+        }
+    }
     // folder：folder_id 子串，或 ctx 中该文件夹名的子串；无 folder_id 不命中。
     for v in &q.folder {
         let hit = item.folder_id.as_deref().is_some_and(|fid| {
@@ -451,6 +473,8 @@ pub fn matches_item(q: &ParsedQuery, item: &VaultItem, ctx: &QueryContext) -> bo
             NegField::Attachment => {
                 item.attachments.iter().any(|a| contains_ci(&a.name, v))
             }
+            NegField::Password => contains_ci(item.password.as_str(), v),
+            NegField::CardNumber => card_number_hit(item, v),
         };
         if hit {
             return false;
@@ -539,6 +563,25 @@ fn identity_email(item: &VaultItem) -> Option<&str> {
     }
 }
 
+/// `card-number:` / `card:` 谓词：剥离 ASCII 空格与连字符后大小写不敏感匹配卡号。
+fn card_number_hit(item: &VaultItem, v: &str) -> bool {
+    let needle = strip_card_sep(v).to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    match &item.kind {
+        crate::model::ItemKind::Card(data) => strip_card_sep(data.number.as_str())
+            .to_lowercase()
+            .contains(&needle),
+        _ => false,
+    }
+}
+
+/// 剥离卡号中的 ASCII 空格与连字符。
+fn strip_card_sep(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, ' ' | '-')).collect()
+}
+
 /// 是否含任一限定词（纯关键词查询 → `false`，走 `search.rs` 原排序路径）。
 pub fn has_limiters(q: &ParsedQuery) -> bool {
     !(q.user.is_empty()
@@ -553,6 +596,8 @@ pub fn has_limiters(q: &ParsedQuery) -> bool {
         && q.email.is_empty()
         && q.field.is_empty()
         && q.attachment.is_empty()
+        && q.password.is_empty()
+        && q.card_number.is_empty()
         && q.neg.is_empty()
         && q.neg_keywords.is_empty()
         && q.has_totp.is_none()
@@ -609,3 +654,97 @@ mod tests;
 #[cfg(test)]
 #[path = "search_query_track3_tests.rs"]
 mod track3_tests;
+
+#[cfg(test)]
+mod password_card_tests {
+    use super::*;
+    use crate::model::{CardData, ItemKind, LoginData, SecretString};
+    use chrono::Utc;
+
+    fn mk_item(id: &str, password: &str, kind: ItemKind) -> VaultItem {
+        let now = Utc::now();
+        VaultItem {
+            id: id.into(),
+            account_id: "acc".into(),
+            name: id.into(),
+            username: "u".into(),
+            password: SecretString::new(password),
+            urls: vec![],
+            totp: None,
+            notes: String::new(),
+            tags: vec![],
+            fields: vec![],
+            attachments: vec![],
+            kind,
+            folder_id: None,
+            favorite: false,
+            deleted: false,
+            deleted_at: None,
+            expires_at: None,
+            password_changed_at: None,
+            created_at: now,
+            updated_at: now,
+            reprompt: false,
+            archived_at: None,
+            password_history: Vec::new(),
+            uri_match_modes: Default::default(),
+            custom_icon: None,
+        }
+    }
+
+    #[test]
+    fn password_qualifier_positive_and_negated() {
+        let ctx = QueryContext::default();
+        let a = mk_item("a", "Tr0ub4dor&3", ItemKind::Login(LoginData::default()));
+        let b = mk_item("b", "CorrectHorse", ItemKind::Login(LoginData::default()));
+
+        let pos = parse("password:ub4dor");
+        assert!(has_limiters(&pos));
+        assert!(matches_item(&pos, &a, &ctx));
+        assert!(!matches_item(&pos, &b, &ctx));
+        assert!(matches_item(&parse("password:UB4DOR"), &a, &ctx));
+
+        let neg = parse("-password:ub4dor");
+        assert!(has_limiters(&neg));
+        assert!(!matches_item(&neg, &a, &ctx));
+        assert!(matches_item(&neg, &b, &ctx));
+    }
+
+    #[test]
+    fn card_number_qualifier_strips_separators_and_negates() {
+        let ctx = QueryContext::default();
+        let visa = mk_item(
+            "visa",
+            "",
+            ItemKind::Card(CardData {
+                number: SecretString::new("4111-1111 2222-3333"),
+                ..Default::default()
+            }),
+        );
+        let mc = mk_item(
+            "mc",
+            "",
+            ItemKind::Card(CardData {
+                number: SecretString::new("5500 0000 0000 0004"),
+                ..Default::default()
+            }),
+        );
+        let login = mk_item("login", "4111111122223333", ItemKind::Login(LoginData::default()));
+
+        for q in ["card-number:11112222", "card:\"1111 - 2222\"", "card-number:\"4111 1111\""] {
+            let parsed = parse(q);
+            assert!(has_limiters(&parsed), "{q}");
+            assert!(matches_item(&parsed, &visa, &ctx), "{q} should match visa");
+            assert!(!matches_item(&parsed, &mc, &ctx), "{q} should skip mc");
+            assert!(!matches_item(&parsed, &login, &ctx), "{q} only matches Card");
+        }
+        // 纯空白/连字符查询不得误命中所有卡。
+        assert!(!matches_item(&parse("card:\" - \""), &visa, &ctx));
+
+        // 否定形态 `-card-number:` / `-card:`。
+        assert!(!matches_item(&parse("-card-number:1111-2222"), &visa, &ctx));
+        assert!(matches_item(&parse("-card-number:1111-2222"), &mc, &ctx));
+        assert!(!matches_item(&parse("-card:11112222"), &visa, &ctx));
+        assert!(matches_item(&parse("-card:11112222"), &mc, &ctx));
+    }
+}

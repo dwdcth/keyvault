@@ -112,6 +112,11 @@ fn eff_long() -> &'static [&'static str] {
     diceware_wordlists::Wordlist::EffLong.get_list()
 }
 
+/// EFF large 词表词数（供上层估算熵值，免直接依赖 `diceware_wordlists`）。
+pub fn eff_wordlist_len() -> usize {
+    eff_long().len()
+}
+
 /// 生成 diceware 助记词：EFF large 词表随机抽词，`capitalize` 时首字母大写。
 ///
 /// `words = 0` 返回空字符串；分隔符 `sep` 原样拼接。
@@ -122,6 +127,32 @@ pub fn generate_passphrase(words: usize, sep: &str, capitalize: bool) -> String 
     for _ in 0..words {
         let index = rng.random_range(0..list.len());
         let word = list[index];
+        picked.push(if capitalize {
+            capitalize_word(word)
+        } else {
+            word.to_string()
+        });
+    }
+    picked.join(sep)
+}
+
+/// 从自定义词表随机抽取助记词（Wave C P2-10）。
+///
+/// `words` 为空或 `count == 0` 返回空串；`capitalize` 时首字母大写。
+pub fn generate_passphrase_from_words(
+    words: &[String],
+    count: usize,
+    sep: &str,
+    capitalize: bool,
+) -> String {
+    if words.is_empty() || count == 0 {
+        return String::new();
+    }
+    let mut rng = rand::rng();
+    let mut picked: Vec<String> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = rng.random_range(0..words.len());
+        let word = words[index].as_str();
         picked.push(if capitalize {
             capitalize_word(word)
         } else {
@@ -284,6 +315,38 @@ pub enum UsernameScheme {
         /// 是否 catch-all 模式。
         catch_all: bool,
     },
+    /// 子域寻址模式（Wave C P2-7）：`{word_or_local}@{sub}.{domain}`。
+    EmailSubdomain {
+        /// 主域名（必填）。
+        domain: String,
+        /// 本地部前缀（空串时随机生成 `词+2位数字`）。
+        local_prefix: String,
+        /// 子域标签（清洗为 ASCII 小写字母/数字/连字符；空串时随机词）。
+        tag: String,
+    },
+}
+
+/// 清洗 DNS 子域标签：转为 ASCII 小写字母/数字/连字符，合并重复 `-`，
+/// 去掉首尾 `-`，并截断到 63 字符（RFC 1035 单标签上限）。
+pub fn sanitize_subdomain_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(63));
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace())
+            && !out.is_empty()
+            && !last_dash
+        {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
 }
 
 /// 按方案生成用户名 / 邮箱别名。
@@ -363,6 +426,30 @@ pub fn generate_username(scheme: &UsernameScheme) -> Result<String, CoreError> {
                 Ok(alias_email(local, domain, tag))
             }
         }
+        UsernameScheme::EmailSubdomain {
+            domain,
+            local_prefix,
+            tag,
+        } => {
+            let domain = domain.trim().trim_start_matches('.');
+            if domain.is_empty() {
+                return Err(CoreError::other("子域寻址模式需要填写域名"));
+            }
+            let local = if local_prefix.trim().is_empty() {
+                let word = generate_passphrase(1, "", false);
+                let suffix = generate_pin(2, false)?;
+                format!("{word}{suffix}")
+            } else {
+                local_prefix.trim().to_owned()
+            };
+            let clean_tag = sanitize_subdomain_label(tag);
+            let sub = if clean_tag.is_empty() {
+                generate_passphrase(1, "", false)
+            } else {
+                clean_tag
+            };
+            Ok(format!("{local}@{sub}.{domain}"))
+        }
     }
 }
 
@@ -389,7 +476,7 @@ pub fn username_entropy_bits(scheme: &UsernameScheme) -> f64 {
             // P2：越界长度（如 0）不得产出负熵——下限钳 0。
             (26.0_f64.log2() + (*length as f64 - 1.0) * pool.log2()).max(0.0)
         }
-        UsernameScheme::EmailAlias { .. } => 0.0,
+        UsernameScheme::EmailAlias { .. } | UsernameScheme::EmailSubdomain { .. } => 0.0,
     }
 }
 
@@ -440,3 +527,61 @@ pub fn zxcvbn_score(password: &str) -> u8 {
 #[cfg(test)]
 #[path = "generator_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave_c_tests {
+    use super::*;
+
+    #[test]
+    fn passphrase_from_custom_words() {
+        let list = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        let out = generate_passphrase_from_words(&list, 4, ".", true);
+        let parts: Vec<&str> = out.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert!(parts.iter().all(|p| ["Alpha", "Beta", "Gamma"].contains(p)));
+        assert!(generate_passphrase_from_words(&[], 4, "-", false).is_empty());
+        assert!(generate_passphrase_from_words(&list, 0, "-", false).is_empty());
+    }
+
+    #[test]
+    fn sanitize_subdomain_label_rules() {
+        assert_eq!(sanitize_subdomain_label("Shop_App! 2026"), "shop-app-2026");
+        assert_eq!(sanitize_subdomain_label("  --Foo..Bar-- "), "foo-bar");
+        assert_eq!(sanitize_subdomain_label("中文!!!"), "");
+        assert_eq!(sanitize_subdomain_label(&"A".repeat(80)).len(), 63);
+    }
+
+    #[test]
+    fn email_subdomain_fixed_and_random() {
+        let fixed = generate_username(&UsernameScheme::EmailSubdomain {
+            domain: "example.com".into(),
+            local_prefix: "alice".into(),
+            tag: "My_Shop!".into(),
+        })
+        .expect("应成功");
+        assert_eq!(fixed, "alice@my-shop.example.com");
+
+        let random = generate_username(&UsernameScheme::EmailSubdomain {
+            domain: ".example.com".into(),
+            local_prefix: String::new(),
+            tag: "---".into(),
+        })
+        .expect("应成功");
+        let (local, host) = random.split_once('@').expect("应含 @");
+        assert!(host.ends_with(".example.com"), "host: {host}");
+        let sub = host.strip_suffix(".example.com").expect("sub");
+        assert!(!sub.is_empty() && sub.chars().all(|c| c.is_ascii_lowercase()));
+        assert_eq!(
+            local.chars().rev().take(2).filter(|c| c.is_ascii_digit()).count(),
+            2
+        );
+
+        let scheme_empty = UsernameScheme::EmailSubdomain {
+            domain: " ".into(),
+            local_prefix: "a".into(),
+            tag: "b".into(),
+        };
+        assert!(generate_username(&scheme_empty).is_err());
+        assert_eq!(username_entropy_bits(&scheme_empty), 0.0);
+    }
+}

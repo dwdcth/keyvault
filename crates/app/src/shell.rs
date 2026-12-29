@@ -4,6 +4,7 @@
 use cpui::{Color, IconName, Style, Ui};
 
 use crate::app::{KeyVaultApp, Tab};
+use crate::i18n::{is_en, tr};
 use crate::theme::{brand_logo, divider_h, page_header};
 use crate::views;
 use crate::views::keyboard::key_hint;
@@ -17,7 +18,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let surface = t.surface;
     let border = t.border;
     let background = t.background;
-    ui.row().w_fill().h_fill().children(|ui| {
+    ui.row()
+        .w_fill()
+        .h_fill()
+        .font(crate::theme::app_font_kind(&app.cfg.display.font_family))
+        .children(|ui| {
         render_sidebar(app, ui);
         // 1px 竖分割线。
         ui.container(Style::column().w(1).h_fill().bg(border))
@@ -42,7 +47,11 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let subtitle = app.tab.subtitle();
     page_header(ui, title, subtitle, |ui| {
         ui.row().gap(8).items_center().children(|ui| {
-            let help_tip = format!("快捷键说明（{}）", key_hint("/"));
+            let help_tip = if is_en() {
+                format!("Keyboard shortcuts ({})", key_hint("/"))
+            } else {
+                format!("快捷键说明（{}）", key_hint("/"))
+            };
             if ui
                 .button("")
                 .ghost()
@@ -54,7 +63,11 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             {
                 app.modal_hotkeys_open = true;
             }
-            let search_tip = format!("快速搜索（{}）", key_hint("K"));
+            let search_tip = if is_en() {
+                format!("Quick search ({})", key_hint("K"))
+            } else {
+                format!("快速搜索（{}）", key_hint("K"))
+            };
             if ui
                 .button("")
                 .ghost()
@@ -66,14 +79,14 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             {
                 app.quick_search_trigger = true;
             }
-            let new_tip = format!("新建（{}）", key_hint("N"));
-            let regen_tip = format!("重新生成（{}）", key_hint("R"));
-            let scan_tip = format!("重新体检（{}）", key_hint("R"));
-            let save_tip = format!("保存设置（{}）", key_hint("S"));
+            let new_tip = if is_en() { format!("New ({})", key_hint("N")) } else { format!("新建（{}）", key_hint("N")) };
+            let regen_tip = if is_en() { format!("Regenerate ({})", key_hint("R")) } else { format!("重新生成（{}）", key_hint("R")) };
+            let scan_tip = if is_en() { format!("Re-run check ({})", key_hint("R")) } else { format!("重新体检（{}）", key_hint("R")) };
+            let save_tip = if is_en() { format!("Save settings ({})", key_hint("S")) } else { format!("保存设置（{}）", key_hint("S")) };
             match app.tab {
                 Tab::Vault => {
                     if ui
-                        .button("新建条目")
+                        .button(tr("新建条目"))
                         .primary()
                         .small()
                         .icon(IconName::Plus)
@@ -85,7 +98,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 Tab::Watchtower => {
                     if ui
-                        .button("重新体检")
+                        .button(tr("重新体检"))
                         .outline()
                         .small()
                         .icon(IconName::Refresh)
@@ -98,7 +111,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 Tab::Sends => {
                     if ui
-                        .button("新建发送")
+                        .button(tr("新建发送"))
                         .primary()
                         .small()
                         .icon(IconName::Plus)
@@ -110,7 +123,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 Tab::Accounts => {
                     if ui
-                        .button("添加账户")
+                        .button(tr("添加账户"))
                         .primary()
                         .small()
                         .icon(IconName::UserPlus)
@@ -126,10 +139,10 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 Tab::Settings => {
                     // 草稿有未保存改动时显示徽标（Wave 8）。
                     if views::settings::unsaved_changes(app) {
-                        ui.badge("未保存").warning();
+                        ui.badge(tr("未保存")).warning();
                     }
                     if ui
-                        .button("保存设置")
+                        .button(tr("保存设置"))
                         .primary()
                         .small()
                         .icon(IconName::Save)
@@ -141,7 +154,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 Tab::Generator => {
                     if ui
-                        .button("重新生成")
+                        .button(tr("重新生成"))
                         .primary()
                         .small()
                         .icon(IconName::Refresh)
@@ -183,7 +196,11 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 brand_logo(ui, 32.0);
                 ui.column().gap(1).children(|ui| {
                     ui.text("KeyVault").text_size(16).font_bold();
-                    ui.text(format!("v{} · 原生桌面版", crate::platform::APP_VERSION))
+                    ui.text(if is_en() {
+                        format!("v{} · Native desktop", crate::platform::APP_VERSION)
+                    } else {
+                        format!("v{} · 原生桌面版", crate::platform::APP_VERSION)
+                    })
                         .text_size(11)
                         .muted();
                 });
@@ -197,7 +214,7 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 (Tab::Watchtower, IconName::Warning, app
                     .wt_report
                     .as_ref()
-                    .map_or(0, |r| r.findings.len())),
+                    .map_or(0, crate::views::watchtower::state::unread_count)),
                 (Tab::Sends, IconName::Send, 0),
                 (Tab::Accounts, IconName::Users, 0),
                 (Tab::Settings, IconName::Settings, 0),
@@ -210,12 +227,20 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     let hk = key_hint(&(idx + 1).to_string());
                     let nav_tip = match (*tab, *badge) {
                         (Tab::Vault, n) if n > 0 => {
-                            format!("{label}（{hk}）· 全部账户未删除条目共 {n} 条")
+                            if is_en() {
+                                format!("{label} ({hk}) · {n} active items across all accounts")
+                            } else {
+                                format!("{label}（{hk}）· 全部账户未删除条目共 {n} 条")
+                            }
                         }
                         (Tab::Watchtower, n) if n > 0 => {
-                            format!("{label}（{hk}）· 风险检出项共 {n} 项（单条可命中多项）")
+                            if is_en() {
+                                format!("{label} ({hk}) · {n} findings (an item may match multiple)")
+                            } else {
+                                format!("{label}（{hk}）· 风险检出项共 {n} 项（单条可命中多项）")
+                            }
                         }
-                        _ => format!("{label}（{hk}）"),
+                        _ => if is_en() { format!("{label} ({hk})") } else { format!("{label}（{hk}）") },
                     };
                     ui.key(label, |ui| {
                         let sel = selected;
@@ -314,9 +339,9 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     ui.row().gap(6).items_center().children(|ui| {
                         ui.container(Style::row().w(7).h(7).rounded(999).bg(success))
                             .children(|_| {});
-                        ui.text("保险库").text_size(11).muted();
+                        ui.text(tr("保险库")).text_size(11).muted();
                     });
-                    ui.text("已解锁").text_size(11).text_color(success);
+                    ui.text(tr("已解锁")).text_size(11).text_color(success);
                 });
                 divider_h(ui, border);
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
@@ -326,27 +351,31 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             .container(Style::row().gap(6).items_center().px(4).py(2).rounded(4).bg(warn_color.alpha(0.10)))
                             .children_with_response(|ui| {
                                 ui.icon(IconName::Clipboard).size(12).text_color(warn_color);
-                                ui.text(format!("剪贴板 {clipboard_left} 秒后清空"))
+                                ui.text(if is_en() {
+                                    format!("Clipboard clears in {clipboard_left}s")
+                                } else {
+                                    format!("剪贴板 {clipboard_left} 秒后清空")
+                                })
                                     .text_size(11)
                                     .text_color(warn_color);
                             });
-                        ui.tooltip(&resp, "点击立即清空剪贴板");
+                        ui.tooltip(&resp, tr("点击立即清空剪贴板"));
                         if resp.clicked() {
                             clear_clip_now = true;
                         }
                     } else {
                         ui.row().gap(6).items_center().children(|ui| {
                             ui.icon(IconName::Clipboard).size(12);
-                            ui.text("剪贴板干净").text_size(11).muted();
+                            ui.text(tr("剪贴板干净")).text_size(11).muted();
                         });
                     }
                     ui.row().gap(4).items_center().children(|ui| {
                         // 明暗切换。
                         let dark_next = app.set_theme != keyvault_core::config::ThemeMode::Dark;
                         let (icon, tip) = if dark_next {
-                            (IconName::Moon, "切换到深色")
+                            (IconName::Moon, tr("切换到深色"))
                         } else {
-                            (IconName::Sun, "切换到浅色")
+                            (IconName::Sun, tr("切换到浅色"))
                         };
                         if ui.button("")
                             .ghost()
@@ -359,7 +388,11 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             toggle_dark = Some(dark_next);
                         }
                         // 快速锁定。
-                        let lock_tip = format!("立即锁定（{}）", key_hint("L"));
+                        let lock_tip = if is_en() {
+                            format!("Lock now ({})", key_hint("L"))
+                        } else {
+                            format!("立即锁定（{}）", key_hint("L"))
+                        };
                         if ui
                             .button("")
                             .ghost()
@@ -391,8 +424,8 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     app.clear_clipboard_now();
                     app.push_toast(
                         crate::toast_state::ToastTone::Info,
-                        "剪贴板已清空",
-                        "已手动清除剪贴板内容",
+                        tr("剪贴板已清空"),
+                        tr("已手动清除剪贴板内容"),
                     );
                 }
             });

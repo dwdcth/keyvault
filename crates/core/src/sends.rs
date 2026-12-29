@@ -15,13 +15,13 @@
 //!   列表（`accessed` 取 `accessCount`）；
 //! - [`delete_remote_send`]：`DELETE /api/sends/{id}`。
 //!
-//! ## 密文形态（Clean-Room 约定）
+//! ## 密文形态
 //!
-//! 官方协议中 Send 字段全部以 Send key 加密、客户端 list 时先解包 Send key
-//! 再解字段。本实现的服务端（含 mock）**直接以用户密钥回传字段密文**，
-//! [`list_remote_sends`] 不经 RSA 解包（mock 服务器持有用户密钥即可构造响应）。
-//! 创建路径仍按官方形态（Send key 加密字段 + `key: 4.` 包装），两条路径
-//! 的密文形态互不依赖。
+//! [`list_remote_sends`] 优先用会话 RSA 私钥解包 `key`（`4.` 形态）得到
+//! Send key 后解密各字段；若 `key` 缺失或解包失败，则回退用户密钥以兼容
+//! 旧版 mock 响应。Text Send（`type == 0`）与 File Send（`type == 1`）
+//! 均纳入列表（File Send 映射为 `mime = "application/octet-stream"`，
+//! `text = "[文件] <fileName>"` 及可选大小）。
 //!
 //! 无 Bitwarden 会话（未登录）：全部返回 [`CoreError::Other`]（含
 //! 「未登录 Bitwarden 账户」），UI 层据此优雅回退本地草稿模式
@@ -34,7 +34,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::bitwarden::{BitwardenClient, EncString, UserKey};
+use crate::bitwarden::{BitwardenClient, EncString, UserKey, rsa_private_decrypt};
 use crate::error::CoreError;
 use crate::model::{SecretString, SendItem};
 
@@ -73,6 +73,15 @@ struct SendDto {
     /// 附注（EncString 密文）。
     #[serde(default)]
     notes: Option<String>,
+    /// Send 类型（`0` = Text，`1` = File；缺省按 Text 处理）。
+    #[serde(rename = "type", default)]
+    kind: u8,
+    /// 经用户 RSA 公钥包装的 Send key（`4.` 形态）。
+    #[serde(default)]
+    key: Option<String>,
+    /// File Send 载荷（`type == 1`）。
+    #[serde(default)]
+    file: Option<FileSendDto>,
     /// Text Send 载荷（`text` / `password` 均为 EncString 密文）。
     #[serde(default)]
     text: Option<TextDto>,
@@ -109,6 +118,18 @@ struct TextDto {
     password: Option<String>,
 }
 
+/// File Send 载荷。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileSendDto {
+    /// 文件名（EncString 密文）。
+    #[serde(default)]
+    file_name: Option<String>,
+    /// 人类可读文件大小（如 `"1.2 MB"`）。
+    #[serde(default)]
+    size_name: Option<String>,
+}
+
 // ===== 云端动作 =====
 
 /// 创建 Text Send 并返回分享链接（签名冻结契约）。
@@ -124,12 +145,13 @@ pub fn create_remote_send(client: &mut BitwardenClient, draft: &SendItem) -> Res
     crate::bitwarden::send_extra::create_remote_send_opts(client, draft, false)
 }
 
-/// 拉取云端 Sends：`GET /api/sends` → 字段解密（用户密钥形态，见模块文档）。
+/// 拉取云端 Sends：`GET /api/sends` → RSA 解包 Send key（缺失或失败回退
+/// 用户密钥）→ 解密 Text 与 File Sends。
 ///
-/// 单条解密失败（密文损坏 / 缺正文）→ **静默跳过该条**（与 `sync` 模块的
-/// 脏数据隔离策略一致，不让一条脏数据毁掉整个列表）。
+/// 单条解密失败（密文损坏 / 缺正文或文件名）→ **静默跳过该条**（与 `sync`
+/// 模块的脏数据隔离策略一致，不让一条脏数据毁掉整个列表）。
 pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, CoreError> {
-    let (user_key, _, _) = client.send_session()?;
+    let (user_key, private_key, _) = client.send_session()?;
     let response = client.send_list()?;
     // P0-2：官方信封 `{"object":"list","data":[...]}`；旧裸数组形态兼容。
     let value: serde_json::Value = serde_json::from_str(&response).map_err(CoreError::from)?;
@@ -147,33 +169,61 @@ pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, Core
 
     let mut sends = Vec::with_capacity(dtos.len());
     for dto in dtos {
-        let name = decrypt_field(user_key, &dto.name);
-        let text = dto
-            .text
-            .as_ref()
-            .and_then(|payload| payload.text.as_deref())
-            .and_then(|raw| decrypt_field(user_key, raw));
-        let (Some(name), Some(text)) = (name, text) else {
-            // 名称或正文解密失败 / 缺正文 → 跳过该条。
+        let key = decrypt_send_key(dto.key.as_deref(), private_key, user_key);
+        let Some(name) = decrypt_field(&key, &dto.name) else {
             continue;
+        };
+        let is_file = dto.kind == 1 || (dto.text.is_none() && dto.file.is_some());
+        let (mime, text) = if is_file {
+            let Some(file_dto) = dto.file.as_ref() else {
+                continue;
+            };
+            let Some(file_name) = file_dto
+                .file_name
+                .as_deref()
+                .and_then(|raw| decrypt_field(&key, raw))
+            else {
+                continue;
+            };
+            let size_name = file_dto
+                .size_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let display = match size_name {
+                Some(size) => format!("[文件] {file_name} ({size})"),
+                None => format!("[文件] {file_name}"),
+            };
+            ("application/octet-stream".to_owned(), display)
+        } else {
+            let Some(text) = dto
+                .text
+                .as_ref()
+                .and_then(|payload| payload.text.as_deref())
+                .and_then(|raw| decrypt_field(&key, raw))
+            else {
+                // 正文解密失败 / 缺正文 → 跳过该条。
+                continue;
+            };
+            ("text/plain".to_owned(), text)
         };
         // 口令：顶层 `password` 优先（官方位置），回退旧 `text.password`。
         let password = dto
             .password
             .as_deref()
             .or_else(|| dto.text.as_ref().and_then(|payload| payload.password.as_deref()))
-            .and_then(|raw| decrypt_field(user_key, raw))
+            .and_then(|raw| decrypt_field(&key, raw))
             .map(SecretString::new);
         let notes = dto
             .notes
             .as_deref()
-            .and_then(|raw| decrypt_field(user_key, raw))
+            .and_then(|raw| decrypt_field(&key, raw))
             .unwrap_or_default();
         sends.push(SendItem {
             id: dto.id,
             name,
             text: SecretString::new(text),
-            mime: "text/plain".to_owned(),
+            mime,
             notes,
             password,
             max_accesses: dto.max_access_count,
@@ -193,6 +243,23 @@ pub fn delete_remote_send(client: &BitwardenClient, send_id: &str) -> Result<(),
 
 // ===== 内部辅助 =====
 
+/// 解包 Send key（`4.` RSA-OAEP-SHA1 包装 → 64B `UserKey`）；缺失或解包失败
+/// 时回退用户密钥（兼容以用户密钥直接加密字段的旧 mock 响应）。
+fn decrypt_send_key<'a>(
+    dto_key: Option<&str>,
+    private_key: &rsa::PrivateKey,
+    user_key: &'a UserKey,
+) -> std::borrow::Cow<'a, UserKey> {
+    let unwrapped = dto_key
+        .and_then(|raw| EncString::parse(raw).ok())
+        .and_then(|enc| rsa_private_decrypt(private_key, &enc).ok())
+        .and_then(|raw| UserKey::from_raw_64(&raw).ok());
+    match unwrapped {
+        Some(send_key) => std::borrow::Cow::Owned(send_key),
+        None => std::borrow::Cow::Borrowed(user_key),
+    }
+}
+
 /// 解密单字段（`None` = 密文非法 / 解密失败信号，调用方按跳过处理）。
 fn decrypt_field(key: &UserKey, raw: &str) -> Option<String> {
     let enc = EncString::parse(raw).ok()?;
@@ -208,7 +275,9 @@ mod tests {
 
     use rsa::pkcs8::EncodePrivateKey;
 
-    use crate::bitwarden::{KdfType, MasterKey, PreloginResponse, rsa_private_decrypt};
+    use crate::bitwarden::{
+        KdfType, MasterKey, PreloginResponse, rsa_private_decrypt, rsa_public_wrap,
+    };
 
     /// mock 服务器记录的一个请求（方法 / 路径 / 请求体 / Bearer 头）。
     #[derive(Debug, Clone)]
@@ -568,5 +637,78 @@ mod tests {
         for message in &messages {
             assert!(message.contains("未登录 Bitwarden 账户"), "实际: {message}");
         }
+    }
+
+    /// RSA `send_key` 解包 + File Send 纳入列表（含 `sizeName` 与缺省分支）。
+    #[test]
+    fn list_remote_sends_unwraps_rsa_key_and_includes_file_sends() {
+        let (fixture, prelogin, token) = login_fixture();
+        let text_key_raw: Vec<u8> = (20_u8..84).collect();
+        let text_key = UserKey::from_raw_64(&text_key_raw).expect("text send key");
+        let file_key_raw: Vec<u8> = (30_u8..94).collect();
+        let file_key = UserKey::from_raw_64(&file_key_raw).expect("file send key");
+        let wrap = |raw: &[u8]| {
+            rsa_public_wrap(&fixture.private_key.to_public_key(), raw)
+                .expect("rsa wrap")
+                .to_ciphertext()
+        };
+        let enc = |key: &UserKey, plain: &str| {
+            key.encrypt_str(plain).expect("encrypt").to_ciphertext()
+        };
+        let list_body = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "rsa-text-1", "type": 0, "key": wrap(&text_key_raw),
+                    "name": enc(&text_key, "RSA 文本"),
+                    "notes": enc(&text_key, "RSA 附注"),
+                    "text": { "text": enc(&text_key, "独立密钥正文") },
+                    "password": enc(&text_key, "独立口令"),
+                },
+                {
+                    "id": "rsa-file-1", "type": 1, "key": wrap(&file_key_raw),
+                    "name": enc(&file_key, "报告发送"),
+                    "notes": enc(&file_key, "PDF 附注"),
+                    "file": {
+                        "fileName": enc(&file_key, "report.pdf"),
+                        "sizeName": "1.5 MB",
+                    },
+                    "password": enc(&file_key, "文件口令"),
+                },
+                {
+                    "id": "rsa-file-2", "type": 1, "key": wrap(&file_key_raw),
+                    "name": enc(&file_key, "无大小发送"),
+                    "file": { "fileName": enc(&file_key, "notes.txt") },
+                },
+            ],
+        })
+        .to_string();
+        let server = MockServer::start(
+            move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/identity/accounts/prelogin") => ("200 OK".to_owned(), prelogin.clone()),
+                ("POST", "/identity/connect/token") => ("200 OK".to_owned(), token.clone()),
+                ("GET", "/api/sends") => ("200 OK".to_owned(), list_body.clone()),
+                _ => ("404 Not Found".to_owned(), "{}".to_owned()),
+            },
+            3,
+        );
+        let client = logged_in_client(&server.base_url, &fixture);
+        let sends = list_remote_sends(&client).expect("list_remote_sends 失败");
+        assert_eq!(sends.len(), 3, "实际: {sends:?}");
+        assert_eq!(sends[0].id, "rsa-text-1");
+        assert_eq!(sends[0].mime, "text/plain");
+        assert_eq!(sends[0].name, "RSA 文本");
+        assert_eq!(sends[0].text.as_str(), "独立密钥正文");
+        assert_eq!(sends[0].notes, "RSA 附注");
+        assert_eq!(sends[0].password.as_ref().map(SecretString::as_str), Some("独立口令"));
+        assert_eq!(sends[1].id, "rsa-file-1");
+        assert_eq!(sends[1].mime, "application/octet-stream");
+        assert_eq!(sends[1].name, "报告发送");
+        assert_eq!(sends[1].text.as_str(), "[文件] report.pdf (1.5 MB)");
+        assert_eq!(sends[1].notes, "PDF 附注");
+        assert_eq!(sends[1].password.as_ref().map(SecretString::as_str), Some("文件口令"));
+        assert_eq!(sends[2].id, "rsa-file-2");
+        assert_eq!(sends[2].mime, "application/octet-stream");
+        assert_eq!(sends[2].text.as_str(), "[文件] notes.txt");
     }
 }

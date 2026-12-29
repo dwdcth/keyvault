@@ -166,6 +166,7 @@ mod tests {
             archived_at: None,
             password_history: Vec::new(),
             uri_match_modes: Default::default(),
+            custom_icon: None,
         };
         it.updated_at = chrono::DateTime::from_timestamp(updated, 0).unwrap();
         it.created_at = chrono::DateTime::from_timestamp(updated - 1000, 0).unwrap();

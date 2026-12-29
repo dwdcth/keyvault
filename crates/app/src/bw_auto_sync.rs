@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use keyvault_core::model::{AccountKind, ItemKind, SyncAccountPrefs, SyncMode, Vault};
 
 use crate::app::KeyVaultApp;
-use crate::views::accounts::{matches_passkey, start_auto_push_if_ready, start_sync_worker};
+use crate::views::accounts::{matches_passkey, start_auto_push_if_ready};
+use crate::views::accounts_sync::start_sync_worker_with_session;
 
 const MAX_AUTO_SYNC_FAILURES: u32 = 3;
 const MIN_BACKOFF_MINS: u32 = 5;
@@ -194,14 +195,32 @@ fn push_fingerprint(vault: &Vault, account_id: &str, skip_ids: &HashSet<String>)
                 false
             }
         };
-        if matches_passkey(item, &vault.passkeys) {
-            continue;
-        }
         has_pushable = true;
         let mut h = DefaultHasher::new();
         item.id.hash(&mut h);
         item.updated_at.timestamp_millis().hash(&mut h);
         is_dirty.hash(&mut h);
+        // P1-22：不再跳过关联 Passkey 的登录条目；将匹配 Passkey 的数量、ID 与计数器纳入指纹，
+        // 新增 / 更新 / 移除 Passkey 时自动触发防抖推送。
+        if matches_passkey(item, &vault.passkeys) {
+            let mut pk_count = 0_usize;
+            let mut pk_digest = 0_u64;
+            for pk in &vault.passkeys {
+                if item
+                    .urls
+                    .iter()
+                    .any(|url| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
+                {
+                    pk_count += 1;
+                    let mut ph = DefaultHasher::new();
+                    pk.id.hash(&mut ph);
+                    pk.sign_count.hash(&mut ph);
+                    pk_digest = pk_digest.wrapping_add(ph.finish());
+                }
+            }
+            pk_count.hash(&mut h);
+            pk_digest.hash(&mut h);
+        }
         digest = digest.wrapping_add(h.finish());
     }
     (has_pushable, digest)
@@ -242,12 +261,25 @@ fn backoff_duration(interval_mins: u32, consecutive_failures: u32) -> Duration {
     Duration::from_secs(base_secs.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_SECS))
 }
 
-/// 判定某 Bitwarden 账户当前时刻是否需要自动发起同步。
+/// 判定某 Bitwarden 账户当前时刻是否需要自动发起同步（测试辅助）。
+#[cfg(test)]
 fn is_account_due(prefs: &SyncAccountPrefs, state: Option<AttemptState>, now: Instant) -> bool {
-    if !prefs.auto_sync || !prefs.remember_password {
+    is_account_due_with_refresh(prefs, state, now, false)
+}
+
+/// 同 [`is_account_due`]，但在持有匹配 `refresh_token` 会话时免 `saved_password` 续期拉取。
+fn is_account_due_with_refresh(
+    prefs: &SyncAccountPrefs,
+    state: Option<AttemptState>,
+    now: Instant,
+    has_refresh_session: bool,
+) -> bool {
+    if !prefs.auto_sync {
         return false;
     }
-    if prefs.saved_password.as_ref().is_none_or(|s| s.is_empty()) {
+    let has_saved_pw =
+        prefs.remember_password && prefs.saved_password.as_ref().is_some_and(|s| !s.is_empty());
+    if !has_saved_pw && !has_refresh_session {
         return false;
     }
     let Some(state) = state else {
@@ -277,16 +309,23 @@ pub fn has_periodic_enabled(app: &KeyVaultApp) -> bool {
     let guard = lock_tracker();
     let active_tracker = guard.as_ref().filter(|t| t.epoch == app.lock_epoch);
     vault.accounts.iter().any(|acc| {
-        if acc.locked || !matches!(acc.kind, AccountKind::Bitwarden { .. }) {
+        if acc.locked {
             return false;
         }
+        let AccountKind::Bitwarden { server_url, .. } = &acc.kind else {
+            return false;
+        };
         let Some(p) = vault.sync_state.account_prefs.get(&acc.id) else {
             return false;
         };
-        if !p.auto_sync
-            || !p.remember_password
-            || p.saved_password.as_ref().is_none_or(|s| s.is_empty())
-        {
+        let has_saved_pw =
+            p.remember_password && p.saved_password.as_ref().is_some_and(|s| !s.is_empty());
+        let has_refresh = app.bw_session_account.as_deref() == Some(acc.id.as_str())
+            && app.bw_session.as_ref().is_some_and(|c| {
+                c.refresh_token().is_some()
+                    && c.base_url().trim_end_matches('/') == server_url.trim_end_matches('/')
+            });
+        if !p.auto_sync || (!has_saved_pw && !has_refresh) {
             return false;
         }
         let failures = active_tracker
@@ -340,10 +379,22 @@ pub fn poll(app: &mut KeyVaultApp) {
                 continue;
             };
             let state = tracker.attempts.get(&account.id).copied();
+            let matching_session = (app.bw_session_account.as_deref() == Some(account.id.as_str()))
+                .then_some(app.bw_session.as_ref())
+                .flatten()
+                .filter(|c| {
+                    c.refresh_token().is_some()
+                        && c.base_url().trim_end_matches('/') == server_url.trim_end_matches('/')
+                })
+                .cloned();
             if picked_pull.is_none()
-                && is_account_due(prefs, state, now)
-                && let Some(pw) = prefs.saved_password.as_ref()
+                && is_account_due_with_refresh(prefs, state, now, matching_session.is_some())
             {
+                let pw = if prefs.remember_password {
+                    prefs.saved_password.clone().unwrap_or_default()
+                } else {
+                    keyvault_core::model::SecretString::default()
+                };
                 let failures = state.map_or(0, |s| s.consecutive_failures);
                 tracker.attempts.insert(
                     account.id.clone(),
@@ -356,7 +407,8 @@ pub fn poll(app: &mut KeyVaultApp) {
                     account.id.clone(),
                     server_url.clone(),
                     email.clone(),
-                    pw.clone(),
+                    pw,
+                    matching_session,
                 ));
             }
             if prefs.auto_sync && vault.sync_mode(&account.id) == SyncMode::Bidirectional {
@@ -376,15 +428,16 @@ pub fn poll(app: &mut KeyVaultApp) {
         (picked_pull, picked_push)
     };
 
-    if let Some((account_id, server_url, email, password)) = pull_candidate {
+    if let Some((account_id, server_url, email, password, existing_session)) = pull_candidate {
         app.sync_busy = true;
-        start_sync_worker(
+        start_sync_worker_with_session(
             &bus,
             app.lock_epoch,
             account_id,
             server_url,
             email,
             password,
+            existing_session,
             None,
             true,
         );
@@ -405,6 +458,7 @@ mod tests {
             auto_sync_interval_mins: mins,
             bidirectional: false,
             saved_password: pw.map(SecretString::new),
+            bw_refresh_token: None,
         }
     }
 
@@ -491,6 +545,7 @@ mod tests {
                     auto_sync_interval_mins: 15,
                     bidirectional: true,
                     saved_password: Some(SecretString::new("kept-secret")),
+                    bw_refresh_token: None,
                 },
             );
         }
@@ -510,5 +565,42 @@ mod tests {
         assert!(!saved.auto_sync);
         assert!(!saved.bidirectional);
         clear_account(&acc_id);
+    }
+
+    #[test]
+    fn push_fingerprint_includes_passkeys_and_refresh_due_works() {
+        let t0 = Instant::now();
+        assert!(is_account_due_with_refresh(&prefs(false, true, 15, None), None, t0, true));
+        assert!(!is_account_due_with_refresh(&prefs(false, false, 15, None), None, t0, true));
+
+        let mut vault = Vault::default();
+        vault.set_sync_mode("bw", SyncMode::Bidirectional);
+        let app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
+        let mut item = app.vault.as_ref().unwrap().items[0].clone();
+        item.urls = vec!["https://example.com".to_owned()];
+        item.kind = ItemKind::Login(Default::default());
+        vault.items.push(item);
+
+        let (has0, fp0) = push_fingerprint(&vault, "bw", &HashSet::new());
+        assert!(has0);
+        vault.passkeys.push(keyvault_core::passkeys::PasskeyCredential {
+            id: "pk-1".to_owned(),
+            raw_id: vec![1],
+            rp_id: "example.com".to_owned(),
+            user_name: "u".to_owned(),
+            user_display_name: "U".to_owned(),
+            user_id: vec![1],
+            alg: keyvault_core::passkeys::PasskeyAlg::Es256,
+            private_key: SecretString::new("pem"),
+            cose_public_key: vec![],
+            sign_count: 1,
+            created_at: chrono::Utc::now(),
+        });
+        let (has1, fp1) = push_fingerprint(&vault, "bw", &HashSet::new());
+        assert!(has1, "关联 Passkey 的登录条目不得从自动推送指纹中跳过");
+        assert_ne!(fp0, fp1, "新增 Passkey 应改变指纹以触发防抖推送");
+        vault.passkeys[0].sign_count = 2;
+        let (_, fp2) = push_fingerprint(&vault, "bw", &HashSet::new());
+        assert_ne!(fp1, fp2, "更新 Passkey 应改变指纹以触发防抖推送");
     }
 }

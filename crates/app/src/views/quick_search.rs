@@ -29,7 +29,7 @@ use keyvault_core::model::{ItemKind, VaultItem};
 use keyvault_core::search::SearchFilter;
 
 use crate::app::KeyVaultApp;
-use crate::i18n::tr;
+use crate::i18n::{is_en, tr};
 use crate::theme::empty_state;
 use crate::views::modals_reprompt::{self, PendingSecret};
 // Track 2 公共判定（vault/mod.rs re-export）：条目开启 reprompt 且不在
@@ -65,24 +65,20 @@ struct QuickSearchLocal {
     prev_query: String,
     /// Auto-Type 模式（直达热键触发；仅显示可输入条目，Enter 直接自动输入）。
     autotype_mode: bool,
-    /// 命中缓存（Wave 8：`(保险库签名, 锁定纪元, query)` 一致时复用，
-    /// 指针移动 / TOTP 倒计时重绘帧不再全量字符串匹配）。
+    /// Auto-Type 触发时捕获的活动窗口标题（仅用于内存排序，不记录日志）。
+    window_title: Option<String>,
+    /// 命中缓存（签名/纪元/query/模式/窗口标题一致时复用）。
     cache: Option<HitsCache>,
 }
 
 /// 命中结果缓存条目。
 #[derive(Debug, Clone)]
 struct HitsCache {
-    /// 计算时的保险库签名（条目数 / 回收站数 / 最新更新时间）。
     stamp: (usize, usize, i64),
-    /// 计算时的锁定纪元。
     epoch: u64,
-    /// 搜索词。
     query: String,
-    /// 计算时的模式（P1-11：Auto-Type 模式在 take(8) **前**过滤，两模式
-    /// 命中快照不同，缓存按模式区分）。
     autotype: bool,
-    /// 命中快照（前 8 条）。
+    window_title: Option<String>,
     hits: Vec<Hit>,
 }
 
@@ -204,6 +200,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if trigger || auto_type_trigger {
         state = QuickSearchLocal::default();
         state.autotype_mode = auto_type_trigger;
+        if auto_type_trigger {
+            state.window_title = crate::autotype::window::peek_last_title();
+        }
         ui.open_dialog("quick_search");
     }
 
@@ -220,11 +219,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
             // ===== 搜索输入框（自动聚焦；高级限定语法自动生效） =====
             ui.text_input(&mut state.query)
-                .placeholder(if state.autotype_mode {
+                .placeholder(tr(if state.autotype_mode {
                     "Auto-Type 模式 · 搜索后 Enter 直接自动输入"
                 } else {
                     "搜索或 user: / site: / tag: / has:totp …"
-                })
+                }))
                 .icon(IconName::Search)
                 .autofocus()
                 .w_fill();
@@ -245,6 +244,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     && c.epoch == app.lock_epoch
                     && c.query == state.query
                     && c.autotype == state.autotype_mode
+                    && c.window_title == state.window_title
             }) {
                 cache.hits
             } else {
@@ -260,9 +260,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         } else {
                             let mut recents: Vec<&VaultItem> =
                                 vault.items.iter().filter(|i| !i.deleted).collect();
+                            let win_title = state.autotype_mode.then_some(state.window_title.as_deref()).flatten();
                             recents.sort_by(|a, b| {
-                                b.favorite
-                                    .cmp(&a.favorite)
+                                let score_a = win_title.map_or((0, 0), |t| crate::autotype::window::match_score_key(a, t));
+                                let score_b = win_title.map_or((0, 0), |t| crate::autotype::window::match_score_key(b, t));
+                                score_b
+                                    .cmp(&score_a)
+                                    .then_with(|| b.favorite.cmp(&a.favorite))
                                     .then_with(|| b.updated_at.cmp(&a.updated_at))
                             });
                             recents
@@ -287,6 +291,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 epoch: app.lock_epoch,
                 query: state.query.clone(),
                 autotype: state.autotype_mode,
+                window_title: state.window_title.clone(),
                 hits: hits.clone(),
             });
             let has_results = !hits.is_empty();
@@ -312,16 +317,21 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 empty_state(
                     ui,
                     IconName::Search,
-                    if query_active { tr("无匹配条目") } else { "密码库为空" },
-                    if query_active {
+                    tr(if query_active { "无匹配条目" } else { "密码库为空" }),
+                    tr(if query_active {
                         "调整关键词，或试试 user: / site: / tag: / has:totp 等限定语法"
                     } else {
                         "先新建条目后即可在此快速检索"
-                    },
+                    }),
                 );
             } else {
                 if !query_active {
-                    ui.text("常用 / 最近更新 · 输入关键词实时过滤").text_sm().muted();
+                    let subtitle = tr(if state.autotype_mode && state.window_title.is_some() {
+                        "已按当前活动窗口匹配排序 · 输入关键词过滤"
+                    } else {
+                        "常用 / 最近更新 · 输入关键词实时过滤"
+                    });
+                    ui.text(subtitle).text_sm().muted();
                 }
                 ui.column().gap(2).children(|ui| {
                     let mut row_clicked: Option<usize> = None;
@@ -365,19 +375,20 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                     .muted()
                                     .truncate()
                                     .w(112);
-                                ui.badge(hit.kind_label).tone(Tone::Neutral);
+                                ui.badge(tr(hit.kind_label)).tone(Tone::Neutral);
                                 if hit.has_totp {
                                     ui.badge("TOTP").tone(Tone::Accent);
                                 }
-                                let at_tip = format!("自动输入（{}）", super::keyboard::key_hint("Enter"));
+                                let (k_enter, k_open, k_edit) = (super::keyboard::key_hint("Enter"), super::keyboard::key_hint("O"), super::keyboard::key_hint("E"));
+                                let at_tip = if is_en() { format!("Auto-Type ({k_enter})") } else { format!("自动输入（{k_enter}）") };
                                 if ui.button("").ghost().small().icon_only().icon(IconName::Keyboard).tooltip(&at_tip).clicked() {
                                     autotype_clicked = Some(idx);
                                 }
-                                let edit_tip = format!("编辑条目（{}）", super::keyboard::key_hint("E"));
+                                let edit_tip = if is_en() { format!("Edit item ({k_edit})") } else { format!("编辑条目（{k_edit}）") };
                                 if ui.button("").ghost().small().icon_only().icon(IconName::Edit).tooltip(&edit_tip).clicked() {
                                     edit_clicked = Some(idx);
                                 }
-                                let open_tip = format!("打开网址（{}）", super::keyboard::key_hint("O"));
+                                let open_tip = if is_en() { format!("Open URL ({k_open})") } else { format!("打开网址（{k_open}）") };
                                 if ui.button("").ghost().small().icon_only().icon(IconName::Globe).tooltip(&open_tip).clicked() {
                                     open_url_clicked = Some(idx);
                                 }
@@ -406,7 +417,15 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     }
                 });
                 let hint = if state.autotype_mode {
-                    "↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭".to_owned()
+                    tr("↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭").to_owned()
+                } else if is_en() {
+                    format!(
+                        "↑/↓ Move · Enter Primary · Shift+Enter User · {} Auto-Type · {} Edit · {} TOTP · {} URL · Esc Close",
+                        super::keyboard::key_hint("Enter"),
+                        super::keyboard::key_hint("E"),
+                        super::keyboard::key_hint("T"),
+                        super::keyboard::key_hint("O"),
+                    )
                 } else {
                     format!(
                         "↑/↓ 选择 · Enter 主字段 · Shift+Enter 用户名 · {} 自动输入 · {} 编辑 · {} TOTP · {} 网址 · Esc 关闭",
@@ -458,16 +477,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 None
             };
             match action {
-                Some(QuickAction::Close) => ui.close_dialog("quick_search"),
+                Some(QuickAction::Close) => {
+                    crate::autotype::window::clear_last_target();
+                    ui.close_dialog("quick_search");
+                }
                 Some(QuickAction::CopyUsername) => {
                     if let Some(id) = target
                         && let Some(username) = app.item(Some(&id)).map(|item| item.username.clone())
                     {
                         if username.is_empty() {
-                            app.toast_err(tr("无用户名"), "该条目未填写用户名");
+                            app.toast_err(tr("无用户名"), tr("该条目未填写用户名"));
                         } else {
                             // 用户名保持模板展开语义（Wave 8 行为）。
-                            copy_expanding(app, &id, &username, "用户名", true);
+                            copy_expanding(app, &id, &username, tr("用户名"), true);
                             ui.close_dialog("quick_search");
                         }
                     }
@@ -497,12 +519,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 Some((value, label)) if !value.trim().is_empty() => {
                                     // P1-11：主字段（密码 / 卡号 / 备注…）是原始
                                     // 秘密值——逐字复制，不做 `{...}` 二次展开。
-                                    copy_expanding(app, &id, &value, label, false);
+                                    copy_expanding(app, &id, &value, tr(label), false);
                                     ui.close_dialog("quick_search");
                                 }
                                 _ => app.toast_err(
                                     tr("该条目没有可复制的主字段"),
-                                    "试试 Shift+Enter 复制用户名，或选择其他条目",
+                                    tr("试试 Shift+Enter 复制用户名，或选择其他条目"),
                                 ),
                             },
                         }
@@ -518,8 +540,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 .and_then(|item| item.totp.as_ref())
                                 .map(|config| keyvault_core::totp::code(config, unix_now()));
                             match code {
-                                Some(code) => app.copy_secret(&code, "TOTP 验证码"),
-                                None => app.toast_err(tr("无 TOTP"), "该条目未配置动态验证码"),
+                                Some(code) => app.copy_secret(&code, tr("TOTP 验证码")),
+                                None => app.toast_err(tr("无 TOTP"), tr("该条目未配置动态验证码")),
                             }
                         }
                     }
@@ -536,14 +558,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 crate::views::vault::detail::open_url(app, &url);
                                 ui.close_dialog("quick_search");
                             }
-                            None => app.toast_err(tr("无网址"), "该条目未配置网址"),
+                            None => app.toast_err(tr("无网址"), tr("该条目未配置网址")),
                         }
                     }
                 }
                 Some(QuickAction::Edit) => {
                     if let Some(id) = target {
                         if app.item(Some(&id)).is_none() {
-                            app.toast_err("条目已不存在", "请重新搜索后再试");
+                            app.toast_err(tr("条目已不存在"), tr("请重新搜索后再试"));
                             ui.close_dialog("quick_search");
                         } else {
                             let needs = needs_reprompt(app, &id);
@@ -594,7 +616,8 @@ fn copy_expanding(app: &mut KeyVaultApp, item_id: &str, value: &str, label: &str
     match expanded {
         Some(Ok(text)) => app.copy_secret(&text, label),
         Some(Err(())) => {
-            app.toast_err("占位符展开失败", format!("{label}含无法解析的占位符，已复制原值"));
+            let msg = if is_en() { format!("{label} contains an unresolved placeholder; copied raw value") } else { format!("{label}含无法解析的占位符，已复制原值") };
+            app.toast_err(tr("占位符展开失败"), msg);
             app.copy_secret(value, label);
         }
         None => app.copy_secret(value, label),
@@ -641,6 +664,7 @@ mod tests {
             archived_at: None,
             password_history: Vec::new(),
             uri_match_modes: Default::default(),
+            custom_icon: None,
         }
     }
 

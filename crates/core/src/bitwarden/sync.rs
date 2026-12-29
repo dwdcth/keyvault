@@ -436,6 +436,7 @@ fn cipher_to_item(
     archived_at: cipher.archived_date,
     password_history,
     uri_match_modes,
+    custom_icon: None,
     };
     let mapping = CipherMapping {
         cipher_id: cipher.id.clone(),

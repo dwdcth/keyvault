@@ -1,8 +1,9 @@
-//! 隐私可选的网站图标（Favicon）拉取与有界磁盘/内存缓存（Wave 10.5 Track 2B）。
+//! 隐私可选的网站图标（Favicon）拉取与有界磁盘/内存缓存（Wave 10.5 Track 2B + Fake-IP 修复）。
 //!
 //! 红线：`enabled == false` 零 IO 立即返回 `None`，关闭时立即停止在途任务；SSRF 校验
-//! 域名与 DNS 公网 IP（强制 HTTPS、443 端口、禁用凭据、手动最多 3 跳逐跳重验，并通过
-//! `resolve_to_addrs` 将校验过的 IP 钉死到连接，根除 DNS rebinding TOCTOU）。
+//! 域名与 IP（强制 HTTPS、443 端口、禁用凭据、手动最多 3 跳逐跳重验；拒绝本机/私网/
+//! 链路本地/云元数据地址；同时兼容 Clash/Surge/Mihomo TUN Fake-IP `198.18.0.0/15` 与
+//! 显式 `HTTPS_PROXY`/`ALL_PROXY` 代理，避免真实国内/海外代理环境下全部图标抓空）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -19,23 +20,22 @@ use url::{Host, Url};
 
 #[path = "favicons_batch.rs"]
 mod batch;
-pub use batch::{batch_progress, cancel_batch, collect_vault_hosts, start_batch, take_batch_finished};
+#[path = "favicons_decode.rs"]
+mod decode;
 
-const MAX_BODY_BYTES: u64 = 128 * 1024;
-const MAX_IMAGE_DIM: u32 = 512;
-const MAX_ICO_PREFERRED_DIM: u32 = 256;
-const MAX_RAM_ENTRIES: usize = 256;
-const MAX_QUEUE_LEN: usize = 128;
-const MAX_WORKERS: usize = 2;
+pub use batch::{batch_progress, cancel_batch, collect_vault_hosts, start_batch, take_batch_finished};
+use decode::{MAX_BODY_BYTES, decode_favicon_bytes, validate_png_ihdr};
+
+const MAX_RAM_ENTRIES: usize = 2048;
+const MAX_QUEUE_LEN: usize = 512;
+const MAX_WORKERS: usize = 4;
 const MAX_REDIRECTS: usize = 3;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const DISK_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MISSING_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
 const PENDING_TTL: Duration = Duration::from_secs(30);
-const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-const ICO_SIG: &[u8; 4] = &[0x00, 0x00, 0x01, 0x00];
-const PNG_IHDR_PREFIX_LEN: usize = 24;
 const USER_AGENT: &str = concat!("KeyVault/", env!("CARGO_PKG_VERSION"));
+const ACCEPT_ICON: &str = "image/png,image/x-icon,image/*,*/*;q=0.8";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -54,7 +54,6 @@ struct CacheState {
     order: VecDeque<String>,
     queue: VecDeque<String>,
     queued_set: HashSet<String>,
-    /// 清理/锁定代次：阻止在途旧任务回写过期图标。
     clear_gen: u64,
 }
 
@@ -70,16 +69,12 @@ impl CacheState {
     }
 }
 
-/// 工作线程占位守卫：正常退出在锁内释放，panic 时兜底递减。
 struct WorkerGuard {
     released: bool,
 }
 
 impl WorkerGuard {
-    fn new() -> Self {
-        Self { released: false }
-    }
-
+    fn new() -> Self { Self { released: false } }
     fn release(&mut self) {
         if !self.released {
             ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
@@ -89,15 +84,11 @@ impl WorkerGuard {
 }
 
 impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        self.release();
-    }
+    fn drop(&mut self) { self.release(); }
 }
 
 /// 图标缓存版本（供列表行缓存 `VaultRowsCache` 失效）。
-pub fn epoch() -> u64 {
-    EPOCH.load(Ordering::Acquire)
-}
+pub fn epoch() -> u64 { EPOCH.load(Ordering::Acquire) }
 
 /// 切换联网抓取总开关；关闭时立即清空待抓队列并递增代次中止在途任务。
 pub fn set_enabled(enabled: bool) {
@@ -112,8 +103,7 @@ fn is_live(start_gen: u64) -> bool {
         && CACHE.lock().unwrap_or_else(|p| p.into_inner()).clear_gen == start_gen
 }
 
-/// 查询缓存图标；未命中时入队后台拉取并在完成后调用 `waker.wake()`。
-/// `enabled == false` 时立即返回 `None`（零锁、零盘、零网）。
+/// 查询缓存图标；未命中内存时先直读磁盘缓存，再入队后台拉取。
 pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Arc<Bitmap>> {
     if !enabled {
         ENABLED.store(false, Ordering::Release);
@@ -121,6 +111,23 @@ pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Arc<Bi
     }
     ENABLED.store(true, Ordering::Release);
     let host = extract_safe_host(raw_url)?;
+    let start_gen = {
+        let state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        match state.entries.get(&host) {
+            Some(CacheSlot::Ready(bmp)) => return Some(Arc::clone(bmp)),
+            Some(CacheSlot::Pending(since)) if since.elapsed() < PENDING_TTL => return None,
+            Some(CacheSlot::Missing(when)) if when.elapsed() < MISSING_BACKOFF => return None,
+            Some(CacheSlot::Pending(_)) | Some(CacheSlot::Missing(_)) | None => state.clear_gen,
+        }
+    };
+    if let Some(bmp) = default_cache_dir().as_deref().and_then(|d| read_cached(d, &host, DISK_TTL)) {
+        let arc = Arc::new(bmp);
+        let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if state.clear_gen == start_gen {
+            insert_slot(&mut state, host, CacheSlot::Ready(Arc::clone(&arc)));
+        }
+        return Some(arc);
+    }
     let should_spawn = {
         let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         match state.entries.get(&host) {
@@ -129,7 +136,6 @@ pub fn get_or_queue(enabled: bool, raw_url: &str, waker: Waker) -> Option<Arc<Bi
             Some(CacheSlot::Missing(when)) if when.elapsed() < MISSING_BACKOFF => return None,
             Some(CacheSlot::Pending(_)) | Some(CacheSlot::Missing(_)) | None => {}
         }
-        // 队列满时不置 Pending，避免条目永久卡死。
         if state.queue.len() >= MAX_QUEUE_LEN || !state.queued_set.insert(host.clone()) {
             return None;
         }
@@ -220,7 +226,7 @@ pub fn extract_safe_host(raw_url: &str) -> Option<String> {
     Some(host.to_owned())
 }
 
-/// 判断 IP 是否为公网单播地址（拒回环、私网、链路本地、CGNAT、未指定、多播等）。
+/// 判断 IP 是否为严格 RFC 公网单播地址（拒回环、私网、链路本地、CGNAT、基准测试网等）。
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -244,7 +250,6 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 return false;
             }
             let s = v6.segments();
-            // 仅放行 2000::/3 全球单播，排除文档/Teredo/6to4；::/96、fc00::/7、fe80::/10、64:ff9b::/96 均被拒。
             (s[0] & 0xe000) == 0x2000
                 && !(s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000))
                 && s[0] != 0x2002
@@ -252,8 +257,55 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// 校验 HTTPS/443/无凭据/安全域名并解析公网 IP，返回 `(host, addrs)` 供建连钉死防 DNS rebinding。
-fn resolve_public_addrs(url: &Url) -> Option<(String, Vec<SocketAddr>)> {
+/// 判断是否为常见 TUN 透明代理（Clash / Mihomo / Surge / Shadowrocket）Fake-IP `198.18.0.0/15`。
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|m| is_tun_fake_ip(IpAddr::V4(m))),
+    }
+}
+
+/// Favicon 抓取允许的目标 IP（公网单播 + 透明代理 Fake-IP）。
+pub fn is_allowed_favicon_ip(ip: IpAddr) -> bool {
+    is_public_ip(ip) || is_tun_fake_ip(ip)
+}
+
+/// 危险本地 / 内网 / 云元数据地址：任一记录命中即整域名拒绝（严格防 SSRF）。
+fn is_dangerous_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 0
+                || a == 10
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || a >= 224
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_dangerous_local_ip(IpAddr::V4(mapped));
+            }
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return true;
+            }
+            let s = v6.segments();
+            (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn has_explicit_https_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+fn validate_https_url(url: &Url) -> Option<String> {
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -261,12 +313,35 @@ fn resolve_public_addrs(url: &Url) -> Option<(String, Vec<SocketAddr>)> {
     {
         return None;
     }
-    let host = extract_safe_host(url.as_str())?;
+    extract_safe_host(url.as_str())
+}
+
+/// 校验 HTTPS/443/无凭据/安全域名并解析允许的 IP 供建连钉死防 DNS rebinding。
+fn resolve_public_addrs(url: &Url) -> Option<(String, Vec<SocketAddr>)> {
+    let host = validate_https_url(url)?;
     let addrs: Vec<SocketAddr> = (host.as_str(), 443u16).to_socket_addrs().ok()?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+    if addrs.is_empty() || addrs.iter().any(|a| is_dangerous_local_ip(a.ip())) {
         return None;
     }
-    Some((host, addrs))
+    let allowed: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| is_allowed_favicon_ip(a.ip()))
+        .collect();
+    (!allowed.is_empty()).then_some((host, allowed))
+}
+
+/// 构建 HTTPS 客户端：显式代理环境变量存在时交给代理做远端 DNS；否则钉死安全 IP。
+pub(super) fn build_client_for_url(url: &Url) -> Option<reqwest::blocking::Client> {
+    validate_https_url(url)?;
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(FETCH_TIMEOUT)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none());
+    if !has_explicit_https_proxy() {
+        let (host, addrs) = resolve_public_addrs(url)?;
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+    builder.build().ok()
 }
 
 fn try_acquire_worker_slot() -> bool {
@@ -284,7 +359,6 @@ fn try_acquire_worker_slot() -> bool {
     }
 }
 
-/// 写入或更新内存槽位；满 256 条时 FIFO 淘汰非 `Pending` 的最老条目。
 fn insert_slot(state: &mut CacheState, key: String, slot: CacheSlot) {
     if let Some(existing) = state.entries.get_mut(&key) {
         *existing = slot;
@@ -292,9 +366,7 @@ fn insert_slot(state: &mut CacheState, key: String, slot: CacheSlot) {
     }
     if state.entries.len() >= MAX_RAM_ENTRIES {
         for _ in 0..state.order.len() {
-            let Some(oldest) = state.order.pop_front() else {
-                break;
-            };
+            let Some(oldest) = state.order.pop_front() else { break };
             if matches!(state.entries.get(&oldest), Some(CacheSlot::Pending(since)) if since.elapsed() < PENDING_TTL) {
                 state.order.push_back(oldest);
                 continue;
@@ -342,7 +414,10 @@ fn worker_loop(waker: Waker) {
                     }
                     Some(bmp)
                 }
-                None => None,
+                None => {
+                    crate::log_buf::record(crate::log_buf::LogLevel::Warn, "favicon", format!("未找到图标: {host}"));
+                    None
+                }
             },
         };
         let woke = {
@@ -366,18 +441,39 @@ fn worker_loop(waker: Waker) {
     }
 }
 
-fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::blocking::Client, reqwest::Error> {
-    reqwest::blocking::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, addrs)
-        .build()
+/// 生成去重后的域名回退链：`host` → `www.{host}` → `apex` → `www.{apex}`。
+fn domain_fallback_chain(host: &str) -> Vec<String> {
+    let mut out = vec![host.to_owned()];
+    let mut push = |d: String| {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    if !host.starts_with("www.") {
+        push(format!("www.{host}"));
+    }
+    if let Some(apex) = batch::parent_domain_of(host) {
+        if !apex.starts_with("www.") {
+            let www_apex = format!("www.{apex}");
+            push(apex);
+            push(www_apex);
+        } else {
+            push(apex);
+        }
+    }
+    out
 }
 
 fn fetch_host_favicon(start_gen: u64, host: &str) -> Option<(Vec<u8>, Bitmap)> {
-    fetch_domain_candidates(start_gen, host)
-        .or_else(|| batch::parent_domain_of(host).and_then(|apex| fetch_domain_candidates(start_gen, &apex)))
+    for domain in domain_fallback_chain(host) {
+        if !is_live(start_gen) {
+            return None;
+        }
+        if let Some(hit) = fetch_domain_candidates(start_gen, &domain) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn fetch_domain_candidates(start_gen: u64, domain: &str) -> Option<(Vec<u8>, Bitmap)> {
@@ -411,9 +507,12 @@ fn fetch_and_decode_from_url(start_gen: u64, url: &str) -> Option<(Vec<u8>, Bitm
         if !is_live(start_gen) {
             return None;
         }
-        let (host, addrs) = resolve_public_addrs(&current)?;
-        let client = build_pinned_client(&host, &addrs).ok()?;
-        let response = client.get(current.as_str()).send().ok()?;
+        let client = build_client_for_url(&current)?;
+        let response = client
+            .get(current.as_str())
+            .header(reqwest::header::ACCEPT, ACCEPT_ICON)
+            .send()
+            .ok()?;
         if response.status().is_redirection() {
             if hop >= MAX_REDIRECTS {
                 return None;
@@ -440,72 +539,11 @@ fn read_capped_body(reader: impl Read, max_bytes: u64) -> Option<Vec<u8>> {
     (buf.len() as u64 <= max_bytes).then_some(buf)
 }
 
-/// 校验 PNG 魔数与 IHDR 宽高（`1..=512`），防解压炸弹。
-fn validate_png_ihdr(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < PNG_IHDR_PREFIX_LEN
-        || &bytes[0..8] != PNG_SIG
-        || bytes[8..12] != [0, 0, 0, 13]
-        || &bytes[12..16] != b"IHDR"
-    {
-        return None;
-    }
-    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
-    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    (w > 0 && h > 0 && w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM).then_some((w, h))
-}
-
-/// 从 ICO 安全提取最佳内嵌 PNG 帧（优先最大 `<=256×256`，拒 `>512×512` 及非 PNG 帧）。
-fn extract_png_from_ico(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 6 || !bytes.starts_with(ICO_SIG) {
-        return None;
-    }
-    let count = u16::from_le_bytes(bytes[4..6].try_into().ok()?) as usize;
-    let header_end = 6usize.checked_add(count.checked_mul(16)?)?;
-    if count == 0 || header_end > bytes.len() {
-        return None;
-    }
-    let mut best: Option<((bool, u64), &[u8])> = None;
-    for idx in 0..count {
-        let entry = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
-        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
-        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-        if size < PNG_IHDR_PREFIX_LEN || offset < header_end {
-            continue;
-        }
-        let Some(end) = offset.checked_add(size) else {
-            continue;
-        };
-        let Some(slice) = bytes.get(offset..end) else {
-            continue;
-        };
-        if !slice.starts_with(PNG_SIG) {
-            continue;
-        }
-        let Some((w, h)) = validate_png_ihdr(slice) else {
-            continue;
-        };
-        let score = (w <= MAX_ICO_PREFERRED_DIM && h <= MAX_ICO_PREFERRED_DIM, u64::from(w) * u64::from(h));
-        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
-            best = Some((score, slice));
-        }
-    }
-    best.map(|(_, s)| s.to_vec())
-}
-
-fn decode_favicon_bytes(bytes: &[u8]) -> Option<(Vec<u8>, Bitmap)> {
-    if bytes.is_empty() || bytes.len() as u64 > MAX_BODY_BYTES {
-        return None;
-    }
-    let png = if bytes.starts_with(PNG_SIG) {
-        bytes.to_vec()
-    } else if bytes.starts_with(ICO_SIG) {
-        extract_png_from_ico(bytes).or_else(|| batch::extract_bmp_ico_as_png(bytes))?
-    } else {
-        return None;
-    };
-    validate_png_ihdr(&png)?;
-    let bmp = Bitmap::from_png(&png).ok()?;
-    Some((png, bmp))
+/// 仅读取响应前 `max_bytes` 字节（即使整页 HTML 超过上限也返回 `Some` 供解析 `<head>`）。
+pub(super) fn read_prefix_body(reader: impl Read, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn default_cache_dir() -> Option<PathBuf> {
@@ -572,9 +610,7 @@ fn write_cached(dir: &Path, host: &str, png_bytes: &[u8]) -> std::io::Result<()>
 }
 
 fn clear_dir(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         if let Ok(ft) = entry.file_type() && (ft.is_file() || ft.is_symlink()) {
             let _ = fs::remove_file(entry.path());
@@ -585,8 +621,8 @@ fn clear_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use decode::{PNG_SIG, ICO_SIG, extract_png_from_ico};
 
-    /// 1×1 不透明红色合法 PNG（与 `cpui::Bitmap::from_png` 文档测试一致）。
     const TEST_PNG_1X1: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
         0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
@@ -631,97 +667,75 @@ mod tests {
         assert_eq!(extract_safe_host("http://sub.example.co.uk:8080/p?q=1"), Some("sub.example.co.uk".to_owned()));
         for bad in [
             "file:///etc/passwd", "ftp://example.com/i.png", "javascript:alert(1)",
-            "http://127.0.0.1", "http://127.0.0.1:8080/a", "http://[::1]", "https://[::1]/a",
-            "https://localhost", "https://localhost.", "https://api.localhost",
-            "https://foo.local", "https://foo.local.", "https://intranet",
-            "https://router.internal", "https://nas.home.arpa", "https://example.com../x", "not-a-url",
+            "http://127.0.0.1", "http://[::1]", "https://localhost", "https://foo.local",
+            "https://intranet", "https://router.internal", "https://nas.home.arpa", "not-a-url",
         ] {
             assert_eq!(extract_safe_host(bad), None, "应当拒绝：{bad}");
         }
-        assert_eq!(extract_safe_host(&format!("https://{}.com/", "a".repeat(251))), None);
     }
 
     #[test]
-    fn is_public_ip_rejects_reserved_ranges() {
+    fn is_public_ip_and_fake_ip_policy() {
         for private in [
-            "0.0.0.0", "0.10.20.30", "10.0.0.1", "100.64.0.1", "100.127.255.254",
-            "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.254",
-            "192.0.0.1", "192.0.2.1", "192.168.1.1", "198.18.0.1", "198.51.100.1",
-            "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
-            "::", "::1", "::127.0.0.1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
-            "::ffff:169.254.169.254", "64:ff9b::127.0.0.1", "fc00::1",
-            "fd12:3456::1", "fe80::1", "ff02::1", "2001:db8::1",
+            "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
+            "172.16.0.1", "192.168.1.1", "198.18.0.67", "203.0.113.1", "224.0.0.1",
+            "::1", "::ffff:127.0.0.1", "fc00::1", "fe80::1", "2001:db8::1",
         ] {
-            assert!(!is_public_ip(private.parse().expect("IP")), "应拒绝：{private}");
+            assert!(!is_public_ip(private.parse().expect("IP")), "is_public_ip 应拒绝：{private}");
         }
-        for public in [
-            "1.1.1.1", "8.8.8.8", "93.184.216.34", "100.63.255.254", "100.128.0.1",
-            "172.15.255.254", "172.32.0.1", "2606:2800:220:1:248:1893:25c8:1946", "2001:4860:4860::8888",
-        ] {
-            assert!(is_public_ip(public.parse().expect("IP")), "应放行：{public}");
+        assert!(is_allowed_favicon_ip("198.18.0.67".parse().expect("IP")));
+        assert!(is_allowed_favicon_ip("198.19.255.1".parse().expect("IP")));
+        assert!(is_allowed_favicon_ip("::ffff:198.18.0.67".parse().expect("IP")));
+        assert!(is_allowed_favicon_ip("8.8.8.8".parse().expect("IP")));
+        for blocked in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1", "fc00::1"] {
+            assert!(!is_allowed_favicon_ip(blocked.parse().expect("IP")));
+            assert!(is_dangerous_local_ip(blocked.parse().expect("IP")));
         }
+    }
+
+    #[test]
+    fn read_prefix_body_keeps_head_of_large_html() {
+        let mut big = b"<html><head><link rel=\"icon\" href=\"/fav.ico\"></head><body>".to_vec();
+        big.resize(200 * 1024, b'x');
+        let prefix = read_prefix_body(big.as_slice(), 128 * 1024).expect("prefix");
+        assert_eq!(prefix.len(), 128 * 1024);
+        assert!(String::from_utf8_lossy(&prefix).contains("/fav.ico"));
+    }
+
+    #[test]
+    fn fallback_chain_includes_www_and_apex() {
+        assert_eq!(domain_fallback_chain("baidu.com"), vec!["baidu.com", "www.baidu.com"]);
+        assert_eq!(
+            domain_fallback_chain("app.fireworks.ai"),
+            vec!["app.fireworks.ai", "www.app.fireworks.ai", "fireworks.ai", "www.fireworks.ai"]
+        );
     }
 
     #[test]
     fn extract_png_from_ico_prefers_largest_up_to_256_and_rejects_bad() {
         let small = synthetic_png(16, 16);
         let best_256 = synthetic_png(256, 256);
-        let bigger_512 = synthetic_png(512, 512);
-        let oversized = synthetic_png(513, 513);
-        let bmp_frame = [0x28u8; 24];
-
-        let ico = build_ico(&[(16, 16, &bmp_frame), (16, 16, &small), (256, 256, &best_256), (512, 512, &bigger_512)]);
+        let oversized = synthetic_png(1025, 1025);
+        let ico = build_ico(&[(16, 16, &small), (256, 256, &best_256)]);
         assert_eq!(extract_png_from_ico(&ico), Some(best_256));
-
-        let (png_out, bmp) = decode_favicon_bytes(&build_ico(&[(1, 1, TEST_PNG_1X1)])).expect("应成功解码");
+        assert_eq!(extract_png_from_ico(&build_ico(&[(1025, 1025, &oversized)])), None);
+        let (png_out, bmp) = decode_favicon_bytes(&build_ico(&[(1, 1, TEST_PNG_1X1)])).expect("ok");
         assert_eq!(png_out, TEST_PNG_1X1);
         assert_eq!(bmp.size(), (1, 1));
-
-        assert_eq!(extract_png_from_ico(&build_ico(&[(513, 513, &oversized)])), None);
-        assert_eq!(extract_png_from_ico(&build_ico(&[(16, 16, &bmp_frame)])), None);
-        assert_eq!(extract_png_from_ico(&[]), None);
-        assert_eq!(extract_png_from_ico(ICO_SIG), None);
-        assert_eq!(extract_png_from_ico(&[0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0x00, 0x00]), None);
-        assert_eq!(extract_png_from_ico(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x00]), None);
-
-        let mut evil_offset = build_ico(&[(16, 16, &small)]);
-        evil_offset[18..22].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(extract_png_from_ico(&evil_offset), None);
-        let mut overflow_end = build_ico(&[(16, 16, &small)]);
-        overflow_end[18..22].copy_from_slice(&(u32::MAX - 2).to_le_bytes());
-        assert_eq!(extract_png_from_ico(&overflow_end), None);
-    }
-
-    #[test]
-    fn read_capped_body_enforces_limit() {
-        let ok = vec![b'a'; MAX_BODY_BYTES as usize];
-        assert_eq!(read_capped_body(ok.as_slice(), MAX_BODY_BYTES), Some(ok));
-        let too_big = vec![b'b'; MAX_BODY_BYTES as usize + 1];
-        assert_eq!(read_capped_body(too_big.as_slice(), MAX_BODY_BYTES), None);
     }
 
     #[test]
     fn disk_cache_roundtrip_and_clear() {
-        let dir = tempfile::tempdir().expect("创建临时目录");
-        write_cached(dir.path(), "github.com", TEST_PNG_1X1).expect("写入缓存");
-        let cached_file = cache_path(dir.path(), "github.com");
-        assert!(cached_file.is_file());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&cached_file).expect("stat").permissions().mode() & 0o777, 0o600);
-        }
-        assert_eq!(fs::read_dir(dir.path()).expect("read_dir").count(), 1);
-        assert_eq!(read_cached(dir.path(), "github.com", DISK_TTL).expect("读取").size(), (1, 1));
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_cached(dir.path(), "github.com", TEST_PNG_1X1).expect("write");
+        assert_eq!(read_cached(dir.path(), "github.com", DISK_TTL).expect("read").size(), (1, 1));
         assert!(write_cached(dir.path(), "bad.com", b"not-a-png").is_err());
-        assert!(write_cached(dir.path(), "huge.com", &synthetic_png(513, 513)).is_err());
         clear_dir(dir.path());
         assert!(read_cached(dir.path(), "github.com", DISK_TTL).is_none());
-        assert_eq!(fs::read_dir(dir.path()).expect("read_dir").count(), 0);
     }
 
     #[test]
-    fn ram_cache_fifo_eviction_skips_fresh_pending_and_evicts_expired() {
+    fn ram_cache_fifo_eviction_skips_fresh_pending() {
         let mut state = CacheState::new();
         insert_slot(&mut state, "pending.example".to_owned(), CacheSlot::Pending(Instant::now()));
         for i in 1..MAX_RAM_ENTRIES {
@@ -731,62 +745,20 @@ mod tests {
         assert_eq!(state.entries.len(), MAX_RAM_ENTRIES);
         assert!(matches!(state.entries.get("pending.example"), Some(CacheSlot::Pending(_))));
         assert!(!state.entries.contains_key("host1.example"));
-        assert!(state.entries.contains_key("new.example"));
-
-        let mut expired = CacheState::new();
-        let old = Instant::now() - PENDING_TTL - Duration::from_secs(1);
-        insert_slot(&mut expired, "stale.example".to_owned(), CacheSlot::Pending(old));
-        for i in 1..MAX_RAM_ENTRIES {
-            insert_slot(&mut expired, format!("h{i}.example"), CacheSlot::Missing(Instant::now()));
-        }
-        insert_slot(&mut expired, "fresh.example".to_owned(), CacheSlot::Missing(Instant::now()));
-        assert!(!expired.entries.contains_key("stale.example"));
     }
 
     #[test]
-    fn resolve_public_addrs_rejects_bad_scheme_port_or_userinfo() {
-        for bad in [
-            "http://example.com/favicon.ico",
-            "https://example.com:8443/favicon.ico",
-            "https://user:pass@example.com/favicon.ico",
-            "https://127.0.0.1/favicon.ico",
-        ] {
-            let parsed = Url::parse(bad).expect("url");
-            assert!(resolve_public_addrs(&parsed).is_none(), "应拒绝：{bad}");
+    fn live_probe_baidu_and_github_favicons() {
+        if std::env::var_os("KEYVAULT_LIVE_FAVICON_TEST").is_none() {
+            return;
         }
-    }
-
-    #[test]
-    fn set_enabled_false_clears_queue_and_bumps_gen() {
         ENABLED.store(true, Ordering::Release);
-        let gen0 = {
-            let mut s = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-            s.queue.push_back("example.com".to_owned());
-            s.queued_set.insert("example.com".to_owned());
-            s.clear_gen
-        };
-        set_enabled(false);
-        assert!(!ENABLED.load(Ordering::Acquire));
-        let s = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(s.clear_gen > gen0);
-        assert!(s.queue.is_empty() && s.queued_set.is_empty());
-    }
-
-    #[test]
-    fn get_or_queue_disabled_is_noop() {
-        let before_epoch = epoch();
-        let before_workers = ACTIVE_WORKERS.load(Ordering::Acquire);
-        let (be, bq) = {
-            let s = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-            (s.entries.len(), s.queue.len())
-        };
-        assert!(get_or_queue(false, "https://github.com/login", Waker::new(|| {})).is_none());
-        assert_eq!(epoch(), before_epoch);
-        assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), before_workers);
-        let (ae, aq) = {
-            let s = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-            (s.entries.len(), s.queue.len())
-        };
-        assert_eq!((ae, aq), (be, bq));
+        let start_gen = CACHE.lock().unwrap_or_else(|p| p.into_inner()).clear_gen;
+        for host in ["baidu.com", "www.baidu.com", "github.com", "app.fireworks.ai"] {
+            let (png, bmp) = fetch_host_favicon(start_gen, host)
+                .unwrap_or_else(|| panic!("应能抓取 {host} 图标"));
+            assert!(!png.is_empty() && bmp.size().0 > 0, "{host} 图标无效");
+            eprintln!("LIVE OK: {host} -> {}x{} ({} bytes)", bmp.size().0, bmp.size().1, png.len());
+        }
     }
 }

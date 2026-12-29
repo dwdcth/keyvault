@@ -12,10 +12,25 @@
 //! 扩展，`keyfile = None` 时与冻结签名行为一致）。
 
 pub mod export;
+pub mod export_extra;
 pub mod import;
 pub(crate) mod private_io;
+pub mod remote;
 pub mod sync;
 
-pub use export::{export_kdbx, export_kdbx_ex, write_back_kdbx, write_back_kdbx_ex};
+pub use export::{
+    export_kdbx, export_kdbx_ex, export_kdbx_with_extras, write_back_kdbx, write_back_kdbx_ex,
+    write_back_kdbx_with_extras,
+};
+pub use export_extra::{
+    custom_icons_dir, persist_custom_icons, read_custom_icon, AttachmentSource, ExportExtras,
+    IconLookup, IconSink, IconSource,
+};
 pub use import::{import_kdbx, import_kdbx_ex, AttachmentSink, KdbxImport};
-pub use sync::{sync_kdbx_account, sync_kdbx_account_with_mode, KdbxSyncOutcome, KdbxSyncState};
+pub use remote::{
+    remote_sidecar_path, sync_remote_kdbx, RemoteKdbxConfig, RemoteKdbxKind, RemoteKdbxOutcome,
+};
+pub use sync::{
+    sync_kdbx_account, sync_kdbx_account_full, sync_kdbx_account_with_mode, KdbxConflict,
+    KdbxSyncOutcome, KdbxSyncState,
+};

@@ -151,6 +151,7 @@ fn local_item(id: &str, name: &str, username: &str, url: Option<&str>) -> VaultI
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
     }
 }
 

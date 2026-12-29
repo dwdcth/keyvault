@@ -20,7 +20,8 @@ use keyvault_core::model::{ItemKindTag, SecretString};
 use crate::app::KeyVaultApp;
 use crate::bus::AppMsg;
 use crate::edit::EditDraft;
-use crate::generator_state::{GenHistoryEntry, GenTab};
+use crate::generator_state::{GenTab, push_history};
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
 
 /// 后台创建回报槽（worker → UI 线程下一帧取用；drain 即清）。
@@ -49,7 +50,7 @@ const PROVIDERS: [(&str, &str); 11] = [
     ("improvmx", "ImprovMX"),
     ("mailcow", "Mailcow（自建）"),
     ("migadu", "Migadu"),
-    ("stalwart", "Stalwart（暂不支持）"),
+    ("stalwart", "Stalwart（自建）"),
 ];
 
 /// 邮箱别名视图的跨帧局部状态（`ui.local_mut("gen_relay_local")` 承载）。
@@ -83,6 +84,8 @@ struct RelayLocal {
     epoch: u64,
     /// 后台创建进行中（按钮禁用防重入）。
     busy: bool,
+    /// 是否已从持久化配置完成首帧初始化。
+    initialized: bool,
 }
 
 /// `RelayProvider` → 持久化名（与 [`PROVIDERS`] 的 value 一致）。
@@ -156,13 +159,21 @@ fn provider_needs(provider: RelayProvider) -> ProviderNeeds {
             account: true,
             self_hosted: false,
         },
-        // Fastmail：domain 可选（作为 forDomain 上报）；其余四家无附加字段。
+        // Fastmail：domain 可选（作为 forDomain 上报）。
         RelayProvider::Fastmail => ProviderNeeds {
             domain: true,
             destination: false,
             zone_id: false,
             account: false,
             self_hosted: false,
+        },
+        // Stalwart：自建 JMAP，account 可选（空则 Bearer），domain 可选（forDomain）。
+        RelayProvider::Stalwart => ProviderNeeds {
+            domain: true,
+            destination: false,
+            zone_id: false,
+            account: true,
+            self_hosted: true,
         },
         _ => ProviderNeeds {
             domain: false,
@@ -203,34 +214,31 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 陈旧结果（锁定后完成 / 解锁后新会话）：丢弃，不入历史不出剪贴板。
         } else if let Ok(alias) = outcome {
             state.result = alias.clone();
-            app.gen_history.push(GenHistoryEntry {
-                tab: GenTab::EmailRelay,
-                value: alias.clone(),
-                at: chrono::Utc::now(),
-            });
-            if app.gen_history.len() > 32 {
-                let overflow = app.gen_history.len() - 32;
-                app.gen_history.drain(..overflow);
-            }
+            push_history(app, GenTab::EmailRelay, alias.clone());
             // 复制即一条 Toast（成功 / 失败提示均由 app_run 的 RelayCreated 臂出，
             // 视图不重复 Toast——失败也无需停留本页即可看到提示）。
-            app.copy_secret(&alias, "邮箱别名");
+            app.copy_secret(&alias, tr("邮箱别名"));
         }
     }
 
-    // 首帧初始化：provider / base_url 从持久化配置载入（local provider 为空时）。
-    if state.provider.is_empty() {
+    // 首帧初始化：非秘密配置从 `cfg.email_relay` + `cfg.generator_opts` 载入（绝不存 API Key）。
+    if !state.initialized {
         state.provider = RelayProvider::parse(&app.cfg.email_relay.provider)
             .map(provider_key)
             .unwrap_or_else(|| provider_key(RelayProvider::default()))
             .to_owned();
         state.base_url = app.cfg.email_relay.base_url.clone();
+        state.domain = app.cfg.generator_opts.relay_domain.clone();
+        state.destination = app.cfg.generator_opts.relay_destination.clone();
+        state.zone_id = app.cfg.generator_opts.relay_zone_id.clone();
+        state.account = app.cfg.generator_opts.relay_account.clone();
+        state.initialized = true;
     }
 
     // 下拉选项（每次渲染从常量映射为 `(String, &str)` 以满足 select 的 V 类型）。
     let provider_opts: Vec<(String, &'static str)> = PROVIDERS
         .iter()
-        .map(|(value, label)| ((*value).to_owned(), *label))
+        .map(|(value, label)| ((*value).to_owned(), tr(label)))
         .collect();
     let provider = RelayProvider::parse(&state.provider).unwrap_or_default();
     let default_url = default_base_url(provider);
@@ -240,36 +248,44 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 卡 1：服务配置 =====
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("转发服务配置");
+        ui.heading(tr("转发服务配置"));
 
         // 服务商。
         ui.column().gap(4).children(|ui| {
-            ui.text("服务商").text_sm().muted();
+            ui.text(tr("服务商")).text_sm().muted();
             ui.select(&mut state.provider, &provider_opts).w_fill();
         });
 
         // 自定义 API 端点。
         ui.column().w_fill().gap(4).children(|ui| {
-            ui.text("API 端点（可选）").text_sm().muted();
+            ui.text(tr("API 端点（可选）")).text_sm().muted();
             ui.text_input(&mut state.base_url)
-                .placeholder("留空使用官方默认端点")
+                .placeholder(tr("留空使用官方默认端点"))
                 .mono()
                 .w_fill();
-            ui.text(format_args!("官方默认端点：{default_url}"))
-                .text_sm()
-                .muted();
+            let hint = if default_url.is_empty() {
+                tr("无（自建服务，请填写上方 API 端点）").to_owned()
+            } else {
+                default_url.to_owned()
+            };
+            let ep_line = if is_en() {
+                format!("Official default endpoint: {hint}")
+            } else {
+                format!("官方默认端点：{hint}")
+            };
+            ui.text(ep_line).text_sm().muted();
         });
 
         // API Key（遮蔽输入 + 会话内存说明）。
         ui.column().w_fill().gap(4).children(|ui| {
             ui.text("API Key").text_sm().muted();
             ui.text_input(&mut state.api_key)
-                .placeholder("粘贴服务商 API Key / Token")
+                .placeholder(tr("粘贴服务商 API Key / Token"))
                 .password()
                 .revealable()
                 .mono()
                 .w_fill();
-            ui.text("仅本会话内存驻留（SecretString Drop 擦除），关闭即擦除，不写盘。")
+            ui.text(tr("仅本会话内存驻留（SecretString Drop 擦除），关闭即擦除，不写盘。"))
                 .text_sm()
                 .muted();
         });
@@ -278,27 +294,32 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let needs = provider_needs(provider);
         if needs.zone_id {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Zone ID（必填）").text_sm().muted();
+                ui.text(tr("Zone ID（必填）")).text_sm().muted();
                 ui.text_input(&mut state.zone_id)
-                    .placeholder("Cloudflare Zone 标识（仪表盘域名概览页）")
+                    .placeholder(tr("Cloudflare Zone 标识（仪表盘域名概览页）"))
                     .mono()
                     .w_fill();
             });
         }
         if needs.account {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Migadu 账户邮箱（必填）").text_sm().muted();
+                let (title, ph) = if provider == RelayProvider::Stalwart {
+                    (tr("账户名（可选，留空用 Bearer Token）"), tr("admin（留空则使用 Bearer Token）"))
+                } else {
+                    (tr("Migadu 账户邮箱（必填）"), tr("admin@example.com（Basic 认证用户名）"))
+                };
+                ui.text(title).text_sm().muted();
                 ui.text_input(&mut state.account)
-                    .placeholder("admin@example.com（Basic 认证用户名）")
+                    .placeholder(ph)
                     .w_fill();
             });
         }
         if needs.domain {
             ui.column().w_fill().gap(4).children(|ui| {
-                let title = if provider == RelayProvider::Fastmail {
-                    "站点域名（可选，作为 forDomain 上报）"
+                let title = if matches!(provider, RelayProvider::Fastmail | RelayProvider::Stalwart) {
+                    tr("站点域名（可选，作为 forDomain 上报）")
                 } else {
-                    "自有域名（必填）"
+                    tr("自有域名（必填）")
                 };
                 ui.text(title).text_sm().muted();
                 ui.text_input(&mut state.domain)
@@ -308,7 +329,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         if needs.destination {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("转发目标邮箱（必填）").text_sm().muted();
+                ui.text(tr("转发目标邮箱（必填）")).text_sm().muted();
                 ui.text_input(&mut state.destination)
                     .placeholder("your-name@gmail.com")
                     .w_fill();
@@ -317,7 +338,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 期望本地部（除 Fastmail / Stalwart 外统一可选提供）。
         if provider != RelayProvider::Fastmail && provider != RelayProvider::Stalwart {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("别名本地部（可选，留空随机）").text_sm().muted();
+                ui.text(tr("别名本地部（可选，留空随机）")).text_sm().muted();
                 ui.text_input(&mut state.local_part)
                     .placeholder("shop")
                     .w_fill();
@@ -326,9 +347,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 备注（可选）。
         ui.column().w_fill().gap(4).children(|ui| {
-            ui.text("备注（可选）").text_sm().muted();
+            ui.text(tr("备注（可选）")).text_sm().muted();
             ui.text_input(&mut state.label)
-                .placeholder("例如：购物站 / GitHub 专用")
+                .placeholder(tr("例如：购物站 / GitHub 专用"))
                 .w_fill();
         });
     });
@@ -340,20 +361,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("生成邮箱别名");
+        ui.heading(tr("生成邮箱别名"));
 
-        let is_stalwart = provider == RelayProvider::Stalwart;
-        if is_stalwart {
-            ui.alert("Stalwart 暂不支持自动创建别名（无公开简洁 REST API），请改选其他服务商。")
-                .warning();
-        }
-        let mut gen_btn = ui.button("生成邮箱别名").primary().w_fill().icon(IconName::Plus);
-        if is_stalwart {
-            gen_btn = gen_btn
-                .disabled(true)
-                .tooltip("Stalwart 暂不支持自动创建邮箱别名");
-        } else if state.busy {
-            gen_btn = gen_btn.disabled(true).tooltip("正在请求转发服务…");
+        let mut gen_btn = ui.button(tr("生成邮箱别名")).primary().w_fill().icon(IconName::Plus);
+        if state.busy {
+            gen_btn = gen_btn.disabled(true).tooltip(tr("正在请求转发服务…"));
         }
         if gen_btn.clicked() {
             want_generate = true;
@@ -361,17 +373,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if state.busy {
             ui.row().gap(6).items_center().children(|ui| {
                 ui.spinner();
-                ui.text("后台请求中（HTTP 超时 15 秒）").text_sm().muted();
+                ui.text(tr("后台请求中（HTTP 超时 15 秒）")).text_sm().muted();
             });
         }
 
         if state.result.is_empty() {
-            ui.text("填写 API Key 后点击上方按钮；生成的别名会自动复制到剪贴板并记入生成历史。")
+            ui.text(tr("填写 API Key 后点击上方按钮；生成的别名会自动复制到剪贴板并记入生成历史。"))
                 .text_sm()
                 .muted();
         } else {
             ui.column().gap(6).children(|ui| {
-                ui.text("最新别名").text_sm().muted();
+                ui.text(tr("最新别名")).text_sm().muted();
                 ui.text(&state.result)
                     .mono()
                     .text_size(15)
@@ -379,7 +391,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .line_clamp(2);
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui
-                        .button("复制")
+                        .button(tr("复制"))
                         .outline()
                         .small()
                         .icon(IconName::Copy)
@@ -388,7 +400,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         want_copy = true;
                     }
                     if ui
-                        .button("填入新条目")
+                        .button(tr("填入新条目"))
                         .primary()
                         .small()
                         .icon(IconName::Edit)
@@ -401,14 +413,27 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     });
 
-    // 回写非敏感配置草稿（不调 save_cfg：退出时统一保存）。
-    app.cfg.email_relay.provider = state.provider.clone();
-    app.cfg.email_relay.base_url = state.base_url.clone();
+    // 持久化非秘密配置（provider/base_url + domain/destination/zone_id/account；绝不存 api_key）。
+    let cfg_changed = app.cfg.email_relay.provider != state.provider
+        || app.cfg.email_relay.base_url != state.base_url
+        || app.cfg.generator_opts.relay_domain != state.domain
+        || app.cfg.generator_opts.relay_destination != state.destination
+        || app.cfg.generator_opts.relay_zone_id != state.zone_id
+        || app.cfg.generator_opts.relay_account != state.account;
+    if cfg_changed {
+        app.cfg.email_relay.provider = state.provider.clone();
+        app.cfg.email_relay.base_url = state.base_url.clone();
+        app.cfg.generator_opts.relay_domain = state.domain.clone();
+        app.cfg.generator_opts.relay_destination = state.destination.clone();
+        app.cfg.generator_opts.relay_zone_id = state.zone_id.clone();
+        app.cfg.generator_opts.relay_account = state.account.clone();
+        app.save_cfg();
+    }
 
     // 结果区「复制」。
     if want_copy {
         let alias = state.result.clone();
-        app.copy_secret(&alias, "邮箱别名");
+        app.copy_secret(&alias, tr("邮箱别名"));
     }
 
     // 结果区「填入新条目」：打开新建登录条目弹窗并预填别名。
@@ -421,7 +446,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .map(|account| account.id.clone())
             .unwrap_or_default();
         app.edit_draft = EditDraft::blank_with(account_id, ItemKindTag::Login);
-        app.edit_draft.name = format!("邮箱别名 {alias}");
+        app.edit_draft.name = if is_en() {
+            format!("Email alias {alias}")
+        } else {
+            format!("邮箱别名 {alias}")
+        };
         app.edit_draft.username = alias;
         app.modal_edit_open = true;
     }
@@ -430,46 +459,40 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 成功经 RELAY_RESULT 槽回填 + RelayCreated Toast，失败仅 Toast）。
     if want_generate {
         let provider = RelayProvider::parse(&state.provider).unwrap_or_default();
-        if provider == RelayProvider::Stalwart {
-            app.toast_err(
-                "Stalwart 暂不支持",
-                "Stalwart 无公开简洁的别名创建 REST API（需经管理 API 读改写账户设置），详见设置说明",
-            );
-        } else {
-            let api_key = state.api_key.trim().to_owned();
-            let needs = provider_needs(provider);
-            let missing = match provider {
-                _ if api_key.is_empty() => Some("请先填写 API Key（仅会话内存驻留，不写盘）"),
-                _ if needs.self_hosted && state.base_url.trim().is_empty() => {
-                    Some("自建服务必须填写 API 端点（如 https://mail.example.com）")
-                }
-                _ if needs.zone_id && state.zone_id.trim().is_empty() => Some("请填写 Cloudflare Zone ID"),
-                _ if needs.account && state.account.trim().is_empty() => {
-                    Some("请填写 Migadu 账户邮箱")
-                }
-                _ if needs.domain && provider != RelayProvider::Fastmail && state.domain.trim().is_empty() => {
-                    Some("请填写自有域名")
-                }
-                _ if needs.destination && state.destination.trim().is_empty() => {
-                    Some("请填写转发目标邮箱")
-                }
-                _ => None,
+        let api_key = state.api_key.trim().to_owned();
+        let needs = provider_needs(provider);
+        let missing = match provider {
+            _ if api_key.is_empty() => Some(tr("请先填写 API Key（仅会话内存驻留，不写盘）")),
+            _ if needs.self_hosted && state.base_url.trim().is_empty() => {
+                Some(tr("自建服务必须填写 API 端点（如 https://mail.example.com）"))
+            }
+            _ if needs.zone_id && state.zone_id.trim().is_empty() => Some(tr("请填写 Cloudflare Zone ID")),
+            _ if needs.account && provider != RelayProvider::Stalwart && state.account.trim().is_empty() => {
+                Some(tr("请填写 Migadu 账户邮箱"))
+            }
+            _ if needs.domain && !matches!(provider, RelayProvider::Fastmail | RelayProvider::Stalwart) && state.domain.trim().is_empty() => {
+                Some(tr("请填写自有域名"))
+            }
+            _ if needs.destination && state.destination.trim().is_empty() => {
+                Some(tr("请填写转发目标邮箱"))
+            }
+            _ => None,
+        };
+        if let Some(message) = missing {
+            app.toast_err(tr("配置不完整"), message);
+        } else if let Some(bus) = app.bus.clone() {
+            state.busy = true;
+            let config = RelayConfig {
+                provider,
+                base_url: state.base_url.trim().to_owned(),
+                api_key: SecretString::new(api_key),
+                timeout_secs: 15,
+                account: state.account.trim().to_owned(),
+                zone_id: state.zone_id.trim().to_owned(),
+                domain: state.domain.trim().to_owned(),
+                local_part: state.local_part.trim().to_owned(),
+                destination: state.destination.trim().to_owned(),
             };
-            if let Some(message) = missing {
-                app.toast_err("配置不完整", message);
-            } else if let Some(bus) = app.bus.clone() {
-                state.busy = true;
-                let config = RelayConfig {
-                    provider,
-                    base_url: state.base_url.trim().to_owned(),
-                    api_key: SecretString::new(api_key),
-                    timeout_secs: 15,
-                    account: state.account.trim().to_owned(),
-                    zone_id: state.zone_id.trim().to_owned(),
-                    domain: state.domain.trim().to_owned(),
-                    local_part: state.local_part.trim().to_owned(),
-                    destination: state.destination.trim().to_owned(),
-                };
             let label_text = state.label.trim().to_owned();
             let label = (!label_text.is_empty()).then_some(label_text);
             // P1-5：记录发起纪元——结果回来时若已锁定（纪元推进）则整体丢弃。
@@ -482,15 +505,16 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .replace((spawn_epoch, outcome.clone()));
                 match outcome {
                     Ok(alias) => {
-                        bus.send(AppMsg::RelayCreated(Ok(format!("别名已生成：{alias}"))));
+                        let msg = if is_en() { format!("Alias created: {alias}") } else { format!("别名已生成：{alias}") };
+                        bus.send(AppMsg::RelayCreated(Ok(msg)));
                     }
                     Err(message) => {
                         // busy 由视图消费结果槽时解除；此处 Toast 即时反馈。
-                        bus.send(AppMsg::RelayCreated(Err(format!("别名生成失败：{message}"))));
+                        let msg = if is_en() { format!("Failed to create alias: {message}") } else { format!("别名生成失败：{message}") };
+                        bus.send(AppMsg::RelayCreated(Err(msg)));
                     }
                 }
             });
-            }
         }
     }
 

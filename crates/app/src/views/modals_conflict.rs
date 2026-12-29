@@ -12,6 +12,7 @@ use keyvault_core::bitwarden::{
 use keyvault_core::model::{TotpConfig, Vault, VaultItem};
 
 use crate::app::{KeyVaultApp, ToastTone};
+use crate::i18n::{is_en, tr};
 use crate::theme::{divider_h, fmt_rel_time};
 use crate::views::modals_sync::SyncConflictUi;
 
@@ -80,8 +81,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let rows = build_diff_rows(&pair.local, &pair.remote, revealed);
 
     let (mut pending_select, mut event) = (None, None);
-    let desc = format!("共 {total} 条待处理同步冲突，请逐条对比或批量决策。");
-    let _ = ui.sheet(DIALOG_ID).title("同步冲突中心").description(desc).side(Side::Right).size(SHEET_W)
+    let desc = if is_en() {
+        format!("{total} sync conflicts pending. Compare side by side or resolve in batch.")
+    } else {
+        format!("共 {total} 条待处理同步冲突，请逐条对比或批量决策。")
+    };
+    let _ = ui.sheet(DIALOG_ID).title(tr("同步冲突中心")).description(desc).side(Side::Right).size(SHEET_W)
         .children(|ui| {
             ui.row().w_fill().h_fill().gap(14).children(|ui| {
                 pending_select = render_sidebar(ui, &sidebar_rows, selected_idx);
@@ -103,10 +108,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 } else if local.selected_idx >= app.sync_conflicts.queue.len() {
                     local.selected_idx = app.sync_conflicts.queue.len() - 1;
                 }
-                if let Err(e) = app.save_vault() { app.toast_err("保存失败", e.to_string()); }
+                if let Err(e) = app.save_vault() { app.toast_err(tr("保存失败"), e.to_string()); }
                 app.refresh_watchtower();
             } else {
-                app.toast_err("决策失败", "保险库未解锁");
+                app.toast_err(tr("决策失败"), tr("保险库未解锁"));
             }
         }
         Some(PanelEvent::Batch(action)) => {
@@ -115,23 +120,23 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 toast_batch(app, action, s);
                 local = ConflictLocal::default();
                 ui.close_dialog(DIALOG_ID);
-                if let Err(e) = app.save_vault() { app.toast_err("保存失败", e.to_string()); }
+                if let Err(e) = app.save_vault() { app.toast_err(tr("保存失败"), e.to_string()); }
                 app.refresh_watchtower();
             } else {
-                app.toast_err("批量处理失败", "保险库未解锁");
+                app.toast_err(tr("批量处理失败"), tr("保险库未解锁"));
             }
         }
         Some(PanelEvent::Defer) => {
             app.sync_conflicts.open = false;
             local.revealed = false;
             ui.close_dialog(DIALOG_ID);
-            app.push_toast(ToastTone::Info, "已稍后处理", "待处理冲突已保留，可从密码库顶部提示栏继续");
+            app.push_toast(ToastTone::Info, tr("已稍后处理"), tr("待处理冲突已保留，可从密码库顶部提示栏继续"));
         }
         Some(PanelEvent::ToggleReveal) => local.revealed = !local.revealed,
         None if ui.dialog_dismissed(DIALOG_ID) => {
             app.sync_conflicts.open = false;
             local.revealed = false;
-            app.push_toast(ToastTone::Info, "冲突已收起", "待处理冲突已保留，可从密码库顶部提示栏继续");
+            app.push_toast(ToastTone::Info, tr("冲突已收起"), tr("待处理冲突已保留，可从密码库顶部提示栏继续"));
         }
         None => {
             if let Some(idx) = pending_select && idx != local.selected_idx {
@@ -150,7 +155,8 @@ fn render_sidebar(ui: &mut Ui<'_>, rows: &[SidebarRow], selected_idx: usize) -> 
     let mut picked = None;
     let panel = Style::column().w(SIDEBAR_W).h_fill().p(8).gap(8).bg(muted_bg).border(1, border).rounded(radius);
     ui.container(panel).children(|ui| {
-        ui.text(format!("待处理列表（{}）", rows.len())).text_sm().font_semibold().muted();
+        let list_hdr = if is_en() { format!("Pending ({})", rows.len()) } else { format!("待处理列表（{}）", rows.len()) };
+        ui.text(list_hdr).text_sm().font_semibold().muted();
         ui.scroll().w_fill().h_fill().gap(6).children(|ui| {
             for entry in rows {
                 let sel = entry.idx == selected_idx;
@@ -162,8 +168,10 @@ fn render_sidebar(ui: &mut Ui<'_>, rows: &[SidebarRow], selected_idx: usize) -> 
                     let (_, resp) = ui.container(style).children_with_response(|ui| {
                         if ui.button(entry.name.as_str()).ghost().small().w_fill().clicked() { picked = Some(entry.idx); }
                         ui.flow().gap(6).children(|ui| {
-                            ui.badge(entry.source.as_str()).tone(source_tone(&entry.source));
-                            ui.badge(format!("{} 处差异", entry.diff_count))
+                            let src_lbl = if entry.source == "同步文件夹" { tr("同步文件夹") } else { entry.source.as_str() };
+                            ui.badge(src_lbl).tone(source_tone(&entry.source));
+                            let diff_lbl = if is_en() { format!("{} diffs", entry.diff_count) } else { format!("{} 处差异", entry.diff_count) };
+                            ui.badge(diff_lbl)
                                 .tone(if entry.diff_count > 0 { Tone::Warning } else { Tone::Neutral });
                         });
                     });
@@ -186,21 +194,23 @@ fn render_diff_panel(
         ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(name).text_size(16).font_semibold().truncate();
-                ui.badge(source).tone(source_tone(source));
+                let src_lbl = if source == "同步文件夹" { tr("同步文件夹") } else { source };
+                ui.badge(src_lbl).tone(source_tone(source));
             });
             ui.row().gap(8).items_center().children(|ui| {
-                ui.badge(format!("第 {} / {total} 条", selected_idx + 1)).tone(Tone::Neutral);
-                let (icon, tip) = if revealed { (IconName::EyeOff, "隐藏密码与动态验证码密钥") }
-                    else { (IconName::Eye, "显示密码与动态验证码密钥") };
+                let pos_lbl = if is_en() { format!("{} / {total}", selected_idx + 1) } else { format!("第 {} / {total} 条", selected_idx + 1) };
+                ui.badge(pos_lbl).tone(Tone::Neutral);
+                let (icon, tip) = if revealed { (IconName::EyeOff, tr("隐藏密码与动态验证码密钥")) }
+                    else { (IconName::Eye, tr("显示密码与动态验证码密钥")) };
                 if ui.button(tip).ghost().small().icon_only().icon(icon).tooltip(tip).clicked() {
                     ev = Some(PanelEvent::ToggleReveal);
                 }
             });
         });
         ui.row().w_fill().px(8).gap(10).items_center().children(|ui| {
-            ui.container(Style::row().w(LABEL_W).items_center()).children(|ui| { ui.text("维度").text_sm().muted(); });
-            ui.text("本地版本").text_sm().font_semibold().w_fill().truncate();
-            ui.text("远端版本").text_sm().font_semibold().w_fill().truncate();
+            ui.container(Style::row().w(LABEL_W).items_center()).children(|ui| { ui.text(tr("维度")).text_sm().muted(); });
+            ui.text(tr("本地版本")).text_sm().font_semibold().w_fill().truncate();
+            ui.text(tr("远端版本")).text_sm().font_semibold().w_fill().truncate();
             ui.container(Style::row().w(STATUS_W).items_center()).children(|_| {});
         });
         ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
@@ -209,26 +219,27 @@ fn render_diff_panel(
         divider_h(ui, border);
         ui.row().w_fill().min_w(0.0).gap(8).items_center().justify_between().children(|ui| {
             if total == 1 {
-                if ui.button("稍后处理").ghost().small().clicked() { ev = Some(PanelEvent::Defer); }
+                if ui.button(tr("稍后处理")).ghost().small().clicked() { ev = Some(PanelEvent::Defer); }
             } else {
-                ui.text("当前条目决策").text_sm().muted();
+                ui.text(tr("当前条目决策")).text_sm().muted();
             }
             ui.flow().gap(6).children(|ui| {
-                if ui.button("保留本地").outline().small().clicked() { ev = Some(PanelEvent::Single(ResolveAction::KeepLocal)); }
-                if ui.button("采用远端").primary().small().clicked() { ev = Some(PanelEvent::Single(ResolveAction::TakeRemote)); }
-                if ui.button("保留两者").outline().small().tooltip("保留远端版本并将本地另存为冲突副本").clicked() { ev = Some(PanelEvent::Single(ResolveAction::KeepBoth)); }
+                if ui.button(tr("保留本地")).outline().small().clicked() { ev = Some(PanelEvent::Single(ResolveAction::KeepLocal)); }
+                if ui.button(tr("采用远端")).primary().small().clicked() { ev = Some(PanelEvent::Single(ResolveAction::TakeRemote)); }
+                if ui.button(tr("保留两者")).outline().small().tooltip(tr("保留远端版本并将本地另存为冲突副本")).clicked() { ev = Some(PanelEvent::Single(ResolveAction::KeepBoth)); }
             });
         });
         if total > 1 {
             let bar = Style::column().w_fill().min_w(0.0).px(10).py(8).gap(6)
                 .bg(muted_bg).border(1, border).rounded(radius);
             ui.container(bar).children(|ui| {
-                ui.text(format!("批量处理（{total} 条）")).text_sm().font_semibold().muted();
+                let batch_hdr = if is_en() { format!("Batch actions ({total})") } else { format!("批量处理（{total} 条）") };
+                ui.text(batch_hdr).text_sm().font_semibold().muted();
                 ui.flow().gap(6).children(|ui| {
-                    if ui.button("全部保留本地").outline().small().clicked() { ev = Some(PanelEvent::Batch(ResolveAction::KeepLocal)); }
-                    if ui.button("全部采用远端").outline().small().clicked() { ev = Some(PanelEvent::Batch(ResolveAction::TakeRemote)); }
-                    if ui.button("全部保留两者").outline().small().clicked() { ev = Some(PanelEvent::Batch(ResolveAction::KeepBoth)); }
-                    if ui.button("稍后处理").ghost().small().clicked() { ev = Some(PanelEvent::Defer); }
+                    if ui.button(tr("全部保留本地")).outline().small().clicked() { ev = Some(PanelEvent::Batch(ResolveAction::KeepLocal)); }
+                    if ui.button(tr("全部采用远端")).outline().small().clicked() { ev = Some(PanelEvent::Batch(ResolveAction::TakeRemote)); }
+                    if ui.button(tr("全部保留两者")).outline().small().clicked() { ev = Some(PanelEvent::Batch(ResolveAction::KeepBoth)); }
+                    if ui.button(tr("稍后处理")).ghost().small().clicked() { ev = Some(PanelEvent::Defer); }
                 });
             });
         }
@@ -245,12 +256,12 @@ fn diff_row(ui: &mut Ui<'_>, row: &DiffRowData) {
         .border(1, if row.differs { accent.alpha(0.65) } else { border }).rounded(radius);
     ui.container(style).children(|ui| {
         ui.container(Style::row().w(LABEL_W).items_center()).children(|ui| {
-            ui.text(row.label).text_sm().font_semibold().muted();
+            ui.text(tr(row.label)).text_sm().font_semibold().muted();
         });
         diff_cell(ui, &row.local, row.mono, row.scrollable, muted_bg, radius_sm);
         diff_cell(ui, &row.remote, row.mono, row.scrollable, muted_bg, radius_sm);
         ui.container(Style::row().w(STATUS_W).items_center()).children(|ui| {
-            if row.differs { ui.badge("差异").warning(); }
+            if row.differs { ui.badge(tr("差异")).warning(); }
         });
     });
 }
@@ -271,7 +282,7 @@ fn build_diff_rows(local: &VaultItem, remote: &VaultItem, revealed: bool) -> Vec
     let (l_notes, r_notes) = (or_empty(&local.notes), or_empty(&remote.notes));
     let long_urls = l_urls.lines().count() > 3 || r_urls.lines().count() > 3;
     let long_notes = l_notes.len() > 80 || r_notes.len() > 80 || l_notes.contains('\n') || r_notes.contains('\n');
-    let tags = |it: &VaultItem| if it.tags.is_empty() { "（空）".to_owned() } else { it.tags.join(", ") };
+    let tags = |it: &VaultItem| if it.tags.is_empty() { tr("（空）").to_owned() } else { it.tags.join(", ") };
     let values = [
         (or_empty(&local.name), or_empty(&remote.name), false, false),
         (or_empty(&local.username), or_empty(&remote.username), false, false),
@@ -292,27 +303,31 @@ fn field_differs(local: &VaultItem, remote: &VaultItem) -> [bool; 8] {
      local.totp != remote.totp, local.tags != remote.tags, local.notes != remote.notes, local.deleted != remote.deleted || local.updated_at != remote.updated_at]
 }
 
-fn display_name(name: &str) -> String { if name.trim().is_empty() { "（未命名条目）".to_owned() } else { name.to_owned() } }
-fn or_empty(text: &str) -> String { if text.is_empty() { "（空）".to_owned() } else { text.to_owned() } }
-fn password_text(item: &VaultItem, revealed: bool) -> String { if item.password.is_empty() { "（空）".to_owned() } else if revealed { item.password.as_str().to_owned() } else { MASKED_PW.to_owned() } }
+fn display_name(name: &str) -> String { if name.trim().is_empty() { tr("（未命名条目）").to_owned() } else { name.to_owned() } }
+fn or_empty(text: &str) -> String { if text.is_empty() { tr("（空）").to_owned() } else { text.to_owned() } }
+fn password_text(item: &VaultItem, revealed: bool) -> String { if item.password.is_empty() { tr("（空）").to_owned() } else if revealed { item.password.as_str().to_owned() } else { MASKED_PW.to_owned() } }
 fn urls_text(item: &VaultItem) -> String {
     let joined: Vec<&str> = item.urls.iter().map(String::as_str).filter(|u| !u.is_empty()).collect();
-    if joined.is_empty() { "（空）".to_owned() } else { joined.join("\n") }
+    if joined.is_empty() { tr("（空）").to_owned() } else { joined.join("\n") }
 }
-fn status_time_text(item: &VaultItem) -> String { format!("{} · {}", if item.deleted { "回收站" } else { "正常" }, fmt_rel_time(item.updated_at)) }
+fn status_time_text(item: &VaultItem) -> String { format!("{} · {}", tr(if item.deleted { "回收站" } else { "正常" }), fmt_rel_time(item.updated_at)) }
 fn source_tone(source: &str) -> Tone { match source { "Bitwarden" => Tone::Accent, "WebDAV" => Tone::Success, _ => Tone::Neutral } }
 
 /// 生成 TOTP 摘要：未揭示时严禁包含原始密钥。
 fn totp_summary(totp: Option<&TotpConfig>, revealed: bool) -> String {
-    let Some(cfg) = totp else { return "未配置".to_owned(); };
-    let mut parts = vec!["已配置".to_owned()];
+    let Some(cfg) = totp else { return tr("未配置").to_owned(); };
+    let mut parts = vec![tr("已配置").to_owned()];
     if let Some(s) = cfg.issuer.as_deref().filter(|s| !s.is_empty()) { parts.push(s.to_owned()); }
     if let Some(s) = cfg.account_name.as_deref().filter(|s| !s.is_empty()) { parts.push(s.to_owned()); }
-    parts.push(format!("{}位/{}s/{}", cfg.digits, cfg.period, cfg.algorithm.uri_name()));
+    parts.push(if is_en() {
+        format!("{}d/{}s/{}", cfg.digits, cfg.period, cfg.algorithm.uri_name())
+    } else {
+        format!("{}位/{}s/{}", cfg.digits, cfg.period, cfg.algorithm.uri_name())
+    });
     let summary = parts.join(" · ");
     if revealed {
-        let secret = if cfg.secret.is_empty() { "（空）" } else { cfg.secret.as_str() };
-        format!("{summary}\n密钥：{secret}")
+        let secret = if cfg.secret.is_empty() { tr("（空）") } else { cfg.secret.as_str() };
+        if is_en() { format!("{summary}\nSecret: {secret}") } else { format!("{summary}\n密钥：{secret}") }
     } else { summary }
 }
 
@@ -386,25 +401,38 @@ fn resolve_batch_on_vault(vault: &mut Vault, conflicts: &mut SyncConflictUi, act
 
 fn toast_single(app: &mut KeyVaultApp, outcome: &OneOutcome) {
     match outcome {
-        OneOutcome::KeptLocal(true) => app.toast_ok("已保留本地版本", "下次同步将以本地内容覆盖远端"),
-        OneOutcome::KeptLocal(false) => app.toast_ok("已保留本地版本", "本地条目保持不变"),
-        OneOutcome::TookRemote { mapped: true, inserted: false } => app.toast_ok("已采用远端版本", "本地条目已更新并推进同步状态"),
-        OneOutcome::TookRemote { mapped: false, inserted: false } => app.toast_ok("已采用远端版本", "本地条目已更新为远端内容"),
-        OneOutcome::TookRemote { inserted: true, .. } => app.toast_ok("已采用远端版本", "原本地条目已缺失，已新增远端条目"),
-        OneOutcome::KeptBoth(name) => app.toast_ok("已保留两者", format!("本地版本已另存为「{name}」")),
-        OneOutcome::Skipped => app.push_toast(ToastTone::Info, "已跳过冲突", "本地条目已不存在，保留本地无需写入"),
+        OneOutcome::KeptLocal(true) => app.toast_ok(tr("已保留本地版本"), tr("下次同步将以本地内容覆盖远端")),
+        OneOutcome::KeptLocal(false) => app.toast_ok(tr("已保留本地版本"), tr("本地条目保持不变")),
+        OneOutcome::TookRemote { mapped: true, inserted: false } => app.toast_ok(tr("已采用远端版本"), tr("本地条目已更新并推进同步状态")),
+        OneOutcome::TookRemote { mapped: false, inserted: false } => app.toast_ok(tr("已采用远端版本"), tr("本地条目已更新为远端内容")),
+        OneOutcome::TookRemote { inserted: true, .. } => app.toast_ok(tr("已采用远端版本"), tr("原本地条目已缺失，已新增远端条目")),
+        OneOutcome::KeptBoth(name) => {
+            let msg = if is_en() { format!("Local version saved as \"{name}\"") } else { format!("本地版本已另存为「{name}」") };
+            app.toast_ok(tr("已保留两者"), msg);
+        }
+        OneOutcome::Skipped => app.push_toast(ToastTone::Info, tr("已跳过冲突"), tr("本地条目已不存在，保留本地无需写入")),
     }
 }
 
 fn toast_batch(app: &mut KeyVaultApp, action: ResolveAction, s: BatchSummary) {
-    let body = match action {
-        ResolveAction::KeepLocal if s.skipped > 0 => format!("保留 {} 条，跳过缺失 {} 条", s.kept_local, s.skipped),
-        ResolveAction::KeepLocal => format!("已全部保留 {} 条本地版本", s.kept_local),
-        ResolveAction::TakeRemote if s.inserted > 0 => format!("覆盖 {} 条，新增远端 {} 条", s.took_remote, s.inserted),
-        ResolveAction::TakeRemote => format!("已全部采用 {} 条远端版本", s.took_remote),
-        ResolveAction::KeepBoth => format!("已全部保留两者（{} 条）", s.kept_both),
+    let body = if is_en() {
+        match action {
+            ResolveAction::KeepLocal if s.skipped > 0 => format!("Kept {}, skipped {} missing", s.kept_local, s.skipped),
+            ResolveAction::KeepLocal => format!("Kept local version for {} items", s.kept_local),
+            ResolveAction::TakeRemote if s.inserted > 0 => format!("Overwrote {}, added {} from remote", s.took_remote, s.inserted),
+            ResolveAction::TakeRemote => format!("Took remote version for {} items", s.took_remote),
+            ResolveAction::KeepBoth => format!("Kept both versions ({} items)", s.kept_both),
+        }
+    } else {
+        match action {
+            ResolveAction::KeepLocal if s.skipped > 0 => format!("保留 {} 条，跳过缺失 {} 条", s.kept_local, s.skipped),
+            ResolveAction::KeepLocal => format!("已全部保留 {} 条本地版本", s.kept_local),
+            ResolveAction::TakeRemote if s.inserted > 0 => format!("覆盖 {} 条，新增远端 {} 条", s.took_remote, s.inserted),
+            ResolveAction::TakeRemote => format!("已全部采用 {} 条远端版本", s.took_remote),
+            ResolveAction::KeepBoth => format!("已全部保留两者（{} 条）", s.kept_both),
+        }
     };
-    app.toast_ok("批量处理完成", body);
+    app.toast_ok(tr("批量处理完成"), body);
 }
 
 #[cfg(test)]
@@ -429,6 +457,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         }
     }
 

@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use cpui::{Bitmap, Color, IconName};
+use cpui::{Bitmap, Color, FontWeight, IconName, Ui};
 use keyvault_core::model::ItemKindTag;
 
 /// 表格行渲染快照（`.show()` 闭包内只读；`Arc<Bitmap>` O(1) 克隆）。
@@ -20,7 +20,8 @@ pub(super) struct RowView {
     pub(super) icon: IconName,
     /// 类型图标颜色（回收站条目偏红）。
     pub(super) icon_color: Color,
-    /// 可选网站图标（启用 Favicon 且命中缓存时渲染）。
+    /// 可选条目图标（P2-20 解析顺序：自定义图标 → 联网 Favicon → 内置品牌徽章；
+    /// 由 `vault_rev` 与 `fav_epoch` 共同驱动缓存失效）。
     pub(super) favicon: Option<Arc<Bitmap>>,
     /// 类型中文名。
     pub(super) kind_label: &'static str,
@@ -65,25 +66,107 @@ pub(super) struct RowsCacheKey {
     pub(super) minute_bucket: i64,
     pub(super) fav_enabled: bool,
     pub(super) fav_epoch: u64,
+    pub(super) is_en: bool,
     pub(super) colors: (Color, Color, Color),
 }
 
-type CacheSlot = Option<(RowsCacheKey, Arc<Vec<RowView>>)>;
+/// 行快照与当前查询的高亮关键词集合（`Arc` O(1) 克隆，避免改动 `RowView` 字段）。
+#[derive(Clone)]
+pub(super) struct CachedRows {
+    pub(super) rows: Arc<Vec<RowView>>,
+    pub(super) highlight_terms: Arc<Vec<String>>,
+}
+
+type CacheSlot = Option<(RowsCacheKey, CachedRows)>;
 
 static ROWS_CACHE: Mutex<CacheSlot> = Mutex::new(None);
 
-/// 命中则返回共享行快照（O(1) `Arc` 计数递增）。
-pub(super) fn get(key: &RowsCacheKey) -> Option<Arc<Vec<RowView>>> {
+/// 命中则返回共享行快照与高亮词（O(1) `Arc` 计数递增）。
+pub(super) fn get(key: &RowsCacheKey) -> Option<CachedRows> {
     let guard = ROWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_ref() {
-        Some((cached_key, rows)) if cached_key == key => Some(Arc::clone(rows)),
+        Some((cached_key, cached)) if cached_key == key => Some(cached.clone()),
         _ => None,
     }
 }
 
 /// 写入单槽行缓存（替换旧快照）。
-pub(super) fn put(key: RowsCacheKey, rows: Arc<Vec<RowView>>) {
-    *ROWS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, rows));
+pub(super) fn put(key: RowsCacheKey, cached: CachedRows) {
+    *ROWS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, cached));
+}
+
+/// 自搜索框文本提取待高亮的普通关键词（仅缓存未命中时解析一次）。
+pub(super) fn highlight_terms(search: &str) -> Arc<Vec<String>> {
+    let trimmed = search.trim();
+    if trimmed.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    let words: Vec<String> = keyvault_core::search_query::parse(trimmed)
+        .keywords
+        .into_iter()
+        .filter(|w| !w.is_empty())
+        .collect();
+    Arc::new(words)
+}
+
+/// 渲染表格单元格单行文本：无命中时退化为普通 `ui.text`（零富文本开销），
+/// 有命中时用 `ui.rich_text::<()>` 对匹配切片加粗并着高亮色。
+pub(super) fn render_highlighted(
+    ui: &mut Ui<'_>,
+    text: &str,
+    terms: &[String],
+    base_color: Color,
+    highlight_color: Color,
+    mono: bool,
+    bold_base: bool,
+) {
+    let spans = if terms.is_empty() {
+        Vec::new()
+    } else {
+        keyvault_core::search::match_spans(text, terms)
+    };
+    if spans.is_empty() {
+        let mut el = ui.text(text).text_sm().text_color(base_color).truncate().w_fill();
+        if mono {
+            el = el.mono();
+        }
+        if bold_base {
+            el = el.font_semibold();
+        }
+        let _ = el;
+        return;
+    }
+    ui.rich_text::<()>(|t| {
+        let push_base = |t: &mut cpui::RichTextUi<'_, '_, ()>, slice: &str| {
+            let mut run = t.text(slice).text_color(base_color);
+            if mono {
+                run = run.mono();
+            }
+            if bold_base {
+                run = run.font_weight(FontWeight::SEMIBOLD);
+            }
+            let _ = run;
+        };
+        let mut cursor = 0;
+        for span in spans {
+            if cursor < span.start {
+                push_base(t, &text[cursor..span.start]);
+            }
+            let mut hit = t.bold(&text[span.start..span.end]).text_color(highlight_color);
+            if mono {
+                hit = hit.mono();
+            }
+            let _ = hit;
+            cursor = span.end;
+        }
+        if cursor < text.len() {
+            push_base(t, &text[cursor..]);
+        }
+    })
+    .text_sm()
+    .text_color(base_color)
+    .truncate()
+    .w_fill();
 }
 
 /// 锁定清理钩子（由 `app_security::lock_now` 调用）：释放全部缓存条目明文元数据。
@@ -115,6 +198,7 @@ mod tests {
             minute_bucket: 1000,
             fav_enabled: false,
             fav_epoch: 0,
+            is_en: false,
             colors: (Color::hex(0x64748B), Color::hex(0x3B82F6), Color::hex(0xEF4444)),
         }
     }
@@ -123,10 +207,19 @@ mod tests {
     fn rows_cache_hits_invalidates_and_clears() {
         let base = sample_key();
         let rows = Arc::new(Vec::new());
-        put(base.clone(), Arc::clone(&rows));
+        let terms = highlight_terms("user:alice GitHub -zoom");
+        assert_eq!(*terms, ["GitHub"]);
+        put(
+            base.clone(),
+            CachedRows {
+                rows: Arc::clone(&rows),
+                highlight_terms: Arc::clone(&terms),
+            },
+        );
 
         let hit = get(&base).expect("同键应命中");
-        assert!(Arc::ptr_eq(&hit, &rows));
+        assert!(Arc::ptr_eq(&hit.rows, &rows));
+        assert!(Arc::ptr_eq(&hit.highlight_terms, &terms));
 
         let mut k_rev = base.clone();
         k_rev.vault_rev += 1;
@@ -143,6 +236,10 @@ mod tests {
         let mut k_min = base.clone();
         k_min.minute_bucket += 1;
         assert!(get(&k_min).is_none());
+
+        let mut k_lang = base.clone();
+        k_lang.is_en = true;
+        assert!(get(&k_lang).is_none());
 
         clear_rows_cache();
         assert!(get(&base).is_none());

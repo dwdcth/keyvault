@@ -22,6 +22,7 @@ use keyvault_core::model::Vault;
 use zeroize::Zeroizing;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
 
 /// 一个导入来源的静态描述（数据驱动表：选择器 key / 文案 / 过滤器 / 导入
@@ -146,8 +147,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 点击收集（卡片闭包外派发，见下方 show_file_dialog）。
     let mut picked: Option<&'static SourceSpec> = None;
     ui.container(card).children(|ui| {
-        ui.heading("从其他密码管理器导入");
-        ui.text("选择对应产品的导出文件，条目与文件夹将合并到主账户（文件夹按名称去重，不产生重复）。")
+        ui.heading(tr("从其他密码管理器导入"));
+        ui.text(tr("选择对应产品的导出文件，条目与文件夹将合并到主账户（文件夹按名称去重，不产生重复）。"))
             .text_sm()
             .muted();
 
@@ -159,18 +160,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     ui.container(cpui::Style::row().w(110).items_center()).children(|ui| {
                         ui.text(source.name).text_sm().muted();
                     });
-                    ui.text(source.hint)
+                    ui.text(tr(source.hint))
                         .text_sm()
                         .muted()
                         .truncate()
                         .w_fill();
                     let mut btn = ui
-                        .button("导入")
+                        .button(tr("导入"))
                         .outline()
                         .small()
                         .icon(IconName::Download);
                     if locked {
-                        btn = btn.disabled(true).tooltip("需先解锁保险库");
+                        btn = btn.disabled(true).tooltip(tr("需先解锁保险库"));
                     }
                     if btn.clicked() {
                         picked = Some(source);
@@ -180,7 +181,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
 
         if locked {
-            ui.text("保险库未解锁：解锁后即可导入。").text_sm().muted();
+            ui.text(tr("保险库未解锁：解锁后即可导入。")).text_sm().muted();
         }
     });
 
@@ -190,8 +191,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             source.key,
             FileDialog::open_file()
-                .title(source.title)
-                .filter(filter_name, extensions),
+                .title(tr(source.title))
+                .filter(tr(filter_name), extensions),
         );
     }
 
@@ -219,36 +220,40 @@ fn import_from(app: &mut KeyVaultApp, source: &'static SourceSpec, path: &Path) 
         .as_ref()
         .and_then(|v| v.primary_account().map(|acc| acc.id.clone()))
     else {
-        app.toast_err("导入失败", "保险库未解锁或没有任何账户");
+        app.toast_err(tr("导入失败"), tr("保险库未解锁或没有任何账户"));
         return;
     };
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
-            app.toast_err("导入失败", format!("读取 {} 出错：{e}", path.display()));
+            app.toast_err(tr("导入失败"), if is_en() { format!("Failed to read {}: {e}", path.display()) } else { format!("读取 {} 出错：{e}", path.display()) });
             return;
         }
     };
     let result = match (source.run)(&text, &account_id) {
         Ok(result) => result,
         Err(e) => {
-            app.toast_err("导入失败", format!("解析 {} 导出出错：{e}", source.name));
+            app.toast_err(tr("导入失败"), if is_en() { format!("Failed to parse {} export: {e}", source.name) } else { format!("解析 {} 导出出错：{e}", source.name) });
             return;
         }
     };
     let Some(vault) = app.vault.as_mut() else {
-        app.toast_err("导入失败", "保险库未解锁");
+        app.toast_err(tr("导入失败"), tr("保险库未解锁"));
         return;
     };
     let (items, folders) = merge_into(vault, result);
     if let Err(e) = app.save_vault() {
-        app.toast_err("导入失败", format!("保存保险库出错：{e}"));
+        app.toast_err(tr("导入失败"), if is_en() { format!("Failed to save vault: {e}") } else { format!("保存保险库出错：{e}") });
         return;
     }
     app.refresh_watchtower();
     app.toast_ok(
-        "导入完成",
-        format!("新增 {items} 条条目、{folders} 个文件夹（来源 {}）", source.name),
+        tr("导入完成"),
+        if is_en() {
+            format!("Added {items} items and {folders} folders (source: {})", source.name)
+        } else {
+            format!("新增 {items} 条条目、{folders} 个文件夹（来源 {}）", source.name)
+        },
     );
 }
 
@@ -392,9 +397,9 @@ fn poll_restore_dialogs(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         s.epoch = epoch;
                     });
                 }
-                Err(e) => app.toast_err("导入失败", format!("解析 KeyVault JSON 出错：{e}")),
+                Err(e) => app.toast_err(tr("导入失败"), if is_en() { format!("Failed to parse KeyVault JSON: {e}") } else { format!("解析 KeyVault JSON 出错：{e}") }),
             },
-            Err(e) => app.toast_err("导入失败", format!("读取 {} 出错：{e}", path.display())),
+            Err(e) => app.toast_err(tr("导入失败"), if is_en() { format!("Failed to read {}: {e}", path.display()) } else { format!("读取 {} 出错：{e}", path.display()) }),
         }
     }
     if let Some(paths) = ui.file_dialog_result(PICK_SAVE_RESTORED)
@@ -402,22 +407,23 @@ fn poll_restore_dialogs(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     {
         let draft = ui.local_mut("restore_draft", RestoreDraft::default, |s| s.clone());
         let RestoreStage::Preview { vault, .. } = &draft.stage else {
-            app.toast_err("另存失败", "恢复预览已失效，请重新选择备份文件");
+            app.toast_err(tr("另存失败"), tr("恢复预览已失效，请重新选择备份文件"));
             return;
         };
         if draft.new_password.chars().count() < 8 {
-            app.toast_err("新库主密码过短", "至少 8 个字符后再另存");
+            app.toast_err(tr("新库主密码过短"), tr("至少 8 个字符后再另存"));
             return;
         }
         match keyvault_core::store::create(&target, &draft.new_password, vault.as_ref()) {
             Ok(_file) => app.toast_ok(
-                "已另存为新库",
-                format!(
-                    "恢复的保险库已写入 {}（重启后在启动页选择打开）",
-                    target.display()
-                ),
+                tr("已另存为新库"),
+                if is_en() {
+                    format!("Restored vault written to {} (select it on the startup screen after restart)", target.display())
+                } else {
+                    format!("恢复的保险库已写入 {}（重启后在启动页选择打开）", target.display())
+                },
             ),
-            Err(e) => app.toast_err("另存失败", e.to_string()),
+            Err(e) => app.toast_err(tr("另存失败"), e.to_string()),
         }
     }
 }
@@ -447,11 +453,8 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut disarm_overwrite = false;
 
     ui.container(card).children(|ui| {
-        ui.heading("灾备恢复");
-        ui.text(
-            "从 `.kvbak` 加密备份或 KeyVault JSON 导出恢复保险库：先解密预览\
-             条目数量，再选择覆盖当前保险库或另存为新 `.kvlt` 文件。",
-        )
+        ui.heading(tr("灾备恢复"));
+        ui.text(tr("从 `.kvbak` 加密备份或 KeyVault JSON 导出恢复保险库：先解密预览条目数量，再选择覆盖当前保险库或另存为新 `.kvlt` 文件。"))
         .text_sm()
         .muted();
 
@@ -459,7 +462,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             RestoreStage::Idle => {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if ui
-                        .button("从 .kvbak 恢复")
+                        .button(tr("从 .kvbak 恢复"))
                         .outline()
                         .small()
                         .icon(IconName::Upload)
@@ -468,7 +471,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         want_pick_kvbak = true;
                     }
                     if ui
-                        .button("导入 KeyVault JSON")
+                        .button(tr("导入 KeyVault JSON"))
                         .outline()
                         .small()
                         .icon(IconName::Upload)
@@ -476,7 +479,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     {
                         want_pick_json = true;
                     }
-                    ui.text("恢复不会自动合并条目；覆盖前请先自行备份当前库。")
+                    ui.text(tr("恢复不会自动合并条目；覆盖前请先自行备份当前库。"))
                         .text_sm()
                         .muted()
                         .w_fill()
@@ -484,7 +487,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             }
             RestoreStage::Password { path, kind } => {
-                ui.text(format_args!("{} {}", kind.label(), path.display()))
+                ui.text(format_args!("{} {}", tr(kind.label()), path.display()))
                     .text_sm()
                     .mono()
                     .truncate()
@@ -492,26 +495,26 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 if *kind == RestoreKind::EncryptedBackup {
                     let mut submitted = false;
                     ui.column().gap(4).children(|ui| {
-                        ui.text("备份口令").text_sm().muted();
+                        ui.text(tr("备份口令")).text_sm().muted();
                         submitted |= ui
                             .text_input(&mut draft.password)
                             .password()
                             .revealable()
-                            .placeholder("创建备份时设置的口令")
+                            .placeholder(tr("创建备份时设置的口令"))
                             .w_fill()
                             .response()
                             .submitted();
                     });
                     let ready = !draft.password.is_empty();
                     ui.row().gap(8).items_center().children(|ui| {
-                        let mut btn = ui.button("解密预览").primary().small().icon(IconName::Search);
+                        let mut btn = ui.button(tr("解密预览")).primary().small().icon(IconName::Search);
                         if !ready {
                             btn = btn.disabled(true);
                         }
                         if btn.clicked() || (submitted && ready) {
                             want_decrypt = true;
                         }
-                        if ui.button("取消").ghost().small().clicked() {
+                        if ui.button(tr("取消")).ghost().small().clicked() {
                             want_cancel = true;
                         }
                     });
@@ -519,14 +522,18 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             RestoreStage::Preview { vault, kind } => {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.badge("已解析").success();
-                    ui.text(format_args!(
-                        "来源 {}：{} 条条目 · {} 个文件夹 · {} 个账户",
-                        kind.label(),
-                        vault.items.len(),
-                        vault.folders.len(),
-                        vault.accounts.len(),
-                    ))
+                    ui.badge(tr("已解析")).success();
+                    ui.text(if is_en() {
+                        format!(
+                            "Source {}: {} items · {} folders · {} accounts",
+                            tr(kind.label()), vault.items.len(), vault.folders.len(), vault.accounts.len()
+                        )
+                    } else {
+                        format!(
+                            "来源 {}：{} 条条目 · {} 个文件夹 · {} 个账户",
+                            kind.label(), vault.items.len(), vault.folders.len(), vault.accounts.len()
+                        )
+                    })
                     .text_sm()
                     .muted()
                     .w_fill()
@@ -538,56 +545,56 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     if overwrite_armed {
                         // 武装态：红色确认 + 撤销。
                         let mut btn = ui
-                            .button("确认覆盖（不可撤销）")
+                            .button(tr("确认覆盖（不可撤销）"))
                             .danger()
                             .small()
                             .icon(IconName::Upload);
                         if !can_overwrite {
-                            btn = btn.disabled(true).tooltip("需先解锁当前保险库");
+                            btn = btn.disabled(true).tooltip(tr("需先解锁当前保险库"));
                         }
                         if btn.clicked() {
                             want_overwrite = true;
                         }
-                        if ui.button("取消覆盖").ghost().small().clicked() {
+                        if ui.button(tr("取消覆盖")).ghost().small().clicked() {
                             disarm_overwrite = true;
                         }
-                        ui.text("旧库条目将被完全替换，且无法从应用内撤销")
+                        ui.text(tr("旧库条目将被完全替换，且无法从应用内撤销"))
                             .text_sm()
                             .muted()
                             .w_fill()
                             .truncate();
                     } else {
                         let mut btn = ui
-                            .button("覆盖当前保险库")
+                            .button(tr("覆盖当前保险库"))
                             .danger()
                             .small()
                             .icon(IconName::Upload);
                         if !can_overwrite {
-                            btn = btn.disabled(true).tooltip("需先解锁当前保险库");
+                            btn = btn.disabled(true).tooltip(tr("需先解锁当前保险库"));
                         }
                         if btn.clicked() {
                             // 首击只装填警示，不执行。
                             overwrite_armed = true;
                             app.toast_err(
-                                "覆盖需二次确认",
-                                "覆盖会用备份完全替换当前保险库；再次点击「确认覆盖」执行",
+                                tr("覆盖需二次确认"),
+                                tr("覆盖会用备份完全替换当前保险库；再次点击「确认覆盖」执行"),
                             );
                         }
-                        if ui.button("另存为新库…").outline().small().icon(IconName::Save).clicked() {
+                        if ui.button(tr("另存为新库…")).outline().small().icon(IconName::Save).clicked() {
                             want_pick_target = true;
                         }
-                        if ui.button("取消").ghost().small().clicked() {
+                        if ui.button(tr("取消")).ghost().small().clicked() {
                             want_cancel = true;
                         }
                     }
                 });
                 // 另存新库需要新主密码。
                 ui.column().gap(4).children(|ui| {
-                    ui.text("新库主密码（另存时使用，至少 8 位）").text_sm().muted();
+                    ui.text(tr("新库主密码（另存时使用，至少 8 位）")).text_sm().muted();
                     ui.text_input(&mut draft.new_password)
                         .password()
                         .revealable()
-                        .placeholder("新 .kvlt 文件的主密码")
+                        .placeholder(tr("新 .kvlt 文件的主密码"))
                         .w_fill();
                 });
             }
@@ -599,16 +606,16 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             PICK_RESTORE_KVBAK,
             FileDialog::open_file()
-                .title("选择 .kvbak 加密备份文件")
-                .filter("KeyVault 备份", &["kvbak"]),
+                .title(tr("选择 .kvbak 加密备份文件"))
+                .filter(tr("KeyVault 备份"), &["kvbak"]),
         );
     }
     if want_pick_json {
         ui.show_file_dialog(
             PICK_IMPORT_KVJSON,
             FileDialog::open_file()
-                .title("选择 KeyVault JSON 导出文件")
-                .filter("JSON 文件", &["json"]),
+                .title(tr("选择 KeyVault JSON 导出文件"))
+                .filter(tr("JSON 文件"), &["json"]),
         );
     }
     if want_decrypt
@@ -625,11 +632,11 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     };
                 }
                 Err(keyvault_core::CoreError::BadPassword) => {
-                    app.toast_err("口令不正确", "备份口令错误或文件已损坏");
+                    app.toast_err(tr("口令不正确"), tr("备份口令错误或文件已损坏"));
                 }
-                Err(e) => app.toast_err("恢复失败", e.to_string()),
+                Err(e) => app.toast_err(tr("恢复失败"), e.to_string()),
             },
-            Err(e) => app.toast_err("恢复失败", format!("读取 {} 出错：{e}", path.display())),
+            Err(e) => app.toast_err(tr("恢复失败"), if is_en() { format!("Failed to read {}: {e}", path.display()) } else { format!("读取 {} 出错：{e}", path.display()) }),
         }
     }
     if want_cancel {
@@ -647,7 +654,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if let Err(e) = app.save_vault() {
             // P1-6：保存失败回滚——恢复旧保险库（选中态随旧库保持有效）。
             app.vault = previous;
-            app.toast_err("覆盖失败", format!("{e}；已回滚到覆盖前的保险库，未产生数据损失"));
+            app.toast_err(tr("覆盖失败"), if is_en() { format!("{e}; rolled back to the previous vault with no data loss") } else { format!("{e}；已回滚到覆盖前的保险库，未产生数据损失") });
         } else {
             app.refresh_watchtower();
             // 清理指向旧库条目的残留选中 / 下钻状态。
@@ -660,21 +667,21 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             };
             disarm_overwrite = true;
             app.toast_ok(
-                "已覆盖当前保险库",
-                "建议立即检查关键条目并重新导出一次备份",
+                tr("已覆盖当前保险库"),
+                tr("建议立即检查关键条目并重新导出一次备份"),
             );
         }
     }
     if want_pick_target {
         // 新库主密码校验后打开另存对话框（结果由 PICK_SAVE_RESTORED 轮询消费）。
         if draft.new_password.chars().count() < 8 {
-            app.toast_err("新库主密码过短", "至少 8 个字符后再另存");
+            app.toast_err(tr("新库主密码过短"), tr("至少 8 个字符后再另存"));
         } else {
             ui.show_file_dialog(
                 PICK_SAVE_RESTORED,
                 FileDialog::save_file()
-                    .title("另存恢复的保险库")
-                    .filter("KeyVault 保险库", &["kvlt"])
+                    .title(tr("另存恢复的保险库"))
+                    .filter(tr("KeyVault 保险库"), &["kvlt"])
                     .file_name("restored.kvlt"),
             );
         }

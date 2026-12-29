@@ -4,10 +4,65 @@
 //! （圆角 / 控件高度 / 行高），以及全站通用的卡片、页头、KPI 指标卡、空状态、
 //! 分割线与品牌图标（纯 CPU `ui.canvas` 矢量绘制）。
 
+use std::sync::OnceLock;
+
 use cpui::{
-    Align, Color, ColorStop, FillRule, GradientShape, IconName, LineCap, LineJoin, Path, Rect,
-    StrokeStyle, Style, Theme, Tone, Ui,
+    Align, Color, ColorStop, FillRule, FontKind, FontSet, FontSpec, FontStack, GradientShape,
+    IconName, LineCap, LineJoin, Path, Rect, StrokeStyle, Style, Theme, Tone, Ui,
 };
+
+/// 注册到 `FontSet` 的自定义字体族句柄。
+#[derive(Debug, Clone, Copy)]
+struct AppFontKinds {
+    sans: FontKind,
+    serif: FontKind,
+    mono: FontKind,
+}
+
+static FONT_KINDS: OnceLock<AppFontKinds> = OnceLock::new();
+
+/// 构建应用字体集：注册 `sans` / `serif` / `mono` 三组跨平台回退字体栈。
+pub fn build_font_set() -> FontSet {
+    let mut fonts = FontSet::default();
+    let sans = fonts.add(FontStack::proportional(vec![
+        FontSpec::Name("Inter".into()),
+        FontSpec::Name("SF Pro Text".into()),
+        FontSpec::Name("Segoe UI".into()),
+        FontSpec::Name("Noto Sans CJK SC".into()),
+        FontSpec::Name("Noto Sans".into()),
+        FontSpec::Name("DejaVu Sans".into()),
+    ]));
+    let serif = fonts.add(FontStack::proportional(vec![
+        FontSpec::Name("Georgia".into()),
+        FontSpec::Name("New York".into()),
+        FontSpec::Name("Source Serif 4".into()),
+        FontSpec::Name("Noto Serif CJK SC".into()),
+        FontSpec::Name("Noto Serif".into()),
+        FontSpec::Name("DejaVu Serif".into()),
+        FontSpec::Name("Times New Roman".into()),
+    ]));
+    let mono = fonts.add(FontStack::monospaced(vec![
+        FontSpec::Name("JetBrains Mono".into()),
+        FontSpec::Name("SF Mono".into()),
+        FontSpec::Name("Cascadia Mono".into()),
+        FontSpec::Name("Menlo".into()),
+        FontSpec::Name("Consolas".into()),
+        FontSpec::Name("Noto Sans Mono CJK SC".into()),
+        FontSpec::Name("DejaVu Sans Mono".into()),
+    ]));
+    let _ = FONT_KINDS.set(AppFontKinds { sans, serif, mono });
+    fonts
+}
+
+/// 将 `display.font_family` 配置值映射为 `cpui::FontKind`。
+pub fn app_font_kind(family: &str) -> FontKind {
+    match family {
+        "sans" => FONT_KINDS.get().map_or(FontKind::Ui, |k| k.sans),
+        "serif" => FONT_KINDS.get().map_or(FontKind::Ui, |k| k.serif),
+        "mono" => FONT_KINDS.get().map_or(FontKind::Mono, |k| k.mono),
+        _ => FontKind::Ui,
+    }
+}
 
 /// 一套强调色预设（种子 RGB）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +522,15 @@ pub fn brand_logo(ui: &mut Ui<'_>, size: f32) {
 pub fn fmt_rel_time(at: chrono::DateTime<chrono::Utc>) -> String {
     let now = chrono::Utc::now();
     let secs = (now - at).num_seconds().max(0);
+    if crate::i18n::is_en() {
+        return match secs {
+            0..=59 => "Just now".to_owned(),
+            60..=3599 => format!("{}m ago", secs / 60),
+            3600..=86_399 => format!("{}h ago", secs / 3600),
+            86_400..=2_591_999 => format!("{}d ago", secs / 86_400),
+            _ => at.format("%Y-%m-%d").to_string(),
+        };
+    }
     match secs {
         0..=59 => "刚刚".to_owned(),
         60..=3599 => format!("{} 分钟前", secs / 60),
@@ -492,7 +556,11 @@ pub fn fmt_bytes(bytes: u64) -> String {
 /// 熵值展示（`86.4 位 · 极佳`）。
 pub fn fmt_entropy(bits: f64) -> String {
     let (label, _) = keyvault_core::generator::entropy_label(bits);
-    format!("{bits:.1} 位 · {label}")
+    if crate::i18n::is_en() {
+        format!("{bits:.1} bits · {}", crate::i18n::tr(label))
+    } else {
+        format!("{bits:.1} 位 · {label}")
+    }
 }
 
 #[cfg(test)]
@@ -519,5 +587,22 @@ mod tests {
         assert_eq!(dark_amoled.danger, dark_regular.danger);
         assert_ne!(light_amoled.background, Color::hex(0x000000));
         assert_eq!(light_amoled.background, light_regular.background);
+    }
+
+    #[test]
+    fn font_set_registers_three_distinct_stacks() {
+        let fonts = build_font_set();
+        assert_eq!(fonts.stacks.len(), 3);
+        let sans = app_font_kind("sans");
+        let serif = app_font_kind("serif");
+        let mono = app_font_kind("mono");
+        assert_eq!(app_font_kind("system"), FontKind::Ui);
+        assert_eq!(app_font_kind("unknown"), FontKind::Ui);
+        assert_eq!(sans, FontKind::Custom(0));
+        assert_eq!(serif, FontKind::Custom(1));
+        assert_eq!(mono, FontKind::Custom(2));
+        assert!(fonts.stacks[2].monospaced);
+        assert!(!fonts.stacks[0].monospaced);
+        assert!(!fonts.stacks[1].monospaced);
     }
 }

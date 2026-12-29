@@ -52,6 +52,12 @@ pub struct KdbxImport {
     pub items: Vec<VaultItem>,
     /// 组链折叠出的文件夹（`parent_id` 层级；回收站组不参与）。
     pub folders: Vec<Folder>,
+    /// 锚点条目远端更新结果（`id` 与本地条目 ID 相同，仅 `kdbx::sync` 填充）。
+    pub updated_items: Vec<VaultItem>,
+    /// 数据库自定义图标列表：`(UUID 字符串, 原始图像字节)`。
+    pub custom_icons: Vec<(String, Vec<u8>)>,
+    /// 条目 ID → 自定义图标 UUID 字符串映射（供上层关联图标）。
+    pub entry_icons: HashMap<String, String>,
 }
 
 /// 附件迁移落点：`.kvlt.attachments` 所属保险库路径 + 封存密钥
@@ -141,14 +147,32 @@ pub(crate) fn collect_import(
     let folder_ids = folders_from_chains(&chains);
     let now = Utc::now();
     let mut items = Vec::new();
+    let mut entry_icons = HashMap::new();
     visit_entries(database, |entry, deleted, chain| {
-        items.push(item_from_entry(&entry, deleted, chain, &folder_ids, sink, now));
+        let item = item_from_entry(&entry, deleted, chain, &folder_ids, sink, now);
+        if let Some(icon) = entry.custom_icon() {
+            entry_icons.insert(item.id.clone(), icon.id().to_string());
+        }
+        items.push(item);
     });
+    let custom_icons = collect_custom_icons(database);
     KdbxImport {
         label: String::new(),
         items,
         folders: folder_ids.into_values().collect(),
+        updated_items: Vec::new(),
+        custom_icons,
+        entry_icons,
     }
+}
+
+/// 收集数据库自定义图标列表（忽略空字节条目）。
+pub(crate) fn collect_custom_icons(database: &Database) -> Vec<(String, Vec<u8>)> {
+    database
+        .iter_all_custom_icons()
+        .filter(|icon| !icon.data.is_empty())
+        .map(|icon| (icon.id().to_string(), icon.data.clone()))
+        .collect()
 }
 
 /// 账户标签 = 文件名主干（`/path/vault.kdbx` → `vault`；
@@ -299,6 +323,7 @@ pub(crate) fn item_from_entry(
         archived_at: None,
         password_history: password_history_of(entry, fallback_time),
         uri_match_modes: Default::default(),
+        custom_icon: None,
     }
 }
 

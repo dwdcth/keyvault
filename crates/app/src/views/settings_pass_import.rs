@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::app::KeyVaultApp;
 use crate::bus::AppMsg;
+use crate::i18n::{is_en, tr};
 use crate::pass_import::{self, PassImportSummary};
 use crate::theme::card_style;
 
@@ -177,11 +178,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("从 pass (password-store) 导入");
-        ui.text(
-            "自动探测 ~/.password-store/（或 $PASSWORD_STORE_DIR），也支持手动选择目录；\
-             使用纯 Rust rPGP 在后台解密 .gpg 文件并导入主账户，不依赖系统 gpg。",
-        )
+        ui.heading(tr("从 pass (password-store) 导入"));
+        ui.text(tr("自动探测 ~/.password-store/（或 $PASSWORD_STORE_DIR），也支持手动选择目录；使用纯 Rust rPGP 在后台解密 .gpg 文件并导入主账户，不依赖系统 gpg。"))
         .text_sm()
         .muted();
 
@@ -194,19 +192,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .truncate()
                     .w_fill();
                 if snap.scanning {
-                    ui.badge("扫描中…").tone(Tone::Neutral);
+                    ui.badge(tr("扫描中…")).tone(Tone::Neutral);
                 } else {
-                    ui.badge(format!("{} 个 .gpg", snap.cached_count)).success();
+                    ui.badge(if is_en() { format!("{} .gpg files", snap.cached_count) } else { format!("{} 个 .gpg", snap.cached_count) }).success();
                 }
             } else {
-                ui.text("未检测到默认 password-store 目录（可手动选择）")
+                ui.text(tr("未检测到默认 password-store 目录（可手动选择）"))
                     .text_sm()
                     .muted()
                     .w_fill();
-                ui.badge("未发现").tone(Tone::Warning);
+                ui.badge(tr("未发现")).tone(Tone::Warning);
             }
             if ui
-                .button("重新检测")
+                .button(tr("重新检测"))
                 .outline()
                 .small()
                 .icon(IconName::Refresh)
@@ -216,7 +214,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 want_redetect = true;
             }
             if ui
-                .button("手动选择目录")
+                .button(tr("手动选择目录"))
                 .outline()
                 .small()
                 .icon(IconName::FolderOpen)
@@ -229,16 +227,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 私钥来源切换。
         ui.segmented(&mut snap.key_source).children(|group| {
-            group.item(KeySource::VaultItem, "库内 GPG 密钥");
-            group.item(KeySource::PasteArmor, "粘贴私钥 Armor");
+            group.item(KeySource::VaultItem, tr("库内 GPG 密钥"));
+            group.item(KeySource::PasteArmor, tr("粘贴私钥 Armor"));
         });
 
         match snap.key_source {
             KeySource::VaultItem => {
                 if gpg_options.is_empty() {
-                    ui.text(
-                        "当前保险库暂无含私钥的 GPG 密钥条目，可切换至「粘贴私钥 Armor」。",
-                    )
+                    ui.text(tr("当前保险库暂无含私钥的 GPG 密钥条目，可切换至「粘贴私钥 Armor」。"))
                     .text_sm()
                     .muted();
                 } else {
@@ -259,12 +255,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 口令输入。
         let mut submitted = false;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("私钥口令").text_sm().muted().w(80);
+            ui.text(tr("私钥口令")).text_sm().muted().w(80);
             submitted = ui
                 .text_input(&mut snap.passphrase)
                 .password()
                 .revealable()
-                .placeholder("无口令私钥可留空")
+                .placeholder(tr("无口令私钥可留空"))
                 .w_fill()
                 .response()
                 .submitted();
@@ -274,19 +270,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             if snap.busy {
                 ui.spinner();
-                ui.text("正在后台解密导入…").text_sm().muted().w_fill();
+                ui.text(tr("正在后台解密导入…")).text_sm().muted().w_fill();
             } else if let Some(summary) = &snap.last_summary {
                 ui.text(summary).text_sm().muted().truncate().w_fill();
             } else if locked {
-                ui.text("保险库未解锁：解锁后即可导入。").text_sm().muted().w_fill();
+                ui.text(tr("保险库未解锁：解锁后即可导入。")).text_sm().muted().w_fill();
             } else {
-                ui.text("支持目录层级转为文件夹，单文件失败不中止整批。")
+                ui.text(tr("支持目录层级转为文件夹，单文件失败不中止整批。"))
                     .text_sm()
                     .muted()
                     .w_fill();
             }
             if ui
-                .button("开始导入")
+                .button(tr("开始导入"))
                 .primary()
                 .small()
                 .icon(IconName::Download)
@@ -305,7 +301,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if want_pick_dir {
         ui.show_file_dialog(
             PICK_PASS_DIR,
-            FileDialog::open_folder().title("选择 password-store 目录"),
+            FileDialog::open_folder().title(tr("选择 password-store 目录")),
         );
     }
     if want_redetect {
@@ -437,7 +433,7 @@ fn drain_pending_result(app: &mut KeyVaultApp) {
                 .as_ref()
                 .is_some_and(|v| v.accounts.iter().any(|a| a.id == pending.account_id));
             if !exists {
-                app.toast_err("Pass 导入已忽略", "目标账户已不存在");
+                app.toast_err(tr("Pass 导入已忽略"), tr("目标账户已不存在"));
                 return;
             }
             let failed_count = summary.failed.len();
@@ -448,44 +444,57 @@ fn drain_pending_result(app: &mut KeyVaultApp) {
             };
             let res = pass_import::merge_pass_import(vault, summary);
             if let Err(e) = app.save_vault() {
-                app.toast_err("Pass 导入保存失败", e.to_string());
+                app.toast_err(tr("Pass 导入保存失败"), e.to_string());
                 return;
             }
             app.refresh_watchtower();
-            let mut parts = vec![format!(
-                "新增 {} 条条目、{} 个文件夹",
-                res.added_items, res.added_folders
-            )];
+            let mut parts = vec![if is_en() {
+                format!("Added {} items and {} folders", res.added_items, res.added_folders)
+            } else {
+                format!("新增 {} 条条目、{} 个文件夹", res.added_items, res.added_folders)
+            }];
             if res.skipped_duplicates > 0 {
-                parts.push(format!("跳过 {} 个重复条目", res.skipped_duplicates));
+                parts.push(if is_en() {
+                    format!("skipped {} duplicates", res.skipped_duplicates)
+                } else {
+                    format!("跳过 {} 个重复条目", res.skipped_duplicates)
+                });
             }
             if failed_count > 0 {
                 if let Some((file, err)) = first_err {
-                    parts.push(format!("失败 {failed_count} 条（首条：{file}: {err}）"));
+                    parts.push(if is_en() {
+                        format!("{failed_count} failed (first: {file}: {err})")
+                    } else {
+                        format!("失败 {failed_count} 条（首条：{file}: {err}）")
+                    });
                 } else {
-                    parts.push(format!("失败 {failed_count} 条"));
+                    parts.push(if is_en() {
+                        format!("{failed_count} failed")
+                    } else {
+                        format!("失败 {failed_count} 条")
+                    });
                 }
             }
-            let mut msg = parts.join("；");
+            let mut msg = parts.join(if is_en() { "; " } else { "；" });
             if truncated {
-                msg.push_str("（目录触发上限截断）");
+                msg.push_str(tr("（目录触发上限截断）"));
             }
             {
                 let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rt) = guard.as_mut() {
-                    rt.last_summary = Some(format!("上次导入：{msg}"));
+                    rt.last_summary = Some(if is_en() { format!("Last import: {msg}") } else { format!("上次导入：{msg}") });
                 }
             }
-            app.toast_ok("Pass 导入完成", msg);
+            app.toast_ok(tr("Pass 导入完成"), msg);
         }
         Err(err) => {
             {
                 let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rt) = guard.as_mut() {
-                    rt.last_summary = Some(format!("导入失败：{err}"));
+                    rt.last_summary = Some(if is_en() { format!("Import failed: {err}") } else { format!("导入失败：{err}") });
                 }
             }
-            app.toast_err("Pass 导入失败", err);
+            app.toast_err(tr("Pass 导入失败"), err);
         }
     }
 }
@@ -496,11 +505,11 @@ fn start_import(app: &mut KeyVaultApp) {
         .as_ref()
         .and_then(|v| v.primary_account().map(|a| a.id.clone()))
     else {
-        app.toast_err("无法导入", "保险库未解锁或没有任何账户");
+        app.toast_err(tr("无法导入"), tr("保险库未解锁或没有任何账户"));
         return;
     };
     let Some(bus) = app.bus.clone() else {
-        app.toast_err("无法导入", "后台任务总线尚未就绪");
+        app.toast_err(tr("无法导入"), tr("后台任务总线尚未就绪"));
         return;
     };
 
@@ -511,7 +520,7 @@ fn start_import(app: &mut KeyVaultApp) {
             return;
         }
         let Some(dir) = rt.selected_dir.clone() else {
-            app.toast_err("无法导入", "请先选择 password-store 目录");
+            app.toast_err(tr("无法导入"), tr("请先选择 password-store 目录"));
             return;
         };
         let pw = (!rt.passphrase.is_empty()).then(|| rt.passphrase.clone());
@@ -542,14 +551,14 @@ fn start_import(app: &mut KeyVaultApp) {
             match found {
                 Some(pem) => pem,
                 None => {
-                    app.toast_err("无法导入", "所选 GPG 密钥条目不存在或不含私钥");
+                    app.toast_err(tr("无法导入"), tr("所选 GPG 密钥条目不存在或不含私钥"));
                     return;
                 }
             }
         }
         KeySource::PasteArmor => {
             if pasted_secret.trim().is_empty() {
-                app.toast_err("无法导入", "请先粘贴 GPG 私钥 Armor");
+                app.toast_err(tr("无法导入"), tr("请先粘贴 GPG 私钥 Armor"));
                 return;
             }
             pasted_secret

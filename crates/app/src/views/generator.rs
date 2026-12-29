@@ -14,55 +14,43 @@
 //! `save_cfg`。用户名选项不在冻结的 `GeneratorOpts` 形状内，经会话内存
 //! 静态槽 [`USERNAME_OPTS`] 承载（单窗口应用，无跨进程共享问题）。
 
-use cpui::{IconName, Style, Tone, Ui};
+use cpui::{FileDialog, IconName, Style, Tone, Ui};
 
 use crate::app::KeyVaultApp;
-use crate::generator_state::{GenHistoryEntry, GenTab, username_opts};
+use crate::i18n::{is_en, tr};
+use crate::generator_state::{
+    GenTab, active_wordlist_len, app_wordlists_dir, clear_vault_history,
+    generate_passphrase_value, handle_wordlist_import, invalidate_wordlist_cache,
+    load_opts_into_app, persist_generator_opts, push_history, sync_history_to_vault, username_opts,
+};
 use crate::theme::{card_style, fmt_entropy, fmt_rel_time};
 
 /// 详情 / 字段行的固定标签列宽。
 const LABEL_W: f32 = 84.0;
+/// 自定义词表导入对话框 key（每帧顶部无条件轮询）。
+const PICK_WORDLIST_KEY: &str = "pick_wordlist";
 
-/// 把当前 app.gen_* / 静态槽参数回写 `cfg.generator_opts` 并落盘（P2-9）。
-fn persist_generator_opts(app: &mut KeyVaultApp, ssh_algorithm: Option<String>) {
-    let g = &mut app.cfg.generator_opts;
-    g.password_length = app.gen_pw_opts.length;
-    g.password_upper = app.gen_pw_opts.upper;
-    g.password_lower = app.gen_pw_opts.lower;
-    g.password_digits = app.gen_pw_opts.digits;
-    g.password_symbols = app.gen_pw_opts.symbols;
-    g.password_exclude_ambiguous = app.gen_pw_opts.exclude_ambiguous;
-    g.passphrase_words = app.gen_pp_words;
-    g.passphrase_sep = app.gen_pp_sep.clone();
-    g.passphrase_capitalize = app.gen_pp_capitalize;
-    g.pin_length = app.gen_pin_len;
-    g.pin_no_repeat = app.gen_pin_norepeats;
-    if let Some(algorithm) = ssh_algorithm {
-        g.ssh_algorithm = algorithm;
-    }
-    app.save_cfg();
+/// 急切加载全部生成器参数（由 `KeyVaultApp::new` 调用；转发邮箱非秘密
+/// 字段在 `generator_relay::render` 首帧自 `app.cfg.generator_opts` 载入）。
+pub fn init_from_cfg(app: &mut KeyVaultApp) {
+    load_opts_into_app(app);
 }
 
 /// 生成器页渲染。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // P2-9 懒载入：首次进入把持久化的 generator_opts 灌入 app.gen_* 字段
-    //（app.rs 构造器不在本 Track 归属，经首帧补载实现跨会话持久）。
+    // P2-10：每帧无条件轮询自定义词表文件选择结果（置于任何提前 return 之前）。
+    if let Some(paths) = ui.file_dialog_result(PICK_WORDLIST_KEY)
+        && let Some(path) = paths.first()
+        && handle_wordlist_import(app, path)
+        && app.gen_tab == GenTab::Passphrase
+    {
+        regenerate(app);
+    }
+
+    // 首帧兜底载入（若宿主尚未调用 `init_from_cfg`）。
     let loaded: bool = ui.local_mut("gen_opts_loaded", || false, |v| *v);
     if !loaded {
-        let g = app.cfg.generator_opts.clone();
-        app.gen_pw_opts = keyvault_core::generator::PasswordOptions {
-            length: g.password_length,
-            upper: g.password_upper,
-            lower: g.password_lower,
-            digits: g.password_digits,
-            symbols: g.password_symbols,
-            exclude_ambiguous: g.password_exclude_ambiguous,
-        };
-        app.gen_pp_words = g.passphrase_words;
-        app.gen_pp_sep = g.passphrase_sep;
-        app.gen_pp_capitalize = g.passphrase_capitalize;
-        app.gen_pin_len = g.pin_length;
-        app.gen_pin_norepeats = g.pin_no_repeat;
+        load_opts_into_app(app);
         ui.local_mut("gen_opts_loaded", || false, |v| *v = true);
     }
 
@@ -81,12 +69,12 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // 子页签切换 → 按新页签立即重新生成（SSH / 邮箱别名页签不自动重建）。
     let changed = ui.segmented(&mut app.gen_tab).children(|group| {
-        group.item(GenTab::Password, "密码");
-        group.item(GenTab::Passphrase, "助记词");
+        group.item(GenTab::Password, tr("密码"));
+        group.item(GenTab::Passphrase, tr("助记词"));
         group.item(GenTab::Pin, "PIN");
-        group.item(GenTab::Username, "用户名");
-        group.item(GenTab::SshKey, "SSH 密钥");
-        group.item(GenTab::EmailRelay, "邮箱别名");
+        group.item(GenTab::Username, tr("用户名"));
+        group.item(GenTab::SshKey, tr("SSH 密钥"));
+        group.item(GenTab::EmailRelay, tr("邮箱别名"));
     });
     if changed && app.gen_tab != GenTab::EmailRelay && app.gen_tab != GenTab::SshKey {
         regenerate(app);
@@ -113,9 +101,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         GenTab::EmailRelay => {}
     }
     if dirty {
-        // P2-9：改动同步持久化（用户名选项在静态槽内，不落盘）。
+        // P2-9：改动同步持久化（含用户名选项与 SSH 注释），并按新参数重新生成。
         persist_generator_opts(app, None);
-        regenerate(app);
+        regenerate_inner(app, false);
     }
 
     // ===== 历史卡 =====
@@ -124,6 +112,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 /// 按当前页签重新生成结果并记入历史（壳层页头按钮共用入口）。
 pub fn regenerate(app: &mut KeyVaultApp) {
+    regenerate_inner(app, true);
+}
+
+/// `toast_on_incomplete_alias = false` 时，输入邮箱前缀字段尚未填齐不弹报错 Toast。
+fn regenerate_inner(app: &mut KeyVaultApp, toast_on_incomplete_alias: bool) {
     let tab = app.gen_tab;
     match tab {
         GenTab::Password => match keyvault_core::generator::generate_password(&app.gen_pw_opts) {
@@ -131,15 +124,10 @@ pub fn regenerate(app: &mut KeyVaultApp) {
                 app.gen_result = value.clone();
                 push_history(app, tab, value);
             }
-            Err(e) => app.toast_err("生成失败", e.to_string()),
+            Err(e) => app.toast_err(tr("生成失败"), e.to_string()),
         },
         GenTab::Passphrase => {
-            let words = app.gen_pp_words;
-            let sep = app.gen_pp_sep.clone();
-            // 分隔符为空时退化为连字符。
-            let sep = if sep.is_empty() { "-".to_owned() } else { sep };
-            let capitalize = app.gen_pp_capitalize;
-            let value = keyvault_core::generator::generate_passphrase(words, &sep, capitalize);
+            let value = generate_passphrase_value(app);
             app.gen_result = value.clone();
             push_history(app, tab, value);
         }
@@ -149,7 +137,7 @@ pub fn regenerate(app: &mut KeyVaultApp) {
                     app.gen_result = value.clone();
                     push_history(app, tab, value);
                 }
-                Err(e) => app.toast_err("生成失败", e.to_string()),
+                Err(e) => app.toast_err(tr("生成失败"), e.to_string()),
             }
         }
         GenTab::Username => {
@@ -159,24 +147,19 @@ pub fn regenerate(app: &mut KeyVaultApp) {
                     app.gen_result = value.clone();
                     push_history(app, tab, value);
                 }
-                Err(e) => app.toast_err("生成失败", e.to_string()),
+                Err(e) => {
+                    let is_alias = matches!(
+                        scheme,
+                        keyvault_core::generator::UsernameScheme::EmailAlias { .. }
+                            | keyvault_core::generator::UsernameScheme::EmailSubdomain { .. }
+                    );
+                    if toast_on_incomplete_alias || !is_alias {
+                        app.toast_err(tr("生成失败"), e.to_string());
+                    }
+                }
             }
         }
-        // SSH 密钥由选项卡内按钮显式生成；邮箱别名由独立视图生成，切页签不自动重建。
         GenTab::SshKey | GenTab::EmailRelay => {}
-    }
-}
-
-/// 记入历史并裁剪到 32 条。
-fn push_history(app: &mut KeyVaultApp, tab: GenTab, value: String) {
-    app.gen_history.push(GenHistoryEntry {
-        tab,
-        value,
-        at: chrono::Utc::now(),
-    });
-    if app.gen_history.len() > 32 {
-        let overflow = app.gen_history.len() - 32;
-        app.gen_history.drain(..overflow);
     }
 }
 
@@ -189,17 +172,17 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut save_as_entry = false;
         let mut copy_result_click = false;
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.heading("生成结果").w_fill();
+            ui.heading(tr("生成结果")).w_fill();
             match app.gen_tab {
                 GenTab::Password | GenTab::Passphrase | GenTab::Pin | GenTab::Username => {
                     // 复制（快照到本地再派发，避免 receiver/参数双重借用）。
                     let value = app.gen_result.clone();
                     if ui
-                        .button("存为新条目")
+                        .button(tr("存为新条目"))
                         .outline()
                         .small()
                         .icon(IconName::Plus)
-                        .tooltip("带入此结果新建密码库条目")
+                        .tooltip(tr("带入此结果新建密码库条目"))
                         .disabled(value.is_empty())
                         .clicked()
                     {
@@ -211,13 +194,13 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .small()
                         .icon_only()
                         .icon(IconName::Copy)
-                        .tooltip("复制结果")
+                        .tooltip(tr("复制结果"))
                         .clicked()
                     {
-                        app.copy_secret(&value, "生成结果");
+                        app.copy_secret(&value, tr("生成结果"));
                     }
                     if ui
-                        .button("重新生成")
+                        .button(tr("重新生成"))
                         .primary()
                         .small()
                         .icon(IconName::Refresh)
@@ -242,7 +225,7 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .children_with_response(|ui| {
                         ui.text(&value).mono().text_size(16).w_fill().line_clamp(3);
                     });
-                ui.tooltip(&resp, "点击复制结果");
+                ui.tooltip(&resp, tr("点击复制结果"));
                 if resp.clicked() && !value.is_empty() {
                     copy_result_click = true;
                 }
@@ -253,7 +236,7 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         if copy_result_click {
             let value = app.gen_result.clone();
-            app.copy_secret(&value, "生成结果");
+            app.copy_secret(&value, tr("生成结果"));
         }
         if save_as_entry {
             let value = app.gen_result.clone();
@@ -275,7 +258,10 @@ fn result_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn entropy_bits(app: &KeyVaultApp) -> f64 {
     match app.gen_tab {
         GenTab::Password => keyvault_core::generator::password_entropy_bits(&app.gen_pw_opts),
-        GenTab::Passphrase => keyvault_core::generator::passphrase_entropy_bits(app.gen_pp_words),
+        GenTab::Passphrase => {
+            let size = active_wordlist_len(app).max(1) as f64;
+            app.gen_pp_words as f64 * size.log2()
+        }
         GenTab::Pin => app.gen_pin_len as f64 * (10.0_f64).log2(),
         GenTab::Username => {
             keyvault_core::generator::username_entropy_bits(&username_opts().to_scheme())
@@ -298,28 +284,28 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     });
     match ssh {
         None => {
-            ui.text("尚未生成密钥对；在下方选项卡点击「生成密钥对」。")
+            ui.text(tr("尚未生成密钥对；在下方选项卡点击「生成密钥对」。"))
                 .text_sm()
                 .muted();
         }
         Some((public_key, private_key, fingerprint)) => {
             // 公钥。
             ui.column().gap(4).children(|ui| {
-                ui.text("公钥（OpenSSH 单行）").text_sm().muted();
+                ui.text(tr("公钥（OpenSSH 单行）")).text_sm().muted();
                 ui.text(&public_key).mono().text_sm().w_fill().line_clamp(2);
                 if ui
-                    .button("复制公钥")
+                    .button(tr("复制公钥"))
                     .outline()
                     .small()
                     .icon(IconName::Copy)
                     .clicked()
                 {
-                    app.copy_secret(&public_key, "SSH 公钥");
+                    app.copy_secret(&public_key, tr("SSH 公钥"));
                 }
             });
             // 指纹。
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text("指纹").text_sm().muted().w(LABEL_W);
+                ui.text(tr("指纹")).text_sm().muted().w(LABEL_W);
                 ui.text(&fingerprint).text_sm().mono().truncate().w_fill();
                 if ui
                     .button("")
@@ -327,15 +313,15 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .small()
                     .icon_only()
                     .icon(IconName::Copy)
-                    .tooltip("复制指纹")
+                    .tooltip(tr("复制指纹"))
                     .clicked()
                 {
-                    app.copy_secret(&fingerprint, "SSH 指纹");
+                    app.copy_secret(&fingerprint, tr("SSH 指纹"));
                 }
             });
             // 保存为条目（Wave 8）：以 SshKey 类型打开新建弹窗并预填密钥对。
             if ui
-                .button("保存为条目")
+                .button(tr("保存为条目"))
                 .primary()
                 .small()
                 .icon(IconName::Save)
@@ -349,7 +335,7 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let shown = if revealed {
                 private_key.clone()
             } else {
-                "●●● 私钥已妥善保管".to_owned()
+                tr("●●● 私钥已妥善保管").to_owned()
             };
             let eye = if revealed {
                 IconName::EyeOff
@@ -358,9 +344,9 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             };
             let mut want_toggle = false;
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text("私钥").text_sm().muted().w(LABEL_W);
+                ui.text(tr("私钥")).text_sm().muted().w(LABEL_W);
                 if revealed {
-                    ui.text("明文显示中（下方可滚动）").text_sm().muted().w_fill();
+                    ui.text(tr("明文显示中（下方可滚动）")).text_sm().muted().w_fill();
                 } else {
                     ui.text(&shown).text_sm().mono().w_fill().line_clamp(4);
                 }
@@ -371,9 +357,9 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .icon_only()
                     .icon(eye)
                     .tooltip(if revealed {
-                        "隐藏私钥"
+                        tr("隐藏私钥")
                     } else {
-                        "显示私钥"
+                        tr("显示私钥")
                     })
                     .clicked()
                 {
@@ -385,10 +371,10 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .small()
                     .icon_only()
                     .icon(IconName::Copy)
-                    .tooltip("复制私钥")
+                    .tooltip(tr("复制私钥"))
                     .clicked()
                 {
-                    app.copy_secret(&private_key, "SSH 私钥");
+                    app.copy_secret(&private_key, tr("SSH 私钥"));
                 }
             });
             // Wave 8：已显露私钥改可滚动等宽区（多行 PEM 不再被 4 行钳制）。
@@ -420,11 +406,11 @@ fn password_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("密码选项");
+        ui.heading(tr("密码选项"));
 
         // 长度。
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text("长度").text_sm().muted().w(72);
+            ui.text(tr("长度")).text_sm().muted().w(72);
             if ui
                 .slider(&mut app.gen_pw_opts.length, 8..=64)
                 .w(200)
@@ -432,33 +418,36 @@ fn password_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
             {
                 *dirty = true;
             }
-            ui.text(format_args!("8-64 位，当前 {}", app.gen_pw_opts.length))
-                .text_sm()
-                .mono();
+            let len_text = if is_en() {
+                format!("8-64 chars, current {}", app.gen_pw_opts.length)
+            } else {
+                format!("8-64 位，当前 {}", app.gen_pw_opts.length)
+            };
+            ui.text(len_text).text_sm().mono();
         });
 
         // 字符集。
         ui.flow().gap(8).children(|ui| {
             if ui
-                .checkbox(&mut app.gen_pw_opts.upper, "大写字母 A-Z")
+                .checkbox(&mut app.gen_pw_opts.upper, tr("大写字母 A-Z"))
                 .changed()
             {
                 *dirty = true;
             }
             if ui
-                .checkbox(&mut app.gen_pw_opts.lower, "小写字母 a-z")
+                .checkbox(&mut app.gen_pw_opts.lower, tr("小写字母 a-z"))
                 .changed()
             {
                 *dirty = true;
             }
             if ui
-                .checkbox(&mut app.gen_pw_opts.digits, "数字 0-9")
+                .checkbox(&mut app.gen_pw_opts.digits, tr("数字 0-9"))
                 .changed()
             {
                 *dirty = true;
             }
             if ui
-                .checkbox(&mut app.gen_pw_opts.symbols, "符号 !@#$%&*")
+                .checkbox(&mut app.gen_pw_opts.symbols, tr("符号 !@#$%&*"))
                 .changed()
             {
                 *dirty = true;
@@ -466,7 +455,7 @@ fn password_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
             if ui
                 .checkbox(
                     &mut app.gen_pw_opts.exclude_ambiguous,
-                    "排除易混淆字符（0 O 1 l I）",
+                    tr("排除易混淆字符（0 O 1 l I）"),
                 )
                 .changed()
             {
@@ -476,46 +465,73 @@ fn password_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
     });
 }
 
-/// 助记词选项卡：词数 + 分隔符 + 首字母大写。
+/// 助记词选项卡：词数 + 分隔符 + 首字母大写 + 自定义词表选择/导入/删除。
 fn passphrase_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
+    let wl_dir = app_wordlists_dir(app);
+    let custom_lists = keyvault_core::wordlist::list_wordlists(&wl_dir);
+    let active_name = app.cfg.generator_opts.wordlist.trim().to_owned();
+    let active_label = if active_name.is_empty() { tr("EFF 词表") } else { active_name.as_str() };
+    let active_size = active_wordlist_len(app);
+    let mut selected_wl = if custom_lists.iter().any(|n| n == &active_name) { active_name.clone() } else { String::new() };
+    let mut wl_opts: Vec<(String, String)> = vec![(String::new(), tr("EFF 长词表").to_owned())];
+    wl_opts.extend(custom_lists.iter().map(|n| (n.clone(), n.clone())));
+    let wl_refs: Vec<(String, &str)> = wl_opts.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
+    let (mut want_import, mut want_delete) = (false, false);
+
     let t = ui.theme();
-    let card = card_style(&t);
-    ui.container(card).children(|ui| {
-        ui.heading("助记词选项");
-
-        // 词数。
+    ui.container(card_style(&t)).children(|ui| {
+        ui.heading(tr("助记词选项"));
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text("词数").text_sm().muted().w(72);
-            if ui.slider(&mut app.gen_pp_words, 3..=12).w(200).changed() {
-                *dirty = true;
-            }
-            ui.text(format_args!("当前 {} 个词 · EFF 词表", app.gen_pp_words))
-                .text_sm()
-                .mono();
+            ui.text(tr("词数")).text_sm().muted().w(72);
+            if ui.slider(&mut app.gen_pp_words, 3..=12).w(200).changed() { *dirty = true; }
+            let words_text = if is_en() {
+                format!("Current: {} words · {active_label} ({active_size} words)", app.gen_pp_words)
+            } else {
+                format!("当前 {} 个词 · {active_label}（{active_size} 词）", app.gen_pp_words)
+            };
+            ui.text(words_text).text_sm().mono();
         });
-
-        // 分隔符 + 首字母大写。
         let mut sep = app.gen_pp_sep.clone();
         let sep_opts: [(String, &str); 4] = [
-            ("-".to_owned(), "连字符 -"),
-            ("_".to_owned(), "下划线 _"),
-            (".".to_owned(), "句点 ."),
-            (" ".to_owned(), "空格"),
+            ("-".to_owned(), tr("连字符 -")), ("_".to_owned(), tr("下划线 _")),
+            (".".to_owned(), tr("句点 .")), (" ".to_owned(), tr("空格")),
         ];
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text("分隔符").text_sm().muted().w(72);
-            if ui.select(&mut sep, &sep_opts).w(150).changed() {
-                app.gen_pp_sep = sep;
+            ui.text(tr("分隔符")).text_sm().muted().w(72);
+            if ui.select(&mut sep, &sep_opts).w(150).changed() { app.gen_pp_sep = sep; *dirty = true; }
+            if ui.checkbox(&mut app.gen_pp_capitalize, tr("首字母大写")).changed() { *dirty = true; }
+        });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(tr("词表")).text_sm().muted().w(72);
+            if ui.select(&mut selected_wl, &wl_refs).w(180).changed() {
+                app.cfg.generator_opts.wordlist = selected_wl.clone();
+                invalidate_wordlist_cache();
                 *dirty = true;
             }
-            if ui
-                .checkbox(&mut app.gen_pp_capitalize, "首字母大写")
-                .changed()
-            {
-                *dirty = true;
-            }
+            if ui.button(tr("导入词表…")).outline().small().clicked() { want_import = true; }
+            if ui.button(tr("删除词表")).danger().small().disabled(selected_wl.is_empty()).clicked() { want_delete = true; }
         });
     });
+
+    if want_import {
+        ui.show_file_dialog(PICK_WORDLIST_KEY, FileDialog::open_file().title(tr("选择自定义词表（每行一词，UTF-8）")));
+    }
+    if want_delete && !selected_wl.is_empty() {
+        match keyvault_core::wordlist::delete_wordlist(&wl_dir, &selected_wl) {
+            Ok(()) => {
+                app.cfg.generator_opts.wordlist.clear();
+                invalidate_wordlist_cache();
+                let msg = if is_en() {
+                    format!("Deleted \"{selected_wl}\"; switched back to EFF long wordlist")
+                } else {
+                    format!("已删除「{selected_wl}」，切回 EFF 长词表")
+                };
+                app.toast_ok(tr("词表已删除"), msg);
+                *dirty = true;
+            }
+            Err(e) => app.toast_err(tr("删除词表失败"), e.to_string()),
+        }
+    }
 }
 
 /// PIN 选项卡：位数 + 数字不重复。
@@ -523,22 +539,25 @@ fn pin_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
     let t = ui.theme();
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("PIN 选项");
+        ui.heading(tr("PIN 选项"));
 
         // 位数。
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text("位数").text_sm().muted().w(72);
+            ui.text(tr("位数")).text_sm().muted().w(72);
             if ui.slider(&mut app.gen_pin_len, 4..=12).w(200).changed() {
                 *dirty = true;
             }
-            ui.text(format_args!("4-12 位，当前 {}", app.gen_pin_len))
-                .text_sm()
-                .mono();
+            let pin_text = if is_en() {
+                format!("4-12 digits, current {}", app.gen_pin_len)
+            } else {
+                format!("4-12 位，当前 {}", app.gen_pin_len)
+            };
+            ui.text(pin_text).text_sm().mono();
         });
 
         // 无重复数字。
         if ui
-            .checkbox(&mut app.gen_pin_norepeats, "数字不重复")
+            .checkbox(&mut app.gen_pin_norepeats, tr("数字不重复"))
             .changed()
         {
             *dirty = true;
@@ -569,32 +588,27 @@ fn ssh_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     };
     let mut want_generate = false;
 
+    let prev_comment = app.gen_ssh_comment.clone();
     ui.container(card).children(|ui| {
-        ui.heading("SSH 密钥选项");
-
-        // 算法下拉。
+        ui.heading(tr("SSH 密钥选项"));
         let algo_opts: Vec<(String, &str)> = SSH_ALGORITHMS
             .iter()
-            .map(|(value, label)| ((*value).to_owned(), *label))
+            .map(|(value, label)| ((*value).to_owned(), tr(label)))
             .collect();
         ui.column().gap(4).children(|ui| {
-            ui.text("算法").text_sm().muted();
+            ui.text(tr("算法")).text_sm().muted();
             ui.select(&mut algorithm, &algo_opts).w_fill();
         });
-
-        // 注释（公钥末尾标识）。
         ui.column().gap(4).children(|ui| {
-            ui.text("注释（公钥末尾）").text_sm().muted();
+            ui.text(tr("注释（公钥末尾）")).text_sm().muted();
             ui.text_input(&mut app.gen_ssh_comment)
                 .placeholder("user@host")
                 .w_fill();
         });
-
-        // 生成密钥对（同步生成，完成后入历史 + Toast）。
         let label = match algorithm.as_str() {
-            "ecdsa-p256" => "生成 ECDSA P-256 密钥对",
-            "rsa-4096" => "生成 RSA 4096 密钥对",
-            _ => "生成 Ed25519 密钥对",
+            "ecdsa-p256" => tr("生成 ECDSA P-256 密钥对"),
+            "rsa-4096" => tr("生成 RSA 4096 密钥对"),
+            _ => tr("生成 Ed25519 密钥对"),
         };
         if ui
             .button(label)
@@ -607,10 +621,9 @@ fn ssh_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
     });
 
-    // 算法变化 → 持久化（P2-9）。
-    if algorithm != app.cfg.generator_opts.ssh_algorithm {
-        app.cfg.generator_opts.ssh_algorithm = algorithm.clone();
-        app.save_cfg();
+    // 算法或注释变化 → 持久化（P2-9）。
+    if algorithm != app.cfg.generator_opts.ssh_algorithm || app.gen_ssh_comment != prev_comment {
+        persist_generator_opts(app, Some(algorithm.clone()));
     }
     if want_generate {
         let comment = app.gen_ssh_comment.clone();
@@ -620,91 +633,75 @@ fn ssh_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 let fingerprint = pair.fingerprint.clone();
                 app.gen_ssh = Some(pair);
                 push_history(app, GenTab::SshKey, format!("{key_type} · {fingerprint}"));
-                app.toast_ok("密钥已生成", format!("{key_type} 密钥对已就绪，请妥善保管私钥"));
+                let msg = if is_en() {
+                    format!("{key_type} keypair is ready; keep the private key safe")
+                } else {
+                    format!("{key_type} 密钥对已就绪，请妥善保管私钥")
+                };
+                app.toast_ok(tr("密钥已生成"), msg);
             }
-            Err(e) => app.toast_err("生成失败", e.to_string()),
+            Err(e) => app.toast_err(tr("生成失败"), e.to_string()),
         }
     }
 }
 
-/// 历史卡：倒序最近 8 条（子页签徽章 + 值 + 复制 + 相对时间）。
+/// 历史卡：加密持久化开关 + 倒序最近 8 条 + 立即清空（P2-8）。
 fn history_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    if app.gen_history.is_empty() {
-        return;
-    }
-    // 快照（循环内只读，复制交互延迟派发）。
     let history: Vec<(String, &'static str, String, i64)> = app
         .gen_history
         .iter()
         .rev()
         .take(8)
-        .map(|entry| {
-            (
-                entry.value.clone(),
-                entry.tab.label(),
-                fmt_rel_time(entry.at),
-                entry.at.timestamp_millis(),
-            )
-        })
+        .map(|e| (e.value.clone(), e.tab.label(), fmt_rel_time(e.at), e.at.timestamp_millis()))
         .collect();
+    let has_vault_history = app.vault.as_ref().is_some_and(|v| !v.gen_history.is_empty());
+    let mut persist = app.cfg.generator_opts.persist_history;
+    let (mut persist_changed, mut want_clear) = (false, false);
     let mut pending_copy: Option<(String, String)> = None;
-    let mut want_clear = false;
 
     let t = ui.theme();
-    let card = card_style(&t);
-    ui.container(card).children(|ui| {
+    ui.container(card_style(&t)).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.heading("最近生成").w_fill();
-            if ui
-                .button("清空历史")
-                .danger()
-                .small()
-                .icon(IconName::Trash)
-                .clicked()
-            {
-                want_clear = true;
-            }
+            ui.heading(tr("最近生成")).w_fill();
+            if ui.switch(&mut persist, tr("加密保存历史记录")).changed() { persist_changed = true; }
+            if ui.button(tr("清空历史")).danger().small().icon(IconName::Trash)
+                .disabled(history.is_empty() && !has_vault_history).clicked() { want_clear = true; }
         });
-        ui.column().gap(2).children(|ui| {
-            for (idx, (value, tab_label, rel, ts)) in history.into_iter().enumerate() {
-                ui.key(("gen_history", idx, ts), |ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.badge(tab_label).tone(Tone::Neutral);
-                        let (_, resp) = ui
-                            .container(Style::row().w_fill().px(4).py(2).rounded(4))
-                            .children_with_response(|ui| {
-                                ui.text(&value).mono().text_sm().truncate().w_fill();
-                            });
-                        ui.tooltip(&resp, "点击复制");
-                        if resp.clicked() {
-                            let label = format!("{tab_label} 生成结果");
-                            pending_copy = Some((value.clone(), label));
-                        }
-                        ui.text(&rel).text_sm().muted();
-                        if ui
-                            .button("")
-                            .ghost()
-                            .small()
-                            .icon_only()
-                            .icon(IconName::Copy)
-                            .tooltip("复制")
-                            .clicked()
-                        {
-                            let label = format!("{tab_label} 生成结果");
-                            pending_copy = Some((value.clone(), label));
-                        }
+        if history.is_empty() {
+            let hint = if persist { tr("暂无生成记录；生成结果将加密保存至保险库。") } else { tr("暂无生成记录（仅内存保存，锁定即清空）。") };
+            ui.text(hint).text_sm().muted();
+        } else {
+            ui.column().gap(2).children(|ui| {
+                for (idx, (value, tab_label, rel, ts)) in history.into_iter().enumerate() {
+                    let disp_tab = tr(tab_label);
+                    let copy_label = if is_en() { format!("{disp_tab} result") } else { format!("{tab_label} 生成结果") };
+                    ui.key(("gen_history", idx, ts), |ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.badge(disp_tab).tone(Tone::Neutral);
+                            let (_, resp) = ui.container(Style::row().w_fill().px(4).py(2).rounded(4))
+                                .children_with_response(|ui| { ui.text(&value).mono().text_sm().truncate().w_fill(); });
+                            ui.tooltip(&resp, tr("点击复制"));
+                            if resp.clicked() { pending_copy = Some((value.clone(), copy_label.clone())); }
+                            ui.text(&rel).text_sm().muted();
+                            if ui.button("").ghost().small().icon_only().icon(IconName::Copy).tooltip(tr("复制")).clicked() {
+                                pending_copy = Some((value.clone(), copy_label));
+                            }
+                        });
                     });
-                });
-            }
-        });
+                }
+            });
+        }
     });
-    if let Some((value, label)) = pending_copy {
-        app.copy_secret(&value, &label);
+    if persist_changed {
+        app.cfg.generator_opts.persist_history = persist;
+        app.save_cfg();
+        sync_history_to_vault(app);
     }
-    // P2-8：立即清空（生成历史含敏感值，清空即从内存移除）。
+    if let Some((value, label)) = pending_copy { app.copy_secret(&value, &label); }
     if want_clear {
         app.gen_history.clear();
-        app.toast_ok("历史已清空", "生成历史已从内存移除");
+        clear_vault_history(app);
+        app.toast_ok(tr("历史已清空"), tr("生成历史已从内存与保险库移除"));
     }
 }
 
@@ -718,13 +715,15 @@ fn save_ssh_as_item(app: &mut KeyVaultApp, public_key: &str, private_key: &str, 
         .unwrap_or_default();
     let comment = app.gen_ssh_comment.trim().to_owned();
     let name = if comment.is_empty() {
-        "SSH 密钥".to_owned()
+        tr("SSH 密钥").to_owned()
+    } else if is_en() {
+        format!("SSH Key ({comment})")
     } else {
         format!("SSH 密钥（{comment}）")
     };
     let mut draft = crate::edit::EditDraft::blank_with(account_id, keyvault_core::model::ItemKindTag::SshKey);
     draft.name = name;
-    draft.notes = format!("指纹 {fingerprint}");
+    draft.notes = if is_en() { format!("Fingerprint {fingerprint}") } else { format!("指纹 {fingerprint}") };
     if let crate::edit::KindDraft::SshKey {
         public_key: pk,
         private_key: sk,

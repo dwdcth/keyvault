@@ -18,7 +18,7 @@
 //! 错误约定：非 2xx → [`CoreError::Other`]（附状态码与响应体前 200 字符）；
 //! 网络层错误 → [`CoreError::Io`]；JSON 解析失败 → [`CoreError::Json`]。
 //!
-//! 会话态：`access_token` / `refresh_token`（Wave 1 只存储，不刷新）/
+//! 会话态：`access_token` / `refresh_token`（支持 `refresh_login` 续期与持久化复用）/
 //! `UserKey` / RSA 私钥 / 组织密钥表（sync 时解包）。
 //! 组织条目的**写回**（用组织密钥加密）Wave 1 暂不支持：`create_cipher` /
 //! `update_cipher` 一律用用户密钥加密（个人条目路径）。
@@ -133,7 +133,7 @@ pub trait TwoFactorCallback {
 pub struct LoginSecrets {
     /// 访问令牌（Bearer）。
     pub access_token: SecretString,
-    /// 刷新令牌（Wave 1 只存储）。
+    /// 刷新令牌（支持续期与加密持久化复用；见 `client_refresh.rs`）。
     pub refresh_token: Option<SecretString>,
     /// token 响应 `Key`：用户密钥的 `2.` 形态包装（master 派生密钥可解）。
     pub protected_key: EncString,

@@ -20,7 +20,7 @@ use keyvault_core::bitwarden::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::app::{KeyVaultApp, ToastTone};
+use crate::{app::{KeyVaultApp, ToastTone}, i18n::{is_en, tr}};
 use crate::bus::UiBus;
 use crate::theme::{empty_state, fmt_rel_time};
 
@@ -255,10 +255,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     let mut action = None;
     let desc = match account_id.as_deref() {
+        Some(acc) if is_en() => format!("{} pending requests ({acc}) · Verify access code & public key fingerprint.", requests.len()),
         Some(acc) => format!("当前账户待审批 {} 条（{acc}）· 请先核对接入码与设备公钥指纹。", requests.len()),
-        None => "请先核对接入码与设备公钥指纹后再批准登录。".to_owned(),
+        None => tr("请先核对接入码与设备公钥指纹后再批准登录。").to_owned(),
     };
-    let _ = ui.sheet(SHEET_ID).title("无密码登录审批").description(desc).side(Side::Right).size(SHEET_W)
+    let _ = ui.sheet(SHEET_ID).title(tr("无密码登录审批")).description(desc).side(Side::Right).size(SHEET_W)
         .children(|ui| {
             action = render_body(
                 ui,
@@ -304,9 +305,10 @@ fn render_body(
     let mut action = None;
     ui.column().w_fill().min_w(0.0).h_fill().gap(12).children(|ui| {
         ui.row().w_fill().min_w(0.0).gap(8).items_center().justify_between().children(|ui| {
-            ui.badge(format!("待审批 {} 条", requests.len()))
+            let cnt = if is_en() { format!("{} pending", requests.len()) } else { format!("待审批 {} 条", requests.len()) };
+            ui.badge(cnt)
                 .tone(if requests.is_empty() { Tone::Neutral } else { Tone::Warning });
-            let label = if busy && busy_request_id.is_none() { "刷新中…" } else { "刷新" };
+            let label = tr(if busy && busy_request_id.is_none() { "刷新中…" } else { "刷新" });
             if ui.button(label).outline().small().icon(IconName::Refresh).disabled(busy).clicked() {
                 action = Some(SheetAction::Refresh);
             }
@@ -320,7 +322,7 @@ fn render_body(
         if busy && requests.is_empty() {
             ui.column().w_fill().h_fill().gap(10).items_center().justify_center().children(|ui| {
                 ui.spinner();
-                ui.text("正在拉取待审批的登录请求…").text_sm().muted();
+                ui.text(tr("正在拉取待审批的登录请求…")).text_sm().muted();
             });
             return;
         }
@@ -328,8 +330,8 @@ fn render_body(
             empty_state(
                 ui,
                 IconName::ShieldCheck,
-                "暂无待审批的登录请求",
-                "其他设备发起「使用设备登录」请求后会显示在此处。",
+                tr("暂无待审批的登录请求"),
+                tr("其他设备发起「使用设备登录」请求后会显示在此处。"),
             );
             return;
         }
@@ -359,14 +361,14 @@ fn render_request_card(
     let t = ui.theme();
     let (surface, muted_bg, border, radius, radius_sm, accent, warn, danger) =
         (t.surface, t.muted, t.border, t.radius_lg, t.radius_sm, t.accent, t.warning, t.danger);
-    let device = non_empty(req.request_device_type.as_deref(), "未知设备");
-    let origin = non_empty(req.origin.as_deref(), "未提供");
-    let ip = non_empty(req.request_ip_address.as_deref(), "未知");
-    let access_code = non_empty(req.request_access_code.as_deref(), "未提供");
+    let device = non_empty(req.request_device_type.as_deref(), tr("未知设备"));
+    let origin = non_empty(req.origin.as_deref(), tr("未提供"));
+    let ip = non_empty(req.request_ip_address.as_deref(), tr("未知"));
+    let access_code = non_empty(req.request_access_code.as_deref(), tr("未提供"));
     let created = req
         .creation_date
         .map(|dt| format!("{} ({})", dt.format("%Y-%m-%d %H:%M UTC"), fmt_rel_time(dt)))
-        .unwrap_or_else(|| "未知".to_owned());
+        .unwrap_or_else(|| tr("未知").to_owned());
     let fingerprint = auth_request_fingerprint(&req.public_key);
     let fp_ok = fingerprint.is_ok();
 
@@ -379,19 +381,19 @@ fn render_request_card(
                 ui.icon(device_icon(device)).size(16).text_color(accent);
                 ui.text(device).font_semibold().truncate();
             });
-            ui.badge(if card_busy { "处理中…" } else { "待审批" }).warning();
+            ui.badge(tr(if card_busy { "处理中…" } else { "待审批" })).warning();
         });
-        meta_row(ui, "来源", origin, true);
-        meta_row(ui, "IP 地址", ip, true);
-        meta_row(ui, "创建时间", &created, false);
+        meta_row(ui, tr("来源"), origin, true);
+        meta_row(ui, tr("IP 地址"), ip, true);
+        meta_row(ui, tr("创建时间"), &created, false);
 
         let info_box = Style::column().w_fill().min_w(0.0).p(8).gap(4).bg(muted_bg).rounded(radius_sm);
         ui.container(info_box).children(|ui| {
-            ui.text("接入码").text_sm().muted();
+            ui.text(tr("接入码")).text_sm().muted();
             ui.text(access_code).font_bold().mono().selectable().w_fill();
         });
         ui.container(info_box).children(|ui| {
-            ui.text("公钥指纹 (SHA-256)").text_sm().muted();
+            ui.text(tr("公钥指纹 (SHA-256)")).text_sm().muted();
             match fingerprint {
                 Ok(fp) => {
                     for line in split_fingerprint_lines(&fp) {
@@ -399,27 +401,28 @@ fn render_request_card(
                     }
                 }
                 Err(e) => {
-                    ui.text(format!("公钥无效，禁止批准：{e}")).text_sm().text_color(danger).w_fill();
+                    let msg = if is_en() { format!("Invalid public key, approval blocked: {e}") } else { format!("公钥无效，禁止批准：{e}") };
+                    ui.text(msg).text_sm().text_color(danger).w_fill();
                 }
             }
         });
 
         if !is_confirming {
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                if ui.button("拒绝").outline().small().disabled(any_busy).clicked() {
+                if ui.button(tr("拒绝")).outline().small().disabled(any_busy).clicked() {
                     action = Some(SheetAction::Deny(req.clone()));
                 }
-                if ui.button("批准登录").primary().small().icon(IconName::ShieldCheck)
+                if ui.button(tr("批准登录")).primary().small().icon(IconName::ShieldCheck)
                     .disabled(any_busy || !fp_ok).clicked()
                 {
                     action = Some(SheetAction::RequestApprove(req.id.clone()));
                 }
             });
         } else {
-            ui.alert("批准后将把本账户 UserKey 经 RSA-OAEP 加密发送给该设备。请务必在请求设备上核对上方接入码与公钥指纹完全一致。").warning();
-            ui.checkbox(&mut confirm.verified_checked, "我已核对接入码与设备公钥指纹");
+            ui.alert(tr("批准后将把本账户 UserKey 经 RSA-OAEP 加密发送给该设备。请务必在请求设备上核对上方接入码与公钥指纹完全一致。")).warning();
+            ui.checkbox(&mut confirm.verified_checked, tr("我已核对接入码与设备公钥指纹"));
             let resp = ui.text_input(&mut confirm.master_password).password().revealable()
-                .placeholder("输入本地保险库主密码以确认批准").w_fill().response();
+                .placeholder(tr("输入本地保险库主密码以确认批准")).w_fill().response();
             let submitted = resp.submitted();
             if resp.changed() && confirm.error.is_some() {
                 confirm.error = None;
@@ -429,10 +432,10 @@ fn render_request_card(
             }
             let ready = !any_busy && confirm.verified_checked && !confirm.master_password.is_empty();
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                if ui.button("取消").outline().small().disabled(any_busy).clicked() {
+                if ui.button(tr("取消")).outline().small().disabled(any_busy).clicked() {
                     action = Some(SheetAction::CancelApprove);
                 }
-                if ui.button("确认批准登录").danger().small().icon(IconName::ShieldCheck)
+                if ui.button(tr("确认批准登录")).danger().small().icon(IconName::ShieldCheck)
                     .disabled(!ready).clicked() || (submitted && ready)
                 {
                     action = Some(SheetAction::ConfirmApprove(req.clone()));
@@ -472,7 +475,7 @@ fn handle_action(app: &mut KeyVaultApp, action: SheetAction, confirm: &mut Confi
             }
             Err(BeginError::Busy) => {}
             Err(BeginError::SessionExpired) => {
-                app.toast_err("无法刷新", "当前 Bitwarden 会话已失效，请重新同步登录");
+                app.toast_err(tr("无法刷新"), tr("当前 Bitwarden 会话已失效，请重新同步登录"));
             }
         },
         SheetAction::Deny(req) => match begin_respond(app, &req.id) {
@@ -482,20 +485,20 @@ fn handle_action(app: &mut KeyVaultApp, action: SheetAction, confirm: &mut Confi
             }
             Err(BeginError::Busy) => {}
             Err(BeginError::SessionExpired) => {
-                app.toast_err("无法拒绝", "当前 Bitwarden 会话已失效，请重新同步登录");
+                app.toast_err(tr("无法拒绝"), tr("当前 Bitwarden 会话已失效，请重新同步登录"));
             }
         },
         SheetAction::ConfirmApprove(req) => {
             if !confirm.verified_checked {
-                confirm.error = Some("请先勾选确认已核对接入码与设备公钥指纹。".to_owned());
+                confirm.error = Some(tr("请先勾选确认已核对接入码与设备公钥指纹。").to_owned());
                 return;
             }
             if app.vault_file.is_none() {
-                confirm.error = Some("当前保险库未绑定文件，无法验证主密码。".to_owned());
+                confirm.error = Some(tr("当前保险库未绑定文件，无法验证主密码。").to_owned());
                 return;
             }
             if !crate::views::modals_reprompt::verify_master_password(app, confirm.master_password.as_str()) {
-                confirm.error = Some("主密码不正确，请重试。".to_owned());
+                confirm.error = Some(tr("主密码不正确，请重试。").to_owned());
                 return;
             }
             match begin_respond(app, &req.id) {
@@ -506,7 +509,7 @@ fn handle_action(app: &mut KeyVaultApp, action: SheetAction, confirm: &mut Confi
                 Err(BeginError::Busy) => {}
                 Err(BeginError::SessionExpired) => {
                     confirm.reset(*cur_gen);
-                    app.toast_err("无法批准", "当前 Bitwarden 会话已失效，请重新同步登录");
+                    app.toast_err(tr("无法批准"), tr("当前 Bitwarden 会话已失效，请重新同步登录"));
                 }
             }
         }
@@ -557,7 +560,7 @@ fn spawn_list(bus: &UiBus, client: BitwardenClient, generation: u64, epoch: u64,
     bus.spawn(move |_bus| {
         let result = list_auth_requests(&client)
             .map(|items| items.into_iter().filter(AuthRequestDto::is_pending).collect())
-            .map_err(|e| format!("拉取登录审批请求失败: {e}"));
+            .map_err(|e| if is_en() { format!("Failed to fetch login requests: {e}") } else { format!("拉取登录审批请求失败: {e}") });
         RESULTS.lock().unwrap_or_else(|e| e.into_inner()).push(AsyncResult::Listed {
             generation,
             epoch,
@@ -580,7 +583,7 @@ fn spawn_respond(
     let (request_id, public_key) = (req.id, req.public_key);
     bus.spawn(move |_bus| {
         let result = respond_auth_request(&client, &request_id, &public_key, approve).map_err(|e| {
-            format!("{}登录请求失败: {e}", if approve { "批准" } else { "拒绝" })
+            if is_en() { format!("Failed to {} login request: {e}", if approve { "approve" } else { "deny" }) } else { format!("{}登录请求失败: {e}", if approve { "批准" } else { "拒绝" }) }
         });
         RESULTS.lock().unwrap_or_else(|e| e.into_inner()).push(AsyncResult::Responded {
             generation,
@@ -625,13 +628,13 @@ fn drain_results(app: &mut KeyVaultApp) {
                         Ok(()) => {
                             st.requests.retain(|r| r.id != request_id);
                             st.error = None;
-                            let msg = if approved { "已批准该设备的无密码登录请求。" } else { "已拒绝该登录请求。" }.to_owned();
+                            let msg = tr(if approved { "已批准该设备的无密码登录请求。" } else { "已拒绝该登录请求。" }).to_owned();
                             st.status = Some(msg.clone());
-                            toasts.push((ToastTone::Success, if approved { "已批准登录" } else { "已拒绝登录" }, msg));
+                            toasts.push((ToastTone::Success, tr(if approved { "已批准登录" } else { "已拒绝登录" }), msg));
                         }
                         Err(msg) => {
                             st.error = Some(msg.clone());
-                            toasts.push((ToastTone::Error, "操作失败", msg));
+                            toasts.push((ToastTone::Error, tr("操作失败"), msg));
                         }
                     }
                 }

@@ -131,6 +131,7 @@ fn conflict_item(id: &str, name: &str) -> VaultItem {
     archived_at: None,
     password_history: Vec::new(),
     uri_match_modes: Default::default(),
+    custom_icon: None,
     }
 }
 

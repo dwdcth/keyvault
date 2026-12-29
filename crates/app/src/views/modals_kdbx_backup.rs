@@ -14,10 +14,13 @@ use cpui::{FileDialog, IconName, Ui};
 
 use crate::app::KeyVaultApp;
 use crate::bus::AppMsg;
+use crate::i18n::tr;
 use crate::views::modals::field;
 
-// 父模块私有工具（子模块可见）。
-use super::validate_export_password;
+// 备份弹窗必须设置非空口令（无密钥文件分支）。
+fn validate_export_password(pw: &str) -> Result<(), &'static str> {
+    super::validate_kdbx_auth(pw, false)
+}
 
 /// 备份保存路径草稿槽（`None` = 未选择 → 提交时用默认路径）。
 static BACKUP_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -66,18 +69,18 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
 
     ui.dialog("export_backup")
-        .title("创建加密备份")
+        .title(tr("创建加密备份"))
         .children(|ui| {
-            ui.text("备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。备份包含完整保险库数据（含已记住的 Bitwarden 登录密码），请妥善保管备份口令。")
+            ui.text(tr("备份将用 Argon2id 派生密钥 + XChaCha20-Poly1305 加密，可离线保管。备份包含完整保险库数据（含已记住的 Bitwarden 登录密码），请妥善保管备份口令。"))
                 .text_sm()
                 .muted();
             let mut submitted = false;
-            field(ui, "备份口令", |ui| {
+            field(ui, tr("备份口令"), |ui| {
                 submitted = ui
                     .text_input(&mut app.modal_export_password)
                     .password()
                     .revealable()
-                    .placeholder("输入备份口令")
+                    .placeholder(tr("输入备份口令"))
                     .w_fill()
                     .response()
                     .submitted();
@@ -88,7 +91,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let shown = chosen
                 .clone()
                 .or_else(|| default_backup_path(app));
-            field(ui, "保存位置", |ui| {
+            field(ui, tr("保存位置"), |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     match shown.as_ref() {
                         Some(p) => {
@@ -99,14 +102,14 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 .w_fill();
                         }
                         None => {
-                            ui.text("无法确定默认路径").text_sm().muted().w_fill();
+                            ui.text(tr("无法确定默认路径")).text_sm().muted().w_fill();
                         }
                     }
-                    if ui.button("选择位置…").outline().small().clicked() {
+                    if ui.button(tr("选择位置…")).outline().small().clicked() {
                         ui.show_file_dialog(
                             "pick_backup_path",
                             FileDialog::save_file()
-                                .title("选择备份保存位置")
+                                .title(tr("选择备份保存位置"))
                                 .file_name("keyvault-backup.kvbak"),
                         );
                     }
@@ -122,9 +125,9 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut cancel = false;
             let mut go = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                cancel = ui.button("取消").outline().small().clicked();
+                cancel = ui.button(tr("取消")).outline().small().clicked();
                 go = ui
-                    .button(if busy { "加密中…" } else { "创建备份" })
+                    .button(tr(if busy { "加密中…" } else { "创建备份" }))
                     .primary()
                     .small()
                     .icon(IconName::Lock)
@@ -142,7 +145,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 // Wave 8：Argon2id 派生 + 加密卸载到 UiBus 后台线程，
                 // 结果经 `BackupExported` Toast；口令随闭包移交即从 UI 态清除。
                 let Some(bus) = app.bus.clone() else {
-                    app.toast_err("备份失败", "消息总线不可用");
+                    app.toast_err(tr("备份失败"), tr("消息总线不可用"));
                     return;
                 };
                 let password = app.modal_export_password.clone();
@@ -151,7 +154,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .or_else(|| default_backup_path(app))
                     .or_else(|| app.vault_path.parent().map(|d| d.join("keyvault-backup.kvbak")));
                 let Some(path) = path else {
-                    app.toast_err("备份失败", "无法确定备份路径");
+                    app.toast_err(tr("备份失败"), tr("无法确定备份路径"));
                     return;
                 };
                 let vault = app.vault.clone();
@@ -169,7 +172,7 @@ fn render_backup(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 Err(e) => Err(e.to_string()),
                             }
                         }
-                        None => Err("保险库未解锁".to_owned()),
+                        None => Err(tr("保险库未解锁").to_owned()),
                     };
                     bus.send(AppMsg::BackupExported(result));
                 });

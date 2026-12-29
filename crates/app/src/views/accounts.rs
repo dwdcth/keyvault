@@ -11,6 +11,7 @@ use cpui::{Color, IconName, Style, Tone, Ui};
 use keyvault_core::model::{Account, AccountKind, SyncMode};
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::{card_style, empty_state, fmt_rel_time};
 
 // 拆分兼容层：外部调用点零改动（见模块文档）。
@@ -90,7 +91,7 @@ fn into_card(
         last_sync: account
             .last_sync_at
             .map(fmt_rel_time)
-            .unwrap_or_else(|| "从未同步".to_owned()),
+            .unwrap_or_else(|| tr("从未同步").to_owned()),
     }
 }
 
@@ -126,12 +127,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.row().gap(8).items_center().w_fill().children(|ui| {
                 ui.icon(IconName::Warning).size(16).text_color(warn);
-                ui.text(format!("检测到 {conflict_count} 条同步冲突待处理"))
+                let msg = if is_en() {
+                    format!("{conflict_count} sync conflict(s) need attention")
+                } else {
+                    format!("检测到 {conflict_count} 条同步冲突待处理")
+                };
+                ui.text(msg)
                     .text_sm()
                     .font_semibold()
                     .truncate();
             });
-            if ui.button("立即处理").primary().small().clicked() {
+            if ui.button(tr("立即处理")).primary().small().clicked() {
                 open_conflicts = true;
             }
         });
@@ -174,18 +180,25 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         })
         .unwrap_or_default();
 
-    ui.alert(format!(
-        "本软件共 {total_alive} 条密码（未删除）。每个同步账户可设为「单向（只读）」仅拉取，\
-         或「双向同步」将本软件全部密码同步至该账户。"
-    ))
-    .primary();
+    let alert_text = if is_en() {
+        format!(
+            "Total {total_alive} password(s) (not deleted). Each sync account can be set to \
+             \"One-way (read-only)\" to pull only, or \"Bidirectional sync\" to sync all passwords to that account."
+        )
+    } else {
+        format!(
+            "本软件共 {total_alive} 条密码（未删除）。每个同步账户可设为「单向（只读）」仅拉取，\
+             或「双向同步」将本软件全部密码同步至该账户。"
+        )
+    };
+    ui.alert(alert_text).primary();
 
     if cards.is_empty() {
         empty_state(
             ui,
             IconName::Users,
-            "尚无账户",
-            "点击页头「添加账户」创建本地 / Bitwarden / KeePass 账户",
+            tr("尚无账户"),
+            tr("点击页头「添加账户」创建本地 / Bitwarden / KeePass 账户"),
         );
         return;
     }
@@ -273,22 +286,28 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
         if let Some((label, is_bw, total)) = info {
             if let Err(e) = app.save_vault() {
-                app.toast_err("保存失败", e.to_string());
+                app.toast_err(tr("保存失败"), e.to_string());
             } else if mode == SyncMode::Bidirectional {
                 let pushed = is_bw && super::accounts_sync::start_auto_push_if_ready(app, &id);
-                app.toast_ok(
-                    "已设为双向同步",
+                let msg = if is_en() {
                     if pushed {
-                        format!("正在将本软件全部 {total} 条密码同步到「{label}」")
+                        format!("Syncing all {total} password(s) to \"{label}\"")
                     } else {
-                        format!("下次同步 / 推送将把本软件全部 {total} 条密码同步到「{label}」")
-                    },
-                );
+                        format!("Next sync/push will sync all {total} password(s) to \"{label}\"")
+                    }
+                } else if pushed {
+                    format!("正在将本软件全部 {total} 条密码同步到「{label}」")
+                } else {
+                    format!("下次同步 / 推送将把本软件全部 {total} 条密码同步到「{label}」")
+                };
+                app.toast_ok(tr("已设为双向同步"), msg);
             } else {
-                app.toast_ok(
-                    "已设为单向（只读）",
-                    format!("仅从「{label}」拉取到本软件，不向该账户推送或写回"),
-                );
+                let msg = if is_en() {
+                    format!("Pull-only from \"{label}\"; no changes will be pushed back")
+                } else {
+                    format!("仅从「{label}」拉取到本软件，不向该账户推送或写回")
+                };
+                app.toast_ok(tr("已设为单向（只读）"), msg);
             }
         }
     }
@@ -310,8 +329,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         } else {
             app.push_toast(
                 crate::app::ToastTone::Info,
-                "需要先登录同步",
-                "请先完成 Bitwarden 同步登录再审批登录请求",
+                tr("需要先登录同步"),
+                tr("请先完成 Bitwarden 同步登录再审批登录请求"),
             );
             app.bw_sync_target = Some(id);
         }
@@ -339,14 +358,14 @@ fn dispatch_lock(app: &mut KeyVaultApp, pending: Vec<String>) {
         if let Some(locked) = next {
             app.refresh_tray();
             if let Err(e) = app.save_vault() {
-                app.toast_err("保存失败", e.to_string());
+                app.toast_err(tr("保存失败"), e.to_string());
             }
             app.toast_ok(
-                if locked { "账户已锁定" } else { "账户已解锁" },
+                if locked { tr("账户已锁定") } else { tr("账户已解锁") },
                 if locked {
-                    "已停用该账户的凭据读取，重新解锁恢复"
+                    tr("已停用该账户的凭据读取，重新解锁恢复")
                 } else {
-                    "该账户已恢复可读取"
+                    tr("该账户已恢复可读取")
                 },
             );
         }
@@ -407,10 +426,10 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
         }
     }
     if let Err(e) = app.save_vault() {
-        app.toast_err("保存失败", e.to_string());
+        app.toast_err(tr("保存失败"), e.to_string());
     }
     app.refresh_watchtower();
-    app.toast_ok("账户已删除", "账户、条目与同步映射已一并移除");
+    app.toast_ok(tr("账户已删除"), tr("账户、条目与同步映射已一并移除"));
 }
 
 /// 账户删除确认弹窗（key = "confirm_delete_account"；`modals::render_all`
@@ -436,17 +455,19 @@ pub fn render_delete_confirm(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         return;
     };
     ui.dialog("confirm_delete_account")
-        .title("删除账户")
+        .title(tr("删除账户"))
         .children(|ui| {
-            ui.alert(format!(
-                "将删除账户「{label}」及其名下 {count} 条条目与同步映射，此操作不可恢复。"
-            ))
-            .danger();
+            let warn_text = if is_en() {
+                format!("This will delete account \"{label}\" along with {count} item(s) and sync mappings. This cannot be undone.")
+            } else {
+                format!("将删除账户「{label}」及其名下 {count} 条条目与同步映射，此操作不可恢复。")
+            };
+            ui.alert(warn_text).danger();
             let mut cancel = false;
             let mut confirmed = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                cancel = ui.button("取消").outline().small().clicked();
-                confirmed = ui.button("删除账户").danger().small().clicked();
+                cancel = ui.button(tr("取消")).outline().small().clicked();
+                confirmed = ui.button(tr("删除账户")).danger().small().clicked();
             });
             if cancel {
                 app.modal_confirm_delete_account = None;
@@ -500,18 +521,26 @@ fn render_card(
                 });
                 ui.row().gap(6).items_center().children(|ui| {
                     let count_text = match (card.kind, card.sync_mode) {
+                        (CardKind::Local, _) if is_en() => format!("{} total", card.total_alive),
                         (CardKind::Local, _) => format!("全库 {} 条", card.total_alive),
+                        (CardKind::Bitwarden, SyncMode::Bidirectional)
+                            if card.synced_count < card.total_alive && is_en() =>
+                        {
+                            format!("{}/{} items", card.synced_count, card.total_alive)
+                        }
                         (CardKind::Bitwarden, SyncMode::Bidirectional)
                             if card.synced_count < card.total_alive =>
                         {
                             format!("{}/{} 条", card.synced_count, card.total_alive)
                         }
+                        (_, SyncMode::Bidirectional) if is_en() => format!("{} items", card.total_alive),
                         (_, SyncMode::Bidirectional) => format!("{} 条", card.total_alive),
+                        (_, SyncMode::ReadOnly) if is_en() => format!("{} items", card.origin_count),
                         (_, SyncMode::ReadOnly) => format!("{} 条", card.origin_count),
                     };
                     ui.badge(count_text).tone(Tone::Neutral);
                     if card.locked {
-                        ui.badge("已锁定").warning();
+                        ui.badge(tr("已锁定")).warning();
                     }
                 });
             });
@@ -519,9 +548,9 @@ fn render_card(
         // 类型行：类型名 + 同步语义说明 / Bitwarden 服务器域名（等宽字体）。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             if card.kind == CardKind::Local {
-                ui.text("本机加密主库（.kvlt）· 汇总全部密码").text_sm().muted().truncate();
+                ui.text(tr("本机加密主库（.kvlt）· 汇总全部密码")).text_sm().muted().truncate();
             } else {
-                ui.text(card.type_label).text_sm().muted();
+                ui.text(tr(card.type_label)).text_sm().muted();
                 if let Some(domain) = &card.server_domain {
                     ui.text(domain).text_sm().mono().truncate();
                 }
@@ -531,8 +560,8 @@ fn render_card(
         // 角色 / 同步方向行：固定最小行高，确保本地主库与 Bitwarden / KeePass 卡片底边严格对齐。
         if card.kind != CardKind::Local {
             ui.row().w_fill().min_h(32).gap(6).items_center().children(|ui| {
-                ui.text("方向").text_sm().muted();
-                let ro_btn = ui.button("单向（只读）").small();
+                ui.text(tr("方向")).text_sm().muted();
+                let ro_btn = ui.button(tr("单向（只读）")).small();
                 let ro_hit = if card.sync_mode == SyncMode::ReadOnly {
                     ro_btn.primary().clicked()
                 } else {
@@ -541,7 +570,7 @@ fn render_card(
                 if ro_hit && card.sync_mode != SyncMode::ReadOnly {
                     *switch_mode = Some(SyncMode::ReadOnly);
                 }
-                let bi_btn = ui.button("双向同步").small();
+                let bi_btn = ui.button(tr("双向同步")).small();
                 let bi_hit = if card.sync_mode == SyncMode::Bidirectional {
                     bi_btn.primary().clicked()
                 } else {
@@ -553,8 +582,8 @@ fn render_card(
             });
         } else {
             ui.row().w_fill().min_h(32).gap(6).items_center().children(|ui| {
-                ui.text("角色").text_sm().muted();
-                ui.badge("全库主库 · 实时保存").tone(Tone::Neutral);
+                ui.text(tr("角色")).text_sm().muted();
+                ui.badge(tr("全库主库 · 实时保存")).tone(Tone::Neutral);
             });
         }
 
@@ -563,9 +592,9 @@ fn render_card(
             ui.text(&card.last_sync).text_sm().muted().truncate();
             ui.row().gap(2).items_center().children(|ui| {
                 let view_tip = if card.kind == CardKind::Local {
-                    "在密码库中查看全部条目"
+                    tr("在密码库中查看全部条目")
                 } else {
-                    "在密码库中查看此账户条目"
+                    tr("在密码库中查看此账户条目")
                 };
                 if ui
                     .button("")
@@ -584,7 +613,7 @@ fn render_card(
                     .small()
                     .icon(IconName::Edit)
                     .icon_only()
-                    .tooltip("修改账户")
+                    .tooltip(tr("修改账户"))
                     .clicked()
                 {
                     *edit = true;
@@ -592,16 +621,16 @@ fn render_card(
                 if card.kind != CardKind::Local {
                     let sync_tip = match (card.kind, card.sync_mode) {
                         (CardKind::Bitwarden, SyncMode::Bidirectional) => {
-                            "拉取并双向同步全部密码到 Bitwarden"
+                            tr("拉取并双向同步全部密码到 Bitwarden")
                         }
                         (CardKind::Bitwarden, SyncMode::ReadOnly) => {
-                            "从 Bitwarden 单向拉取（只读）"
+                            tr("从 Bitwarden 单向拉取（只读）")
                         }
                         (CardKind::Kdbx, SyncMode::Bidirectional) => {
-                            "拉取并双向写回全部密码到 KeePass 文件"
+                            tr("拉取并双向写回全部密码到 KeePass 文件")
                         }
                         (CardKind::Kdbx, SyncMode::ReadOnly) => {
-                            "从 KeePass 文件单向拉取（只读）"
+                            tr("从 KeePass 文件单向拉取（只读）")
                         }
                         (CardKind::Local, _) => "",
                     };
@@ -626,7 +655,7 @@ fn render_card(
                         .small()
                         .icon_only()
                         .icon(IconName::Upload)
-                        .tooltip("立即推送全部待同步密码到 Bitwarden")
+                        .tooltip(tr("立即推送全部待同步密码到 Bitwarden"))
                         .clicked()
                 {
                     *push = true;
@@ -638,7 +667,7 @@ fn render_card(
                         .small()
                         .icon_only()
                         .icon(IconName::ShieldCheck)
-                        .tooltip("审批无密码登录请求")
+                        .tooltip(tr("审批无密码登录请求"))
                         .clicked()
                 {
                     *auth_req = true;
@@ -651,15 +680,15 @@ fn render_card(
                         .small()
                         .icon_only()
                         .icon(IconName::Download)
-                        .tooltip("导出 .kdbx4（该账户全部条目）")
+                        .tooltip(tr("导出 .kdbx4（该账户全部条目）"))
                         .clicked()
                 {
                     *export_kdbx = true;
                 }
                 let (lock_icon, lock_tip) = if card.locked {
-                    (IconName::Unlock, "解锁账户")
+                    (IconName::Unlock, tr("解锁账户"))
                 } else {
-                    (IconName::Lock, "锁定账户")
+                    (IconName::Lock, tr("锁定账户"))
                 };
                 if ui
                     .button("")
@@ -679,7 +708,7 @@ fn render_card(
                         .small()
                         .icon(IconName::Trash)
                         .icon_only()
-                        .tooltip("删除账户及其条目")
+                        .tooltip(tr("删除账户及其条目"))
                         .clicked()
                 {
                     *delete = true;

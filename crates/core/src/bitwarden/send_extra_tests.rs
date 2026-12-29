@@ -13,7 +13,7 @@ use rsa::pkcs8::EncodePrivateKey;
 
 use crate::bitwarden::models::HttpTransport;
 use crate::bitwarden::send_extra::{
-    create_remote_file_send, create_remote_send_opts, edit_remote_send,
+    create_remote_file_send, create_remote_send_opts, edit_remote_send, edit_remote_send_ex,
     remove_remote_send_password,
 };
 use crate::bitwarden::{
@@ -27,9 +27,11 @@ use crate::model::{SecretString, SendItem};
 struct Recorded {
     method: String,
     path: String,
+    raw_target: String,
     body: Vec<u8>,
     bearer: Option<String>,
     content_type: Option<String>,
+    ms_blob_type: Option<String>,
 }
 
 impl Recorded {
@@ -94,9 +96,11 @@ fn read_request(stream: &mut TcpStream) -> Recorded {
         return Recorded {
             method: String::new(),
             path: String::new(),
+            raw_target: String::new(),
             body: Vec::new(),
             bearer: None,
             content_type: None,
+            ms_blob_type: None,
         };
     };
     let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
@@ -118,7 +122,7 @@ fn read_request(stream: &mut TcpStream) -> Recorded {
     let request_line = head.lines().next().unwrap_or_default().to_owned();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_owned();
-    let path = parts.next().unwrap_or_default().to_owned();
+    let raw_target = parts.next().unwrap_or_default().to_owned();
     let header = |name: &str| {
         head.lines()
             .filter_map(|line| line.split_once(':'))
@@ -127,10 +131,12 @@ fn read_request(stream: &mut TcpStream) -> Recorded {
     };
     Recorded {
         method,
-        path: path.split('?').next().unwrap_or_default().to_owned(),
+        path: raw_target.split('?').next().unwrap_or_default().to_owned(),
+        raw_target,
         body,
         bearer: header("authorization"),
         content_type: header("content-type"),
+        ms_blob_type: header("x-ms-blob-type"),
     }
 }
 
@@ -519,33 +525,49 @@ fn sends_file_filename_injection_sanitized() {
     );
 }
 
-/// Azure 直传形态（fileUploadType=1）→ 明确拒绝，不静默降级。
+/// Azure 直传形态（fileUploadType=1）：`PUT` 至预签名 SAS URL、携带
+/// `x-ms-blob-type: BlockBlob`、不泄漏 Bearer 头，并上传完整 EncBuffer 密文。
 #[test]
-fn sends_file_azure_upload_rejected() {
-    let (client, _) = {
-        let client = send_session_client("http://127.0.0.1:1");
-        let pk = client.private_key.clone().expect("会话 RSA 私钥");
-        (client, pk)
-    };
+fn sends_file_azure_upload_puts_enc_buffer() {
+    let client = send_session_client("http://127.0.0.1:1");
+    let uploaded: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded_for_handler = Arc::clone(&uploaded);
+    let url_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let url_for_handler = Arc::clone(&url_holder);
     let server = MockServer::start(
-        move |_request| {
-            (
-                "200 OK".to_owned(),
-                r#"{ "id": "send-f2", "accessId": "access-f2",
-                     "fileUploadType": 1,
-                     "url": "https://blob.example.com/sas" }"#
-                    .to_owned(),
-            )
+        move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/sends/file/v2") => {
+                let sas = url_for_handler.lock().expect("url 锁").clone();
+                (
+                    "200 OK".to_owned(),
+                    serde_json::json!({
+                        "fileUploadType": 1,
+                        "url": sas,
+                        "sendResponse": { "id": "send-az", "accessId": "access-az" }
+                    })
+                    .to_string(),
+                )
+            }
+            ("PUT", "/blob/upload") => {
+                uploaded_for_handler
+                    .lock()
+                    .expect("上传记录锁损坏")
+                    .push(request.clone());
+                ("201 Created".to_owned(), String::new())
+            }
+            _ => ("404 Not Found".to_owned(), "{}".to_owned()),
         },
-        1,
+        2,
     );
+    *url_holder.lock().expect("url 锁") = format!("{}/blob/upload?sig=sas-1", server.base_url);
     let mut client = client;
     client.transport = HttpTransport::new(&server.base_url);
-    let err = create_remote_file_send(
+    let file_bytes: Vec<u8> = (0_u8..120).map(|i| i.wrapping_mul(3)).collect();
+    let link = create_remote_file_send(
         &mut client,
-        "名称",
-        "a.bin",
-        vec![1, 2, 3],
+        "Azure 名称",
+        "azure.bin",
+        file_bytes.clone(),
         "",
         None,
         None,
@@ -553,6 +575,142 @@ fn sends_file_azure_upload_rejected() {
         false,
         false,
     )
-    .expect_err("Azure 直传应明确拒绝");
-    assert!(err.to_string().contains("Azure"), "实际: {err:?}");
+    .expect("Azure 文件 Send 失败");
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64_URL};
+    let send_key_raw = B64_URL
+        .decode(link.url.rsplit('/').next().expect("key 尾段"))
+        .expect("Send key 解码");
+    let send_key = UserKey::from_raw_64(&send_key_raw).expect("Send key 构造");
+    let uploads = uploaded.lock().expect("上传记录锁损坏");
+    let put = &uploads[0];
+    assert_eq!(put.method, "PUT");
+    assert_eq!(put.raw_target, "/blob/upload?sig=sas-1");
+    assert_eq!(put.ms_blob_type.as_deref(), Some("BlockBlob"));
+    assert_eq!(put.content_type.as_deref(), Some("application/octet-stream"));
+    assert!(put.bearer.is_none(), "不得向 Azure SAS URL 泄漏 Bearer 头");
+    let buf = &put.body;
+    assert_eq!(buf[0], 0x02);
+    assert!(!buf.windows(file_bytes.len()).any(|w| w == file_bytes.as_slice()));
+    let sealed = EncString::Aes256CbcHmacSha256B64 {
+        iv: buf[1..17].try_into().expect("iv"),
+        data: buf[49..].to_vec(),
+        mac: buf[17..49].try_into().expect("mac"),
+    };
+    assert_eq!(send_key.decrypt(&sealed).expect("EncBuffer 解密"), file_bytes);
+}
+
+/// Azure 直传负向校验：缺 url / 非回环 http / 非 http 协议 / 非 2xx 均报错。
+#[test]
+fn sends_file_azure_upload_rejects_bad_url_and_status() {
+    let client = send_session_client("http://127.0.0.1:1");
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_h = Arc::clone(&step);
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_h = Arc::clone(&base_holder);
+    let server = MockServer::start(
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/sends/file/v2") => {
+                let body = match step_h.fetch_add(1, Ordering::SeqCst) {
+                    0 => r#"{"fileUploadType":1,"sendResponse":{"id":"s","accessId":"a"}}"#.to_owned(),
+                    1 => r#"{"fileUploadType":1,"url":"http://blob.example.com/sas","sendResponse":{"id":"s","accessId":"a"}}"#.to_owned(),
+                    2 => r#"{"fileUploadType":1,"url":"file:///etc/passwd","sendResponse":{"id":"s","accessId":"a"}}"#.to_owned(),
+                    _ => serde_json::json!({
+                        "fileUploadType": 1,
+                        "url": format!("{}/fail", *base_h.lock().expect("base 锁")),
+                        "sendResponse": { "id": "s", "accessId": "a" }
+                    })
+                    .to_string(),
+                };
+                ("200 OK".to_owned(), body)
+            }
+            ("PUT", "/fail") => ("403 Forbidden".to_owned(), "denied".to_owned()),
+            _ => ("404 Not Found".to_owned(), "{}".to_owned()),
+        },
+        5,
+    );
+    *base_holder.lock().expect("base 锁") = server.base_url.clone();
+    let mut client = client;
+    client.transport = HttpTransport::new(&server.base_url);
+    for expected in ["缺少 url", "非回环 HTTP", "不支持的 Azure", "HTTP 403"] {
+        let err = create_remote_file_send(&mut client, "n", "a.bin", vec![1, 2], "", None, None, None, false, false)
+            .expect_err("应拒绝非法 Azure 直传");
+        assert!(err.to_string().contains(expected), "期望含 {expected}，实际: {err}");
+    }
+}
+
+/// `edit_remote_send_ex`：文件 Send 元信息编辑（保留 `file` 描述符与过期时间），
+/// Text Send `new_text=None` 保留原正文 / `expires_at=Some(None)` 清空过期时间 /
+/// `new_text=Some(...)` + 远期过期时间重加密并钳位 `deletionDate`。
+#[test]
+fn sends_edit_ex_file_and_optional_text_and_expiry() {
+    let client = send_session_client("http://127.0.0.1:1");
+    let pk = client.private_key.clone().expect("会话 RSA 私钥");
+    let send_key_raw: Vec<u8> = (11_u8..75).collect();
+    let send_key = UserKey::from_raw_64(&send_key_raw).expect("Send key");
+    let wrapped_key = rsa_public_wrap(&pk.to_public_key(), &send_key_raw)
+        .expect("wrap")
+        .to_ciphertext();
+    let orig_text = send_key.encrypt_str("原始正文").expect("enc").to_ciphertext();
+    let kept_pw = send_key.encrypt_str("原口令").expect("enc").to_ciphertext();
+    let orig_file = serde_json::json!({
+        "id": "f-1",
+        "fileName": send_key.encrypt_str("report.pdf").expect("enc").to_ciphertext(),
+        "size": 42,
+        "sizeName": "42 B",
+    });
+    let list_body = serde_json::json!({
+        "object": "list",
+        "data": [
+            {
+                "id": "send-f", "type": 1, "key": wrapped_key,
+                "name": "2.旧文件名", "file": orig_file, "password": kept_pw,
+                "expirationDate": "2030-06-01T00:00:00+00:00",
+                "deletionDate": "2030-07-01T00:00:00+00:00",
+            },
+            {
+                "id": "send-t", "type": 0, "key": wrapped_key,
+                "name": "2.旧文本名", "text": { "text": orig_text, "hidden": true },
+                "expirationDate": "2030-06-01T00:00:00+00:00",
+                "deletionDate": "2030-07-01T00:00:00+00:00",
+            },
+        ]
+    })
+    .to_string();
+    let puts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let puts_h = Arc::clone(&puts);
+    let server = MockServer::start(
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/sends") => ("200 OK".to_owned(), list_body.clone()),
+            ("PUT", "/api/sends/send-f") | ("PUT", "/api/sends/send-t") => {
+                puts_h.lock().expect("puts 锁").push(serde_json::from_slice(&req.body).expect("json"));
+                ("200 OK".to_owned(), "{}".to_owned())
+            }
+            _ => ("404 Not Found".to_owned(), "{}".to_owned()),
+        },
+        6,
+    );
+    let mut client = client;
+    client.transport = HttpTransport::new(&server.base_url);
+    let dec = |raw: &str| send_key.decrypt_str(&EncString::parse(raw).expect("parse")).expect("dec");
+    edit_remote_send_ex(&client, "send-f", "新文件标题", "注", None, None, Some(2), None, true, true)
+        .expect("文件 Send 编辑失败");
+    edit_remote_send_ex(&client, "send-t", "文本不变", "", None, None, None, Some(None), false, false)
+        .expect("保留正文清空过期失败");
+    let far_future = DateTime::from_timestamp(2_200_000_000, 0).expect("ts");
+    edit_remote_send_ex(&client, "send-t", "文本更新", "", Some("更新正文"), None, None, Some(Some(far_future)), false, false)
+        .expect("更新正文与过期失败");
+    let puts = puts.lock().expect("puts 锁");
+    assert_eq!(puts[0]["type"].as_u64(), Some(1));
+    assert_eq!(puts[0]["file"], orig_file);
+    assert!(puts[0].get("text").is_none());
+    assert_eq!(dec(puts[0]["name"].as_str().expect("name")), "新文件标题");
+    assert_eq!(puts[0]["password"].as_str(), Some(kept_pw.as_str()));
+    assert_eq!(puts[0]["expirationDate"].as_str(), Some("2030-06-01T00:00:00+00:00"));
+    assert_eq!(puts[0]["disabled"], serde_json::Value::Bool(true));
+    assert_eq!(puts[1]["text"]["text"].as_str(), Some(orig_text.as_str()));
+    assert_eq!(puts[1]["text"]["hidden"], serde_json::Value::Bool(true));
+    assert!(puts[1]["expirationDate"].is_null());
+    assert_eq!(dec(puts[2]["text"]["text"].as_str().expect("text")), "更新正文");
+    assert_eq!(puts[2]["expirationDate"].as_str(), Some(far_future.to_rfc3339().as_str()));
+    assert_eq!(puts[2]["deletionDate"].as_str(), Some(far_future.to_rfc3339().as_str()));
 }

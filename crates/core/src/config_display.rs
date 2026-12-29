@@ -27,6 +27,10 @@ pub const fn clamp_zoom_pct(pct: u16) -> u16 {
     }
 }
 
+fn default_font_family() -> String {
+    "system".to_owned()
+}
+
 /// 显示与图标隐私配置（`[display]` 段）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +45,9 @@ pub struct DisplayConfig {
     pub text_scale_pct: u16,
     /// 是否联网拉取网站图标 Favicon（**默认关闭**，防止暴露已保存域名列表）。
     pub favicon_enabled: bool,
+    /// 界面字体族（`"system"` / `"sans"` / `"serif"` / `"mono"`）。
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
 }
 
 impl Default for DisplayConfig {
@@ -50,6 +57,7 @@ impl Default for DisplayConfig {
             ui_zoom_pct: 100,
             text_scale_pct: 100,
             favicon_enabled: false,
+            font_family: default_font_family(),
         }
     }
 }

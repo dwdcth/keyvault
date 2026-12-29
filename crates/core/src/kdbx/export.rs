@@ -47,12 +47,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use keepass::db::{DatabaseSaveError, Entry, EntryId, GroupId, fields};
+use keepass::db::{CustomIconId, DatabaseSaveError, Entry, EntryId, GroupId, fields};
 use keepass::Database;
 
 use crate::error::CoreError;
 use crate::model::{Folder, Vault, VaultItem};
 use crate::totp::to_otpauth_url;
+
+use super::export_extra::{self, ExportExtras};
 
 /// 回写锚点字段名（受保护自定义字段，值 = `VaultItem.id`；`sync` 模块
 /// 拉取侧据其判定「外来条目」）。
@@ -84,7 +86,20 @@ pub fn export_kdbx_ex(
     vault: &Vault,
     account_id: &str,
 ) -> Result<(), CoreError> {
+    export_kdbx_with_extras(path, password, keyfile, vault, account_id, None)
+}
+
+/// 新建导出（P1-25 完整版）：支持密钥文件、密码历史、加密附件与自定义图标写回。
+pub fn export_kdbx_with_extras(
+    path: &Path,
+    password: &str,
+    keyfile: Option<&Path>,
+    vault: &Vault,
+    account_id: &str,
+    extras: Option<&ExportExtras<'_>>,
+) -> Result<(), CoreError> {
     let mut database = Database::new();
+    let mut icon_cache: HashMap<[u8; 32], CustomIconId> = HashMap::new();
     for item in vault.items.iter().filter(|item| item.account_id == account_id) {
         // 回收站条目 → 数据库回收站组；存活条目 → 文件夹对应组（无文件夹挂根）。
         let target = if item.deleted {
@@ -92,7 +107,10 @@ pub fn export_kdbx_ex(
         } else {
             folder_target(&mut database, &vault.folders, item)
         };
-        add_item_entry(&mut database, target, item);
+        let entry_id = add_item_entry(&mut database, target, item);
+        if let Some(mut entry) = database.entry_mut(entry_id) {
+            let _ = export_extra::apply_entry_extras(&mut entry, item, extras, &mut icon_cache);
+        }
     }
     save_database(&database, path, password, keyfile)
 }
@@ -118,8 +136,21 @@ pub fn write_back_kdbx_ex(
     vault: &Vault,
     account_id: &str,
 ) -> Result<(), CoreError> {
+    write_back_kdbx_with_extras(path, password, keyfile, vault, account_id, None)
+}
+
+/// 已有 `.kdbx` 回写（P1-25 完整版）：额外支持密码历史、附件与自定义图标写回。
+pub fn write_back_kdbx_with_extras(
+    path: &Path,
+    password: &str,
+    keyfile: Option<&Path>,
+    vault: &Vault,
+    account_id: &str,
+    extras: Option<&ExportExtras<'_>>,
+) -> Result<(), CoreError> {
     let mut database = open_database(path, password, keyfile)?;
-    apply_write_back(&mut database, vault, account_id);
+    let empty_skip = HashSet::new();
+    let _ = apply_write_back_with_extras(&mut database, vault, account_id, extras, &empty_skip);
     save_database(&database, path, password, keyfile)
 }
 
@@ -134,17 +165,28 @@ pub(crate) fn open_database(
     Ok(Database::open(&mut file, key)?)
 }
 
-/// 锚点 diff 回写主体（不落盘；`write_back_kdbx_ex` 与 `sync` 共用）。
-///
-/// 现有条目按 `kv:id` 锚点字段建立映射：VaultItem.id ↔ KeePass EntryId：
-/// - 有锚点 → 覆盖全部字段，再按删除状态归位组；
-/// - 无锚点 → 新增条目（已删直接进回收站组，未删挂文件夹对应组）；
-/// - 锚点指向 vault 中已不存在的条目 → 保守不动（不删除、不改动）。
+/// 锚点 diff 回写主体（兼容旧调用；不跳过冲突条目）。
+#[allow(dead_code)]
 pub(crate) fn apply_write_back(
     database: &mut Database,
     vault: &Vault,
     account_id: &str,
 ) {
+    let empty_skip = HashSet::new();
+    let _ = apply_write_back_with_extras(database, vault, account_id, None, &empty_skip);
+}
+
+/// 锚点 diff 回写完整版（返回是否产生了实质性修改）：
+/// - `skip_ids` 中的本地条目 ID（如双方冲突或远端单方更新）一律不动；
+/// - `remote_newer` 条目保护字段与所在组不被盲覆盖；
+/// - 写回附件、密码历史与可选自定义图标。
+pub(crate) fn apply_write_back_with_extras(
+    database: &mut Database,
+    vault: &Vault,
+    account_id: &str,
+    extras: Option<&ExportExtras<'_>>,
+    skip_ids: &HashSet<String>,
+) -> bool {
     let anchors: HashMap<String, EntryId> = database
         .iter_all_entries()
         .filter_map(|entry| {
@@ -153,29 +195,40 @@ pub(crate) fn apply_write_back(
                 .map(|vault_item_id| (vault_item_id.to_owned(), entry.id()))
         })
         .collect();
+    let mut icon_cache: HashMap<[u8; 32], CustomIconId> = HashMap::new();
+    let mut modified = false;
+    let mut any_history_changed = false;
 
     for item in vault.items.iter().filter(|item| item.account_id == account_id) {
+        if skip_ids.contains(item.id.as_str()) {
+            continue;
+        }
         match anchors.get(item.id.as_str()) {
             // 有锚点：外部更新保护（P1-10）——条目 `last_modification` 晚于
             // 本地 `updated_at`（外部 KeePass 客户端改过）→ 保守不动，
-            // 不盲覆盖；否则覆盖已映射字段（**不整体 clear()**——远端
-            // 未映射的自定义属性 / 次要字段尽量保留），再按删除状态归位组。
+            // 不盲覆盖字段与所在组。
             Some(entry_id) => {
                 let remote_newer = database
                     .entry(*entry_id)
                     .and_then(|entry| entry.times.last_modification)
                     .is_some_and(|last_mod| last_mod.and_utc() > item.updated_at);
-                if !remote_newer
-                    && let Some(mut entry) = database.entry_mut(*entry_id)
-                {
+                if remote_newer {
+                    continue;
+                }
+                if let Some(mut entry) = database.entry_mut(*entry_id) {
+                    let before = (*entry).clone();
                     apply_item_fields(&mut entry, item);
+                    let field_changed = export_extra::entry_snapshot_diff(&before, &entry);
+                    let extra = export_extra::apply_entry_extras(&mut entry, item, extras, &mut icon_cache);
+                    any_history_changed |= extra.history_changed;
+                    modified |= field_changed || extra.any();
                 }
                 let target = if item.deleted {
                     ensure_recycle_bin(database)
                 } else {
                     folder_target(database, &vault.folders, item)
                 };
-                move_entry_if_needed(database, *entry_id, target);
+                modified |= move_entry_if_needed(database, *entry_id, target);
             }
             // 无锚点：新增条目（已删直接进回收站组，未删挂文件夹对应组）。
             None => {
@@ -184,10 +237,19 @@ pub(crate) fn apply_write_back(
                 } else {
                     folder_target(database, &vault.folders, item)
                 };
-                add_item_entry(database, target, item);
+                let entry_id = add_item_entry(database, target, item);
+                if let Some(mut entry) = database.entry_mut(entry_id) {
+                    let extra = export_extra::apply_entry_extras(&mut entry, item, extras, &mut icon_cache);
+                    any_history_changed |= extra.history_changed;
+                }
+                modified = true;
             }
         }
     }
+    if any_history_changed {
+        database.remove_unused_attachments();
+    }
+    modified
 }
 
 /// 保存数据库到路径：先完整序列化进内存（缓冲 [`zeroize::Zeroizing`]
@@ -282,15 +344,15 @@ fn add_item_entry(database: &mut Database, group_id: GroupId, item: &VaultItem) 
     }
 }
 
-/// 条目不在目标组时移动过去（已在目标组 / 条目不存在则不动，
-/// 避免每次回写都改组内排序与 PreviousParentGroup 噪音）。
-fn move_entry_if_needed(database: &mut Database, entry_id: EntryId, target: GroupId) {
+/// 条目不在目标组时移动过去，返回是否实际发生移动。
+fn move_entry_if_needed(database: &mut Database, entry_id: EntryId, target: GroupId) -> bool {
     let current = database.entry(entry_id).map(|entry| entry.parent().id());
     if current != Some(target)
         && let Some(mut entry) = database.entry_mut(entry_id)
     {
-        let _ = entry.move_to(target);
+        return entry.move_to(target).is_ok();
     }
+    false
 }
 
 /// 条目应挂的组：无文件夹 / 文件夹名链为空 → 根组；否则按名字链

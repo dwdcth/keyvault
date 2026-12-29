@@ -7,9 +7,10 @@
 
 use cpui::{IconName, Style, Ui};
 
-use keyvault_core::model::{ItemKind, ItemKindTag, TotpConfig};
+use keyvault_core::model::{CustomField, FieldKind, ItemKind, ItemKindTag, TotpConfig, VaultItem, linked_id};
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr, tr_dyn};
 use crate::theme::fmt_rel_time;
 use crate::views::modals_reprompt::{guard, PendingSecret};
 
@@ -43,16 +44,16 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
     match &d.kind {
         KindView::Login { app_hint } => {
             if !app_hint.is_empty() {
-                labeled_copy_row(app, ui, d, "应用提示", app_hint, "应用提示");
+                labeled_copy_row(app, ui, d, tr("应用提示"), app_hint, tr("应用提示"));
             }
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text("自动输入").text_sm().muted().w(LABEL_W);
+                ui.text(tr("自动输入")).text_sm().muted().w(LABEL_W);
                 if ui
-                    .button("自动输入 (Auto-Type)")
+                    .button(tr("自动输入 (Auto-Type)"))
                     .outline()
                     .small()
                     .icon(IconName::Key)
-                    .tooltip("默认序列：{USERNAME}{TAB}{PASSWORD}{ENTER}")
+                    .tooltip(tr("默认序列：{USERNAME}{TAB}{PASSWORD}{ENTER}"))
                     .clicked()
                     // P0-4：Auto-Type 键入序列含密码 = 明文出口，reprompt
                     // 条目先过门控（验证通过后由 execute 补发触发）。
@@ -70,12 +71,12 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             cvv,
             from_period,
         } => {
-            labeled_copy_row(app, ui, d, "持卡人", cardholder, "持卡人");
+            labeled_copy_row(app, ui, d, tr("持卡人"), cardholder, tr("持卡人"));
             secret_row(app, ui, d, "卡号", "卡号", number);
-            labeled_copy_row(app, ui, d, "卡组织", brand, "卡组织");
-            labeled_copy_row(app, ui, d, "有效期", expiry, "有效期");
+            labeled_copy_row(app, ui, d, tr("卡组织"), brand, tr("卡组织"));
+            labeled_copy_row(app, ui, d, tr("有效期"), expiry, tr("有效期"));
             if !from_period.is_empty() {
-                labeled_copy_row(app, ui, d, "起始期", from_period, "起始期");
+                labeled_copy_row(app, ui, d, tr("起始期"), from_period, tr("起始期"));
             }
             secret_row(app, ui, d, "安全码", "安全码", cvv);
         }
@@ -87,11 +88,11 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             document,
             extra,
         } => {
-            labeled_copy_row(app, ui, d, "姓名", full_name, "姓名");
-            labeled_copy_row(app, ui, d, "邮箱", email, "邮箱");
-            labeled_copy_row(app, ui, d, "电话", phone, "电话");
-            labeled_copy_row(app, ui, d, "地址", address, "地址");
-            labeled_copy_row(app, ui, d, "证件号", document, "证件号");
+            labeled_copy_row(app, ui, d, tr("姓名"), full_name, tr("姓名"));
+            labeled_copy_row(app, ui, d, tr("邮箱"), email, tr("邮箱"));
+            labeled_copy_row(app, ui, d, tr("电话"), phone, tr("电话"));
+            labeled_copy_row(app, ui, d, tr("地址"), address, tr("地址"));
+            labeled_copy_row(app, ui, d, tr("证件号"), document, tr("证件号"));
             for r in extra {
                 render_kind_row(app, ui, d, r);
             }
@@ -108,7 +109,7 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
         } => {
             // 公钥（截断展示 + 复制）。
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text("公钥").text_sm().muted().w(LABEL_W);
+                ui.text(tr("公钥")).text_sm().muted().w(LABEL_W);
                 ui.text(public_key).text_sm().mono().w_fill().line_clamp(2);
                 if ui
                     .button("")
@@ -116,15 +117,15 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
                     .small()
                     .icon_only()
                     .icon(IconName::Copy)
-                    .tooltip("复制公钥")
+                    .tooltip(tr("复制公钥"))
                     .clicked()
                 {
-                    app.copy_secret(public_key, "SSH 公钥");
+                    app.copy_secret(public_key, tr("SSH 公钥"));
                 }
             });
-            labeled_copy_row(app, ui, d, "指纹", fingerprint, "SSH 指纹");
+            labeled_copy_row(app, ui, d, tr("指纹"), fingerprint, tr("SSH 指纹"));
             if !comment.is_empty() {
-                labeled_copy_row(app, ui, d, "注释", comment, "密钥注释");
+                labeled_copy_row(app, ui, d, tr("注释"), comment, tr("密钥注释"));
             }
             // 私钥（Wave 8：已显露时改可滚动等宽区——多行 PEM 不再被单行
             // 截断挤压；遮蔽 / 复制 / 显隐切换语义与其他机密行一致）。
@@ -134,7 +135,7 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
                 mono_scroll_box(ui, private_key);
             }
             if !certificate.is_empty() {
-                labeled_copy_row(app, ui, d, "证书", certificate, "SSH 证书");
+                labeled_copy_row(app, ui, d, tr("证书"), certificate, tr("SSH 证书"));
             }
         }
         KindView::BankAccount(rows)
@@ -148,7 +149,7 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             for r in rows {
                 render_kind_row(app, ui, d, r);
             }
-            labeled_copy_row(app, ui, d, "公钥 Armor", public_pem, "GPG 公钥");
+            labeled_copy_row(app, ui, d, tr("公钥 Armor"), public_pem, tr("GPG 公钥"));
             secret_row(app, ui, d, "私钥 Armor", "GPG 私钥", private_pem);
             if row_visible(app, d, "私钥 Armor") {
                 mono_scroll_box(ui, private_pem);
@@ -178,19 +179,32 @@ fn render_kind_row(
     if r.secret {
         secret_row(app, ui, d, r.label, r.label, &r.value);
     } else {
-        labeled_copy_row(app, ui, d, r.label, &r.value, r.label);
+        labeled_copy_row(app, ui, d, tr(r.label), &r.value, tr(r.label));
     }
 }
 
-/// 自定义字段（hidden 走机密行遮蔽；Wave 8：`ui.key` 用 `(idx, label)`
-/// 唯一化——重名字段不再共享控件状态）。
+/// 自定义字段展示（按 `effective_kind` 区分 Text / Hidden / Boolean / Linked）。
 pub(super) fn custom_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
-    for (idx, (label, value, hidden)) in d.fields.iter().enumerate() {
-        ui.key(("field", idx, label.as_str()), |ui| {
-            if *hidden {
-                secret_row(app, ui, d, label, label, value);
+    for (idx, cf) in d.fields.iter().enumerate() {
+        ui.key(("field", idx, cf.label.as_str()), |ui| {
+            if let CustomFieldMode::Boolean(on) = cf.mode {
+                let tone = if on { cpui::Tone::Success } else { cpui::Tone::Neutral };
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(&cf.label).text_sm().muted().w(LABEL_W);
+                    ui.badge(cf.value.as_str()).tone(tone);
+                });
+                return;
+            }
+            if cf.secret {
+                secret_row(app, ui, d, &cf.label, &cf.label, &cf.value);
             } else {
-                labeled_copy_row(app, ui, d, label, value, label);
+                labeled_copy_row(app, ui, d, &cf.label, &cf.value, &cf.label);
+            }
+            if let CustomFieldMode::Linked(target_label) = cf.mode {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.container(Style::row().w(LABEL_W)).children(|_| {});
+                    ui.badge(if is_en() { format!("Linked · {}", tr(target_label)) } else { format!("关联 · {target_label}") }).tone(cpui::Tone::Neutral);
+                });
             }
         });
     }
@@ -206,7 +220,7 @@ pub(super) fn tags_row(
         return;
     }
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("标签").text_sm().muted().w(LABEL_W);
+        ui.text(tr("标签")).text_sm().muted().w(LABEL_W);
         ui.flow().gap(4).children(|ui| {
             for tag in &d.tags {
                 ui.key(tag, |ui| {
@@ -214,7 +228,7 @@ pub(super) fn tags_row(
                         .button(tag.as_str())
                         .outline()
                         .small()
-                        .tooltip("按此标签筛选")
+                        .tooltip(tr("按此标签筛选"))
                         .clicked()
                     {
                         *jump = Some(super::detail::DetailJump::Tag(tag.clone()));
@@ -231,7 +245,7 @@ pub(super) fn notes_row(ui: &mut Ui<'_>, d: &DetailView) {
         return;
     }
     ui.row().w_fill().gap(10).items_start().children(|ui| {
-        ui.text("备注").text_sm().muted().w(LABEL_W);
+        ui.text(tr("备注")).text_sm().muted().w(LABEL_W);
         ui.text(&d.notes).text_sm().muted().line_clamp(3).w_fill();
     });
 }
@@ -250,7 +264,7 @@ pub(super) fn labeled_copy_row(
 ) {
     let gate_placeholder = d.reprompt && value.contains('{');
     let mut want_copy = false;
-    let tip = format!("点击复制{copy_label}");
+    let tip = if is_en() { format!("Click to copy {copy_label}") } else { format!("点击复制{copy_label}") };
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text(label).text_sm().muted().w(LABEL_W);
         let (_, resp) = ui
@@ -268,7 +282,7 @@ pub(super) fn labeled_copy_row(
             .small()
             .icon_only()
             .icon(IconName::Copy)
-            .tooltip(format!("复制{copy_label}"))
+            .tooltip(if is_en() { format!("Copy {copy_label}") } else { format!("复制{copy_label}") })
             .clicked()
         {
             want_copy = true;
@@ -318,7 +332,7 @@ pub(super) fn secret_row(
         IconName::Eye
     };
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text(label).text_sm().muted().w(LABEL_W);
+        ui.text(tr_dyn(label).as_ref()).text_sm().muted().w(LABEL_W);
         ui.text(&shown).text_sm().mono().truncate().w_fill();
         if ui
             .button("")
@@ -326,11 +340,7 @@ pub(super) fn secret_row(
             .small()
             .icon_only()
             .icon(eye)
-            .tooltip(if revealed {
-                "隐藏明文"
-            } else {
-                "显示明文"
-            })
+            .tooltip(if revealed { tr("隐藏明文") } else { tr("显示明文") })
             .clicked()
         {
             if d.reprompt {
@@ -348,7 +358,7 @@ pub(super) fn secret_row(
             .small()
             .icon_only()
             .icon(IconName::Copy)
-            .tooltip(format!("复制{copy_label}"))
+            .tooltip(if is_en() { format!("Copy {}", tr_dyn(copy_label)) } else { format!("复制{copy_label}") })
             .clicked()
             && guard(
                 ui,
@@ -384,13 +394,14 @@ pub(crate) fn copy_expanding(app: &mut KeyVaultApp, value: &str, label: &str, it
     } else {
         None
     };
+    let lbl = tr_dyn(label).into_owned();
     match expanded {
-        Some(Ok(text)) => app.copy_secret(&text, label),
+        Some(Ok(text)) => app.copy_secret(&text, &lbl),
         Some(Err(())) => {
-            app.toast_err("占位符展开失败", format!("{label}含无法解析的占位符，已复制原值"));
-            app.copy_secret(value, label);
+            app.toast_err(tr("占位符展开失败"), if is_en() { format!("{lbl} contains an unresolved placeholder; copied raw value") } else { format!("{lbl}含无法解析的占位符，已复制原值") });
+            app.copy_secret(value, &lbl);
         }
-        None => app.copy_secret(value, label),
+        None => app.copy_secret(value, &lbl),
     }
 }
 
@@ -411,7 +422,7 @@ pub(super) fn plain_row(ui: &mut Ui<'_>, label: &str, value: &str) {
 pub(super) fn expiry_row(ui: &mut Ui<'_>, disp: &str, expired: bool) {
     let danger = ui.theme().danger;
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text("到期时间").text_sm().muted().w(LABEL_W);
+        ui.text(tr("到期时间")).text_sm().muted().w(LABEL_W);
         if expired {
             ui.text(disp).text_sm().text_color(danger);
         } else {
@@ -441,7 +452,7 @@ fn mono_scroll_box(ui: &mut Ui<'_>, text: &str) {
 pub(super) fn mask_secret(value: &str) -> String {
     let n = value.chars().count().min(16);
     if n == 0 {
-        "（未设置）".to_owned()
+        tr("（未设置）").to_owned()
     } else {
         "●".repeat(n)
     }
@@ -449,7 +460,7 @@ pub(super) fn mask_secret(value: &str) -> String {
 
 /// 环境变量复制用的显示名（`KEY` → `环境变量 KEY`）。
 fn key2(key: &str) -> String {
-    format!("环境变量 {key}")
+    if is_en() { format!("Env var {key}") } else { format!("环境变量 {key}") }
 }
 
 /// 详情面板数据快照（渲染期间与 `app` 无借用关系）。
@@ -493,8 +504,8 @@ pub(super) struct DetailView {
     pub(super) notes: String,
     /// TOTP 配置。
     pub(super) totp: Option<TotpConfig>,
-    /// 自定义字段（label, 值, 是否隐藏）。
-    pub(super) fields: Vec<(String, String, bool)>,
+    /// 自定义字段展示快照（P0-3：按 `effective_kind` 解析）。
+    pub(super) fields: Vec<CustomFieldView>,
     /// 是否开启主密码重验（P1-3）。
     pub(super) reprompt: bool,
     /// 是否归档态（P1-4）。
@@ -503,6 +514,39 @@ pub(super) struct DetailView {
     pub(super) password_history: Vec<(String, String)>,
     /// 类型化字段。
     pub(super) kind: KindView,
+}
+
+/// 自定义字段展示形态。
+#[derive(Clone, Copy)]
+pub(super) enum CustomFieldMode {
+    Plain,
+    Boolean(bool),
+    Linked(&'static str),
+}
+
+/// 自定义字段展示快照。
+pub(super) struct CustomFieldView {
+    pub(super) label: String,
+    pub(super) value: String,
+    pub(super) secret: bool,
+    pub(super) mode: CustomFieldMode,
+}
+
+fn build_custom_field(item: &VaultItem, f: &CustomField) -> CustomFieldView {
+    let (label, value, secret, mode) = match f.effective_kind() {
+        FieldKind::Boolean => {
+            let on = f.value.as_str().eq_ignore_ascii_case("true");
+            (f.label.clone(), if on { tr("是") } else { tr("否") }.to_owned(), false, CustomFieldMode::Boolean(on))
+        }
+        FieldKind::Linked(id) => {
+            let (target, resolved, is_secret) = linked_id::resolve_linked_field(item, id);
+            let lbl = if f.label.is_empty() { tr(target).to_owned() } else { f.label.clone() };
+            (lbl, resolved, is_secret, CustomFieldMode::Linked(target))
+        }
+        FieldKind::Hidden => (f.label.clone(), f.value.as_str().to_owned(), true, CustomFieldMode::Plain),
+        FieldKind::Text => (f.label.clone(), f.value.as_str().to_owned(), false, CustomFieldMode::Plain),
+    };
+    CustomFieldView { label, value, secret, mode }
 }
 
 /// 类型化展示行（Wave 10：新类型与 Identity 扩展字段的通用行形态）。
@@ -680,7 +724,7 @@ pub(super) fn build(app: &KeyVaultApp, id: &str) -> Option<DetailView> {
             .as_ref()
             .and_then(|v| v.folder_name(item.folder_id.as_deref()))
             .map(str::to_owned)
-            .unwrap_or_else(|| "未分组".to_owned()),
+            .unwrap_or_else(|| tr("未分组").to_owned()),
         account_id: item.account_id.clone(),
         account_label: app
             .vault
@@ -692,20 +736,16 @@ pub(super) fn build(app: &KeyVaultApp, id: &str) -> Option<DetailView> {
         expires_disp: item.expires_at.map(|at| {
             let expired = at <= chrono::Utc::now();
             let disp = if expired {
-                "已过期".to_owned()
+                tr("已过期").to_owned()
             } else {
                 let days = (at.date_naive() - chrono::Utc::now().date_naive()).num_days();
-                format!("{days} 天后到期")
+                if is_en() { if days == 1 { "Expires in 1 day".to_owned() } else { format!("Expires in {days} days") } } else { format!("{days} 天后到期") }
             };
             (disp, expired)
         }),
         notes: item.notes.clone(),
         totp: item.totp.clone(),
-        fields: item
-            .fields
-            .iter()
-            .map(|f| (f.label.clone(), f.value.as_str().to_owned(), f.hidden))
-            .collect(),
+        fields: item.fields.iter().map(|f| build_custom_field(item, f)).collect(),
         reprompt: item.reprompt,
         archived: item.is_archived(),
         password_history: item

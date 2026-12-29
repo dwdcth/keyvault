@@ -93,6 +93,7 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
                 archived_at: None,
                 password_history: Vec::new(),
                 uri_match_modes: Default::default(),
+                custom_icon: None,
             };
             upsert_url(&mut item, &req.url);
             keyvault_core::bitwarden::sync::mark_dirty(vault, &item.id.clone());
@@ -506,6 +507,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         }
     }
 }

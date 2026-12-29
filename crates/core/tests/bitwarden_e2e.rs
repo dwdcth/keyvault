@@ -564,6 +564,7 @@ fn e2e_pbkdf2_sync_decrypt_org_and_writeback() {
     archived_at: None,
     password_history: Vec::new(),
     uri_match_modes: Default::default(),
+    custom_icon: None,
     };
     let created_id = client.create_cipher(&new_item).expect("create");
     {

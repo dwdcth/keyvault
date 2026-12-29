@@ -39,6 +39,8 @@ use crate::win_pipe;
 /// socket 文件权限：仅属主可读写。
 #[cfg(unix)]
 const SOCKET_FILE_MODE: u32 = 0o600;
+/// Flatpak 沙箱应用 ID（与 KeePassXC 官方浏览器桥接路径约定一致）。
+pub const FLATPAK_APP_ID: &str = "org.keepassxc.KeePassXC";
 /// accept 轮询 / 错误退避间隔（Unix：非阻塞轮询 → 优雅退出的最大延迟；
 /// Windows：accept 瞬时错误重试退避，防热循环空转烧 CPU）。
 const ACCEPT_POLL_MS: u64 = 100;
@@ -90,8 +92,74 @@ impl ServerHandle {
     }
 }
 
+/// 当前进程是否运行在 Flatpak 沙箱内（Unix 检查 `/.flatpak-info` 或 `FLATPAK_ID`）。
+pub fn is_running_in_flatpak() -> bool {
+    #[cfg(unix)]
+    {
+        Path::new("/.flatpak-info").exists()
+            || std::env::var_os("FLATPAK_ID").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Flatpak 沙箱浏览器桥接 socket 路径：
+/// `$XDG_RUNTIME_DIR/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer`。
+pub fn flatpak_socket_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        flatpak_socket_path_in(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn flatpak_socket_path_in(xdg_runtime_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let dir = xdg_runtime_dir.filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(dir).join("app").join(FLATPAK_APP_ID).join(SOCKET_NAME))
+}
+
+#[cfg(not(windows))]
+fn standard_socket_path_in(xdg_runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join(SOCKET_NAME);
+    }
+    PathBuf::from("/tmp").join(SOCKET_NAME)
+}
+
+/// 浏览器桥接 socket 候选路径列表（标准路径优先，若 Flatpak 路径存在且不同则追加）。
+pub fn socket_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        vec![default_socket_path()]
+    }
+    #[cfg(not(windows))]
+    {
+        socket_candidates_for(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+    }
+}
+
+#[cfg(not(windows))]
+fn socket_candidates_for(xdg_runtime_dir: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let standard = standard_socket_path_in(xdg_runtime_dir);
+    let mut list = vec![standard.clone()];
+    #[cfg(unix)]
+    if let Some(fp) = flatpak_socket_path_in(xdg_runtime_dir)
+        && fp != standard
+    {
+        list.push(fp);
+    }
+    list
+}
+
 /// 默认 socket 路径（[`start_server`] 的默认监听目标）：
-/// - Unix：`$XDG_RUNTIME_DIR/<SOCKET_NAME>`，未设置（或为空）时回退
+/// - Unix：Flatpak 沙箱内优先 `$XDG_RUNTIME_DIR/app/<FLATPAK_APP_ID>/<SOCKET_NAME>`；
+///   否则 `$XDG_RUNTIME_DIR/<SOCKET_NAME>`，未设置（或为空）时回退
 ///   `/tmp/<SOCKET_NAME>`（与 KeePassXC 官方路径约定一致）；
 /// - Windows：命名管道 `\\.\pipe\<SOCKET_NAME>_<USERNAME>`
 ///   （KeePassXC 官方 Windows 约定，官方扩展零改动直连；用户名清洗见
@@ -103,6 +171,11 @@ pub fn default_socket_path() -> PathBuf {
     }
     #[cfg(not(windows))]
     {
+        if is_running_in_flatpak()
+            && let Some(fp) = flatpak_socket_path()
+        {
+            return fp;
+        }
         if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
             && !dir.is_empty()
         {
@@ -144,6 +217,12 @@ pub fn start_server<H: SessionHandler + 'static>(
         let socket_path = socket_path
             .map(Path::to_path_buf)
             .unwrap_or_else(default_socket_path);
+        if is_running_in_flatpak()
+            && let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
         // 若 socket 已存在且可连接，说明已有存活的 KeyVault / KeePassXC 实例在监听，
         // 拒绝覆写以免静默抢占并打断对端；仅在陈旧遗留文件（连接失败）时清理。
         if socket_path.exists() {
@@ -545,5 +624,30 @@ mod tests {
         write_frame(&mut client, &frame).unwrap();
         assert!(read_frame(&mut client).unwrap().contains("success"));
         h1.stop();
+    }
+
+    #[test]
+    fn flatpak_socket_path_and_candidates_shape() {
+        let rt = std::ffi::OsStr::new("/run/user/1000");
+        let fp = flatpak_socket_path_in(Some(rt)).expect("flatpak path");
+        assert_eq!(
+            fp,
+            PathBuf::from("/run/user/1000/app")
+                .join(FLATPAK_APP_ID)
+                .join(SOCKET_NAME)
+        );
+        assert!(flatpak_socket_path_in(None).is_none());
+        assert!(flatpak_socket_path_in(Some(std::ffi::OsStr::new(""))).is_none());
+
+        let cands = socket_candidates_for(Some(rt));
+        assert_eq!(
+            cands,
+            vec![PathBuf::from("/run/user/1000").join(SOCKET_NAME), fp]
+        );
+        assert_eq!(
+            socket_candidates_for(None),
+            vec![PathBuf::from("/tmp").join(SOCKET_NAME)]
+        );
+        assert!(!socket_candidates().is_empty());
     }
 }

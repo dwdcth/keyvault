@@ -1,8 +1,10 @@
 //! 搜索与过滤：多维度条目过滤 + 关键词相关性排序。
 //!
 //! 过滤维度（AND 组合）：回收站可见性 / 类型 / 收藏 / 文件夹 / 标签 / 账户。
-//! 关键词 `query` 按空白拆词（AND 语义），按 name 前缀 > name 包含 >
-//! username 前缀 / 包含 > 其他字段（URL/标签/备注）做相关性排序，同分保持原顺序。
+//! 关键词 `query` 按空白拆词（AND 语义），经 BM25 加权多字段打分排序
+//! （`name`/`username` 精确与前缀加权；未直接命中时仅对 ≥3 字符词回退
+//! `name`/`username` 紧凑子序列模糊匹配），同分保持原相对顺序；另提供
+//! UTF-8 字符边界安全的 [`match_spans`] 供界面高亮。
 //!
 //! Wave 4 高级语法：`query` 先经 [`crate::search_query::parse`] 解析——
 //! `user:` / `site:` / `tag:` / `type:` / `has:totp` / `is:trash` 等限定词
@@ -147,18 +149,217 @@ fn filter_items_ctx<'a>(
         .map(|k| k.to_lowercase())
         .collect();
 
-    let mut ranked: Vec<(&VaultItem, u8)> = limited
-        .into_iter()
-        .filter_map(|item| rank_item(item, &words).map(|rank| (item, rank)))
+    let mut ranked: Vec<(&VaultItem, usize, f64)> = score_items(&limited, &words);
+    // 直接命中（fuzzy_words == 0）恒排在模糊命中之前；同档位按 BM25 分降序，稳定保留原序。
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
+    ranked.into_iter().map(|(item, _, _)| item).collect()
+}
+
+/// BM25 常量与字段权重（`name` 5.0 / `username` 3.5 / `urls`/`tags`/`email` 2.5 /
+/// `fields` 2.0 / `attachments` 1.5 / `notes` 1.0）。
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+const FIELD_COUNT: usize = 8;
+const FIELD_WEIGHTS: [f64; FIELD_COUNT] = [5.0, 3.5, 2.5, 2.5, 2.5, 2.0, 1.5, 1.0];
+
+/// 单个条目的小写字段文本快照（顺序与 [`FIELD_WEIGHTS`] 一一对应）。
+struct ItemFields {
+    texts: [String; FIELD_COUNT],
+    lens: [usize; FIELD_COUNT],
+}
+
+impl ItemFields {
+    fn from_item(item: &VaultItem) -> Self {
+        let email = match &item.kind {
+            crate::model::ItemKind::Identity(d) => d.email.as_str(),
+            _ => "",
+        };
+        let fields = item
+            .fields
+            .iter()
+            .flat_map(|f| [f.label.as_str(), f.value.as_str()])
+            .collect::<Vec<_>>()
+            .join(" ");
+        let attachments = item.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(" ");
+        let texts = [
+            item.name.to_lowercase(),
+            item.username.to_lowercase(),
+            item.urls.join(" ").to_lowercase(),
+            item.tags.join(" ").to_lowercase(),
+            email.to_lowercase(),
+            fields.to_lowercase(),
+            attachments.to_lowercase(),
+            item.notes.to_lowercase(),
+        ];
+        let lens = std::array::from_fn(|i| token_count(&texts[i]));
+        Self { texts, lens }
+    }
+}
+
+/// 按非字母数字分隔统计词数（CJK 连续段计 1 词，避免字节差干扰同长度条目）。
+fn token_count(lower: &str) -> usize {
+    lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).count()
+}
+
+/// 统计 `word` 在小写字段中的词频：完整 token 计 1.0，其余子串命中计 0.7。
+fn field_tf(lower: &str, word: &str) -> f64 {
+    if word.is_empty() || !lower.contains(word) {
+        return 0.0;
+    }
+    let occ = lower.match_indices(word).count();
+    let exact = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| *tok == word)
+        .count();
+    exact as f64 + occ.saturating_sub(exact) as f64 * 0.7
+}
+
+/// BM25 加权多字段打分 + `name`/`username` 精确/前缀加权 + 紧凑子序列模糊回退。
+fn score_items<'a>(items: &[&'a VaultItem], words: &[String]) -> Vec<(&'a VaultItem, usize, f64)> {
+    let n = items.len() as f64;
+    let docs: Vec<ItemFields> = items.iter().map(|it| ItemFields::from_item(it)).collect();
+    let avgdl: [f64; FIELD_COUNT] = std::array::from_fn(|f| {
+        let (sum, cnt) = docs.iter().fold((0usize, 0usize), |(s, c), d| {
+            if d.lens[f] > 0 { (s + d.lens[f], c + 1) } else { (s, c) }
+        });
+        if cnt == 0 { 1.0 } else { (sum as f64 / cnt as f64).max(1.0) }
+    });
+    let idfs: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let df = docs.iter().filter(|d| d.texts.iter().any(|t| t.contains(w.as_str()))).count() as f64;
+            ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+        })
         .collect();
-    // 档位（u8）升序 = 相关性降序；sort_by_key 是稳定排序
-    ranked.sort_by_key(|&(_, rank)| rank);
-    ranked.into_iter().map(|(item, _)| item).collect()
+
+    let mut out = Vec::new();
+    for (&item, doc) in items.iter().zip(&docs) {
+        let (mut fuzzy_words, mut total, mut matched_all) = (0usize, 0.0_f64, true);
+        for (word, &idf) in words.iter().zip(&idfs) {
+            let mut bm25 = 0.0_f64;
+            for f in 0..FIELD_COUNT {
+                let tf = field_tf(&doc.texts[f], word);
+                if tf > 0.0 {
+                    let dl = doc.lens[f].max(1) as f64;
+                    let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl[f]);
+                    bm25 += FIELD_WEIGHTS[f] * idf * (tf * (BM25_K1 + 1.0) / denom);
+                }
+            }
+            if bm25 > 0.0 {
+                let bonus = if doc.texts[0] == *word {
+                    100.0
+                } else if doc.texts[0].starts_with(word.as_str()) {
+                    60.0
+                } else if doc.texts[0].contains(word.as_str()) {
+                    30.0
+                } else if doc.texts[1].starts_with(word.as_str()) {
+                    20.0
+                } else if doc.texts[1].contains(word.as_str()) {
+                    10.0
+                } else {
+                    1.0
+                };
+                total += bonus + bm25;
+            } else if word.chars().count() >= 3 {
+                let fz = fuzzy_subsequence_score(&doc.texts[0], word)
+                    .into_iter()
+                    .chain(fuzzy_subsequence_score(&doc.texts[1], word).map(|s| s * 0.9))
+                    .fold(0.0_f64, f64::max);
+                if fz > 0.0 {
+                    fuzzy_words += 1;
+                    total += fz;
+                } else {
+                    matched_all = false;
+                    break;
+                }
+            } else {
+                matched_all = false;
+                break;
+            }
+        }
+        if matched_all {
+            out.push((item, fuzzy_words, total));
+        }
+    }
+    out
+}
+
+/// 紧凑大小写不敏感子序列模糊匹配（返回 `[0.05, 0.95]`，跨度过大视为误报返回 `None`）。
+fn fuzzy_subsequence_score(haystack_lower: &str, needle_lower: &str) -> Option<f64> {
+    let mut need = needle_lower.chars();
+    let mut target = need.next()?;
+    let (mut first, mut n, mut boundary, mut prev_alnum) = (None, 0usize, 0usize, false);
+    for (idx, ch) in haystack_lower.chars().enumerate() {
+        let alnum = ch.is_alphanumeric();
+        if ch == target {
+            first.get_or_insert(idx);
+            n += 1;
+            if idx == 0 || !prev_alnum { boundary += 1; }
+            match need.next() {
+                Some(next) => target = next,
+                None => {
+                    let hay_len = idx + 1;
+                    let span = idx - first.unwrap_or(idx) + 1;
+                    if span > n * 2 + 2 { return None; }
+                    let density = n as f64 / span as f64;
+                    let bound = boundary as f64 / n as f64;
+                    let prefix = if first == Some(0) { 0.2 } else { 0.0 };
+                    let rest = haystack_lower.chars().skip(hay_len).count();
+                    let len_ratio = n as f64 / (hay_len + rest) as f64;
+                    return Some((0.45 * density + 0.25 * bound + prefix + 0.05 * len_ratio).clamp(0.05, 0.95));
+                }
+            }
+        }
+        prev_alnum = alnum;
+    }
+    None
+}
+
+/// 计算 `terms` 在 `text` 中所有大小写不敏感命中的**原始 UTF-8 字节区间**
+/// （按字符映射，兼容 CJK 与 `İ`/`ß`/`ẞ` 等多字符大小写折叠，排序并合并重叠/相邻区间）。
+pub fn match_spans(text: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
+    if text.is_empty() || terms.iter().all(String::is_empty) {
+        return Vec::new();
+    }
+    let mut folded = Vec::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len());
+    for (byte_start, ch) in text.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            folded.push(lc);
+            map.push((byte_start, byte_end));
+        }
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for term in terms {
+        let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() || needle.len() > folded.len() {
+            continue;
+        }
+        for i in 0..=folded.len() - needle.len() {
+            if folded[i..i + needle.len()] == needle[..] {
+                ranges.push(map[i].0..map[i + needle.len() - 1].1);
+            }
+        }
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
 }
 
 /// 单个关键词在条目各字段的命中档位（0 最相关；`None` = 未命中）：
 /// name 前缀(0) > name 包含(1) > username 前缀/包含(2/3) >
 /// URL/标签/备注/自定义字段/附件名/Identity 邮箱(4)。
+#[cfg(test)]
 fn word_rank(item: &VaultItem, word: &str) -> Option<u8> {
     let name = item.name.to_lowercase();
     if name.starts_with(word) {
@@ -200,16 +401,6 @@ fn word_rank(item: &VaultItem, word: &str) -> Option<u8> {
     }
 }
 
-/// 条目对整组关键词的综合档位：所有词都命中才返回（AND），
-/// 档位取各词中最差（最大）的一个。
-fn rank_item(item: &VaultItem, words: &[String]) -> Option<u8> {
-    let mut worst = 0;
-    for word in words {
-        worst = worst.max(word_rank(item, word)?);
-    }
-    Some(worst)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +434,7 @@ mod tests {
         archived_at: None,
         password_history: Vec::new(),
         uri_match_modes: Default::default(),
+        custom_icon: None,
         }
     }
 
@@ -264,93 +456,21 @@ mod tests {
         assert!(matches(&item, &SearchFilter::default()));
 
         // 类型
-        assert!(matches(
-            &item,
-            &SearchFilter {
-                kind: Some(ItemKindTag::Login),
-                ..Default::default()
-            }
-        ));
-        assert!(matches(
-            &item,
-            &SearchFilter {
-                kind: Some(ItemKindTag::All),
-                ..Default::default()
-            }
-        ));
-        assert!(!matches(
-            &item,
-            &SearchFilter {
-                kind: Some(ItemKindTag::Note),
-                ..Default::default()
-            }
-        ));
+        assert!(matches(&item, &SearchFilter { kind: Some(ItemKindTag::Login), ..Default::default() }));
+        assert!(matches(&item, &SearchFilter { kind: Some(ItemKindTag::All), ..Default::default() }));
+        assert!(!matches(&item, &SearchFilter { kind: Some(ItemKindTag::Note), ..Default::default() }));
 
         // 收藏 / 文件夹 / 标签 / 账户
-        assert!(matches(
-            &item,
-            &SearchFilter {
-                favorites_only: true,
-                ..Default::default()
-            }
-        ));
-        assert!(!matches(
-            &entry("a-2", "X"),
-            &SearchFilter {
-                favorites_only: true,
-                ..Default::default()
-            }
-        ));
-        assert!(matches(
-            &item,
-            &SearchFilter {
-                folder: Some("folder-1".into()),
-                ..Default::default()
-            }
-        ));
-        assert!(!matches(
-            &item,
-            &SearchFilter {
-                folder: Some("other".into()),
-                ..Default::default()
-            }
-        ));
+        assert!(matches(&item, &SearchFilter { favorites_only: true, ..Default::default() }));
+        assert!(!matches(&entry("a-2", "X"), &SearchFilter { favorites_only: true, ..Default::default() }));
+        assert!(matches(&item, &SearchFilter { folder: Some("folder-1".into()), ..Default::default() }));
+        assert!(!matches(&item, &SearchFilter { folder: Some("other".into()), ..Default::default() }));
         // 无文件夹的条目不匹配任何文件夹过滤
-        assert!(!matches(
-            &entry("a-3", "X"),
-            &SearchFilter {
-                folder: Some("folder-1".into()),
-                ..Default::default()
-            }
-        ));
-        assert!(matches(
-            &item,
-            &SearchFilter {
-                tag: Some("dev".into()),
-                ..Default::default()
-            }
-        ));
-        assert!(!matches(
-            &item,
-            &SearchFilter {
-                tag: Some("ops".into()),
-                ..Default::default()
-            }
-        ));
-        assert!(matches(
-            &item,
-            &SearchFilter {
-                account: Some("acc-1".into()),
-                ..Default::default()
-            }
-        ));
-        assert!(!matches(
-            &item,
-            &SearchFilter {
-                account: Some("acc-2".into()),
-                ..Default::default()
-            }
-        ));
+        assert!(!matches(&entry("a-3", "X"), &SearchFilter { folder: Some("folder-1".into()), ..Default::default() }));
+        assert!(matches(&item, &SearchFilter { tag: Some("dev".into()), ..Default::default() }));
+        assert!(!matches(&item, &SearchFilter { tag: Some("ops".into()), ..Default::default() }));
+        assert!(matches(&item, &SearchFilter { account: Some("acc-1".into()), ..Default::default() }));
+        assert!(!matches(&item, &SearchFilter { account: Some("acc-2".into()), ..Default::default() }));
     }
 
     #[test]
@@ -362,42 +482,23 @@ mod tests {
         let normal = SearchFilter::default();
         assert!(!matches(&trash, &normal), "非回收站视图应排除已删条目");
         assert!(matches(&alive, &normal), "存活条目不受影响");
-        let with_trash = SearchFilter {
-            show_trash: true,
-            ..Default::default()
-        };
+        let with_trash = SearchFilter { show_trash: true, ..Default::default() };
         assert!(matches(&trash, &with_trash), "show_trash 时回收站条目参与匹配");
         assert!(matches(&alive, &with_trash), "存活条目仍参与匹配");
     }
 
     #[test]
     fn filter_items_empty_query_keeps_original_order() {
-        let mut items = vec![
-            entry("e-1", "甲条目"),
-            entry("e-2", "乙条目"),
-            entry("e-3", "丙条目"),
-        ];
+        let mut items = vec![entry("e-1", "甲条目"), entry("e-2", "乙条目"), entry("e-3", "丙条目")];
         items[2].favorite = true;
 
         // 无过滤：全部按原顺序
-        assert_eq!(
-            result_ids(&filter_items(&items, &SearchFilter::default())),
-            ["e-1", "e-2", "e-3"]
-        );
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter::default())), ["e-1", "e-2", "e-3"]);
         // 纯空白关键词等同无关键词
-        let blank = SearchFilter {
-            query: "   ".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            result_ids(&filter_items(&items, &blank)),
-            ["e-1", "e-2", "e-3"]
-        );
+        let blank = SearchFilter { query: "   ".into(), ..Default::default() };
+        assert_eq!(result_ids(&filter_items(&items, &blank)), ["e-1", "e-2", "e-3"]);
         // 过滤条件生效时同样保持原顺序
-        let fav_only = SearchFilter {
-            favorites_only: true,
-            ..Default::default()
-        };
+        let fav_only = SearchFilter { favorites_only: true, ..Default::default() };
         assert_eq!(result_ids(&filter_items(&items, &fav_only)), ["e-3"]);
     }
 
@@ -434,7 +535,8 @@ mod tests {
             ..Default::default()
         };
         let results = filter_items(&items, &filter);
-        assert_eq!(result_ids(&results), ["r0", "r1", "r2", "r3", "r5", "r6", "r4"]);
+        // BM25 加权：name 精确 > name 包含 > username 前缀 > username 包含 > tag/url(2.5) > note(1.0)。
+        assert_eq!(result_ids(&results), ["r0", "r1", "r2", "r3", "r5", "r4", "r6"]);
     }
 
     #[test]
@@ -442,23 +544,14 @@ mod tests {
         let both = entry("m-1", "GitHub"); // "git" 命中 name 前缀，"hub" 命中 name 包含
         let git_only = entry("m-2", "GitLab"); // 只含 "git"
         let hub_only = entry("m-3", "Hub 键盘"); // 只含 "hub"
-
-        let filter = SearchFilter {
-            query: "git hub".into(),
-            ..Default::default()
-        };
-        let items = [git_only, both, hub_only];
-        let results = filter_items(&items, &filter);
-        assert_eq!(result_ids(&results), ["m-1"], "每个词都必须命中（AND 语义）");
+        let filter = SearchFilter { query: "git hub".into(), ..Default::default() };
+        assert_eq!(result_ids(&filter_items(&[git_only, both, hub_only], &filter)), ["m-1"], "每个词都必须命中（AND 语义）");
     }
 
     #[test]
     fn filter_items_query_is_case_insensitive() {
         let item = entry("q-1", "github mirror");
-        let filter = SearchFilter {
-            query: "GITHUB".into(),
-            ..Default::default()
-        };
+        let filter = SearchFilter { query: "GITHUB".into(), ..Default::default() };
         assert_eq!(result_ids(&filter_items(&[item], &filter)), ["q-1"]);
     }
 
@@ -467,14 +560,8 @@ mod tests {
         let login = entry("k-1", "GitHub");
         let mut note = entry("k-2", "GitHub 笔记");
         note.kind = ItemKind::Note;
-        let filter = SearchFilter {
-            query: "git".into(),
-            kind: Some(ItemKindTag::Note),
-            ..Default::default()
-        };
-        let items = [login, note];
-        let results = filter_items(&items, &filter);
-        assert_eq!(result_ids(&results), ["k-2"], "类型过滤与关键词同时生效");
+        let filter = SearchFilter { query: "git".into(), kind: Some(ItemKindTag::Note), ..Default::default() };
+        assert_eq!(result_ids(&filter_items(&[login, note], &filter)), ["k-2"], "类型过滤与关键词同时生效");
     }
 
     #[test]
@@ -484,25 +571,14 @@ mod tests {
         let alive = entry("d-2", "GitHub 生产");
 
         let items = vec![trash.clone(), alive.clone()];
-        let filter = SearchFilter {
-            query: "GitHub".into(),
-            ..Default::default()
-        };
+        let filter = SearchFilter { query: "GitHub".into(), ..Default::default() };
         // 非回收站视图：只搜存活条目
         assert_eq!(result_ids(&filter_items(&items, &filter)), ["d-2"]);
         // 回收站视图：已删条目也参与（同档位保持原顺序）
-        let with_trash = SearchFilter {
-            query: "GitHub".into(),
-            show_trash: true,
-            ..Default::default()
-        };
+        let with_trash = SearchFilter { query: "GitHub".into(), show_trash: true, ..Default::default() };
         assert_eq!(result_ids(&filter_items(&items, &with_trash)), ["d-1", "d-2"]);
         // 即使 show_trash == false，显式 is:trash 也应匹配已删条目（不含存活条目）。
-        let query_trash = SearchFilter {
-            query: "is:trash GitHub".into(),
-            show_trash: false,
-            ..Default::default()
-        };
+        let query_trash = SearchFilter { query: "is:trash GitHub".into(), show_trash: false, ..Default::default() };
         assert_eq!(result_ids(&filter_items(&items, &query_trash)), ["d-1"]);
     }
 
@@ -592,22 +668,59 @@ mod tests {
         // 空查询：默认排除归档。
         assert_eq!(result_ids(&filter_items(&items, &SearchFilter::default())), ["ar-1"]);
         // 关键词查询：同样排除。
-        let q = SearchFilter {
-            query: "条目".into(),
-            ..Default::default()
-        };
-        assert_eq!(result_ids(&filter_items(&items, &q)), ["ar-1"]);
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter { query: "条目".into(), ..Default::default() })), ["ar-1"]);
         // is:archived：只看归档（含关键词排序路径）。
-        let qa = SearchFilter {
-            query: "is:archived".into(),
-            ..Default::default()
-        };
-        assert_eq!(result_ids(&filter_items(&items, &qa)), ["ar-2"]);
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter { query: "is:archived".into(), ..Default::default() })), ["ar-2"]);
         // -is:archived：显式排除（与缺省一致）。
-        let qn = SearchFilter {
-            query: "-is:archived 条目".into(),
-            ..Default::default()
-        };
-        assert_eq!(result_ids(&filter_items(&items, &qn)), ["ar-1"]);
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter { query: "-is:archived 条目".into(), ..Default::default() })), ["ar-1"]);
+    }
+
+    #[test]
+    fn bm25_fuzzy_fallback_and_direct_priority() {
+        let exact = entry("f-exact", "GitHub");
+        let fuzzy = entry("f-fuzzy", "GitHub Portal");
+        let mut user_fz = entry("f-user", "Portal");
+        user_fz.username = "mygithub".into();
+        let miss = entry("f-miss", "Example");
+        let items = [miss, user_fz, fuzzy, exact];
+
+        // "gthb" 无直接子串命中，回退紧凑子序列模糊匹配；Example 不含对应子序列。
+        let fz_q = SearchFilter { query: "gthb".into(), ..Default::default() };
+        assert_eq!(result_ids(&filter_items(&items, &fz_q)), ["f-exact", "f-fuzzy", "f-user"]);
+        // "xyz" 不误报 Example；<3 字符词不启用模糊回退。
+        assert!(filter_items(&items, &SearchFilter { query: "xyz".into(), ..Default::default() }).is_empty());
+        assert!(filter_items(&items, &SearchFilter { query: "gh".into(), ..Default::default() }).is_empty());
+        // 多词场景：直接命中恒排在含模糊词条目之前。
+        let mut direct_note = entry("f-note", "Other");
+        direct_note.notes = "alpha gthb".into();
+        let combo = [entry("f-fz2", "Alpha GitHub"), direct_note];
+        let q = SearchFilter { query: "alpha gthb".into(), ..Default::default() };
+        assert_eq!(result_ids(&filter_items(&combo, &q)), ["f-note", "f-fz2"]);
+    }
+
+    #[test]
+    fn match_spans_handles_ascii_cjk_overlap_and_unicode() {
+        let terms = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(match_spans("", &terms(&["a"])).is_empty());
+        assert!(match_spans("GitHub", &[]).is_empty());
+        assert!(match_spans("GitHub", &terms(&[""])).is_empty());
+
+        let s = match_spans("GitHub", &terms(&["git", "HUB"]));
+        assert_eq!(s.as_slice(), std::slice::from_ref(&(0..6))); // 相邻合并
+        assert_eq!(match_spans("abcdef", &terms(&["abc", "bcd"])).as_slice(), std::slice::from_ref(&(0..4))); // 重叠合并
+
+        let cjk = "我的体检报告.pdf";
+        let spans = match_spans(cjk, &terms(&["报告", "PDF"]));
+        assert_eq!(spans.iter().map(|r| &cjk[r.clone()]).collect::<Vec<_>>(), ["报告", "pdf"]);
+
+        // 多字符大小写折叠：土耳其 İ（2 字节 → i + U+0307）与德语 ẞ/ß 不 panic 且落于字符边界。
+        let tr = "İstanbul İ";
+        for r in match_spans(tr, &terms(&["i"])) {
+            assert!(tr.is_char_boundary(r.start) && tr.is_char_boundary(r.end));
+            assert_eq!(&tr[r], "İ");
+        }
+        let de = "Straße ẞ";
+        let de_spans = match_spans(de, &terms(&["ß"]));
+        assert_eq!(de_spans.iter().map(|r| &de[r.clone()]).collect::<Vec<_>>(), ["ß", "ẞ"]);
     }
 }

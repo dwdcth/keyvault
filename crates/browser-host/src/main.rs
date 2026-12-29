@@ -244,7 +244,7 @@ fn cmd_status() -> Result<(), String> {
     let home = current_home_dir()?;
     let exe = current_exe_str()?;
     let prefs = launch::load_browser_prefs();
-    let socket_path = launch::effective_socket_path(&prefs);
+    let socket_path = resolve_status_socket(&prefs);
     // 探测连接（建立后立即关闭，不发送任何数据）。
     #[cfg(unix)]
     let listening = UnixStream::connect(&socket_path).is_ok();
@@ -341,13 +341,63 @@ fn run_proxy() -> ExitCode {
 }
 
 #[cfg(unix)]
+fn pick_unix_socket(
+    primary: PathBuf,
+    flatpak: Option<PathBuf>,
+    allow_fallback: bool,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> PathBuf {
+    if allow_fallback
+        && !exists(&primary)
+        && let Some(fp) = flatpak
+        && fp != primary
+        && exists(&fp)
+    {
+        return fp;
+    }
+    primary
+}
+
+fn resolve_status_socket(prefs: &launch::BrowserPrefs) -> PathBuf {
+    let primary = launch::effective_socket_path(prefs);
+    #[cfg(unix)]
+    {
+        pick_unix_socket(
+            primary,
+            keyvault_browser_bridge::server::flatpak_socket_path(),
+            prefs.socket_path.is_none(),
+            |p| p.exists(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        primary
+    }
+}
+
+#[cfg(unix)]
+fn connect_unix_with_fallback(
+    primary: &std::path::Path,
+    allow_fallback: bool,
+) -> io::Result<UnixStream> {
+    let target = pick_unix_socket(
+        primary.to_path_buf(),
+        keyvault_browser_bridge::server::flatpak_socket_path(),
+        allow_fallback,
+        |p| p.exists(),
+    );
+    UnixStream::connect(&target)
+}
+
+#[cfg(unix)]
 fn run_proxy() -> ExitCode {
     let prefs = launch::load_browser_prefs();
     let socket_path = launch::effective_socket_path(&prefs);
+    let allow_fallback = prefs.socket_path.is_none();
     let mut stream = match launch::connect_or_launch(
         &socket_path,
         &prefs,
-        || UnixStream::connect(&socket_path),
+        || connect_unix_with_fallback(&socket_path, allow_fallback),
         log_err,
     ) {
         Ok(stream) => stream,
@@ -689,5 +739,24 @@ mod tests {
             let again = uninstall_manifest(kind, home_dir).expect("重复卸载失败");
             assert!(!again, "重复卸载应返回 false");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pick_unix_socket_falls_back_to_flatpak_when_primary_missing() {
+        let primary = PathBuf::from("/run/user/1000/org.keepassxc.KeePassXC.BrowserServer");
+        let fp = PathBuf::from("/run/user/1000/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer");
+        assert_eq!(
+            pick_unix_socket(primary.clone(), Some(fp.clone()), true, |p| p == fp.as_path()),
+            fp
+        );
+        assert_eq!(
+            pick_unix_socket(primary.clone(), Some(fp.clone()), true, |_| true),
+            primary
+        );
+        assert_eq!(
+            pick_unix_socket(primary.clone(), Some(fp.clone()), false, |p| p == fp.as_path()),
+            primary
+        );
     }
 }

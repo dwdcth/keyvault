@@ -23,6 +23,7 @@ fn minimal_vault() -> Vault {
         sends: Vec::new(),
         sync_state: Default::default(),
         passkeys: Vec::new(),
+        gen_history: Vec::new(),
     }
 }
 

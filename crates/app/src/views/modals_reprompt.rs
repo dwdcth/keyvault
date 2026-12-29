@@ -16,6 +16,7 @@ use cpui::{IconName, Ui};
 use keyvault_core::crypto::MasterKey;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 
 /// 验证弹窗 dialog key（全局命名空间，详情行经 `ui.open_dialog` 触发）。
 const DIALOG: &str = "reprompt_verify";
@@ -207,22 +208,23 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         }
         return;
     };
-    ui.dialog(DIALOG).title("验证主密码").children(|ui| {
+    ui.dialog(DIALOG).title(tr("验证主密码")).children(|ui| {
         let gate_item = GATE.with(|g| g.borrow().item_id.clone());
         let item_name = app
             .item(Some(gate_item.as_str()))
             .map(|i| i.name.clone())
             .unwrap_or_default();
-        ui.text(format!(
-            "「{item_name}」开启了主密码重验：查看 / 复制敏感信息前需再次验证主密码。"
-        ))
-        .text_sm()
-        .muted();
+        let prompt_msg = if is_en() {
+            format!("\"{item_name}\" requires master password verification before viewing or copying sensitive info.")
+        } else {
+            format!("「{item_name}」开启了主密码重验：查看 / 复制敏感信息前需再次验证主密码。")
+        };
+        ui.text(prompt_msg).text_sm().muted();
         let mut pw: String = ui.local("reprompt_pw", String::new);
         let mut err: Option<String> = ui.local("reprompt_err", || None);
         let mut submitted = false;
         let mut pw_edited = false;
-        super::modals::field(ui, "主密码", |ui| {
+        super::modals::field(ui, tr("主密码"), |ui| {
             let resp = ui
                 .text_input(&mut pw)
                 .password()
@@ -239,9 +241,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut cancel = false;
         let mut confirm = false;
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            cancel = ui.button("取消").outline().small().clicked();
+            cancel = ui.button(tr("取消")).outline().small().clicked();
             confirm = ui
-                .button("验证")
+                .button(tr("验证"))
                 .primary()
                 .small()
                 .icon(IconName::ShieldCheck)
@@ -270,7 +272,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 err = None;
                 ui.close_dialog(DIALOG);
             } else {
-                err = Some("主密码不正确，请重试。".to_owned());
+                err = Some(tr("主密码不正确，请重试。").to_owned());
             }
         } else if pw_edited && err.is_some() {
             // 输入变化时清除旧错误提示。
@@ -282,6 +284,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.local_mut("reprompt_pw", String::new, |s| *s = pw);
         ui.local_mut("reprompt_err", || None::<String>, |s| *s = err);
     });
+}
+
+/// 读取指定历史密码下标（正向存储序；供 `CopyHistory` 重放与单测复用）。
+pub(crate) fn history_password_at(app: &KeyVaultApp, item_id: &str, idx: usize) -> Option<String> {
+    app.item(Some(item_id))
+        .and_then(|i| i.password_history.get(idx))
+        .map(|e| e.password.as_str().to_owned())
 }
 
 /// 仅清 pending（保留验证宽限）。
@@ -298,7 +307,7 @@ fn execute(app: &mut KeyVaultApp, item_id: &str, action: &PendingSecret) {
                 .item(Some(item_id))
                 .map(|i| i.password.as_str().to_owned());
             if let Some(pw) = pw {
-                app.copy_secret(&pw, "密码");
+                app.copy_secret(&pw, tr("密码"));
             }
         }
         PendingSecret::CopyTotp => {
@@ -309,16 +318,12 @@ fn execute(app: &mut KeyVaultApp, item_id: &str, action: &PendingSecret) {
                 })
             });
             if let Some(code) = code {
-                app.copy_secret(&code, "动态验证码");
+                app.copy_secret(&code, tr("动态验证码"));
             }
         }
         PendingSecret::CopyHistory(idx) => {
-            let pw = app
-                .item(Some(item_id))
-                .and_then(|i| i.password_history.get(*idx))
-                .map(|e| e.password.as_str().to_owned());
-            if let Some(pw) = pw {
-                app.copy_secret(&pw, "历史密码");
+            if let Some(pw) = history_password_at(app, item_id, *idx) {
+                app.copy_secret(&pw, tr("历史密码"));
             }
         }
         PendingSecret::RevealRow(label) => toggle_row_reveal(item_id, label),

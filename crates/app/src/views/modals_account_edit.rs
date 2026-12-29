@@ -15,6 +15,7 @@ use cpui::{Color, FileDialog, IconName, Style, Ui};
 use keyvault_core::model::{Account, AccountKind};
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::ACCENT_PRESETS;
 use crate::views::modals::field;
 
@@ -113,14 +114,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let Some(draft) = slot.as_mut() else {
             return;
         };
-        ui.dialog(DIALOG_ID).title("修改账户").children(|ui| {
+        ui.dialog(DIALOG_ID).title(tr("修改账户")).children(|ui| {
             let mut submitted = false;
             let mut kind_invalid = false;
             ui.scroll().w_fill().h(300.0).gap(10).children(|ui| {
-            field(ui, "显示名称", |ui| {
+            field(ui, tr("显示名称"), |ui| {
                 submitted |= ui
                     .text_input(&mut draft.label)
-                    .placeholder("例如：个人保险库 / 工作 Bitwarden")
+                    .placeholder(tr("例如：个人保险库 / 工作 Bitwarden"))
                     .w_fill()
                     .response()
                     .submitted();
@@ -129,7 +130,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 标识色：与设置页强调色色板保持一致交互风格。
             let current_seed = draft.color_seed;
             let mut picked_seed: Option<u32> = None;
-            field(ui, "标识色", |ui| {
+            field(ui, tr("标识色"), |ui| {
                 ui.flow().gap(8).children(|ui| {
                     for preset in ACCENT_PRESETS {
                         ui.key(preset.seed, |ui| {
@@ -166,13 +167,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 按账户类型显示专属字段。
             kind_invalid = match &mut draft.kind {
                 KindDraft::Local => {
-                    ui.text("本地保险库账户：仅可修改显示名称与标识色。")
+                    ui.text(tr("本地保险库账户：仅可修改显示名称与标识色。"))
                         .text_sm()
                         .muted();
                     false
                 }
                 KindDraft::Bitwarden { server_url, email } => {
-                    field(ui, "服务器地址", |ui| {
+                    field(ui, tr("服务器地址"), |ui| {
                         submitted |= ui
                             .text_input(server_url)
                             .placeholder("https://vault.example.net")
@@ -180,7 +181,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             .response()
                             .submitted();
                     });
-                    field(ui, "登录邮箱", |ui| {
+                    field(ui, tr("登录邮箱"), |ui| {
                         submitted |= ui
                             .text_input(email)
                             .placeholder("name@example.com")
@@ -190,16 +191,16 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     });
                     let missing = server_url.trim().is_empty() || email.trim().is_empty();
                     if missing {
-                        ui.alert("服务器地址与登录邮箱均不能为空。").warning();
+                        ui.alert(tr("服务器地址与登录邮箱均不能为空。")).warning();
                     } else {
-                        ui.text("更改服务器地址或邮箱后，下次同步将需要重新登录。")
+                        ui.text(tr("更改服务器地址或邮箱后，下次同步将需要重新登录。"))
                             .text_sm()
                             .muted();
                     }
                     missing
                 }
                 KindDraft::Kdbx { file_path } => {
-                    field(ui, "文件路径", |ui| {
+                    field(ui, tr("文件路径"), |ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             submitted |= ui
                                 .text_input(file_path)
@@ -208,7 +209,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 .response()
                                 .submitted();
                             if ui
-                                .button("浏览…")
+                                .button(tr("浏览…"))
                                 .outline()
                                 .small()
                                 .icon(IconName::FolderOpen)
@@ -218,7 +219,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             }
                         });
                     });
-                    ui.text("仅更新关联的 .kdbx 路径记录，不会自动重导或改动本地条目。")
+                    ui.text(tr("仅更新关联的 .kdbx 路径记录，不会自动重导或改动本地条目。"))
                         .text_sm()
                         .muted();
                     false
@@ -230,9 +231,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let mut cancel = false;
             let mut save = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                cancel = ui.button("取消").outline().small().clicked();
+                cancel = ui.button(tr("取消")).outline().small().clicked();
                 save = ui
-                    .button("保存")
+                    .button(tr("保存"))
                     .primary()
                     .small()
                     .icon(IconName::Check)
@@ -253,7 +254,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if open_kdbx_picker {
         ui.show_file_dialog(
             FILE_DIALOG_ID,
-            FileDialog::open_file().title("选择 KeePass 数据库 (.kdbx)"),
+            FileDialog::open_file().title(tr("选择 KeePass 数据库 (.kdbx)")),
         );
     }
 
@@ -263,21 +264,26 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 match app.save_vault() {
                     Ok(()) => {
                         let detail = if session_cleared {
-                            format!(
-                                "「{label}」已保存（连接信息已变更，已清除记住的密码与自动同步，请重新登录）"
-                            )
+                            if is_en() {
+                                format!("\"{label}\" saved (connection changed; saved password & auto-sync cleared, please sign in again)")
+                            } else {
+                                format!("「{label}」已保存（连接信息已变更，已清除记住的密码与自动同步，请重新登录）")
+                            }
+                        } else if is_en() {
+                            format!("\"{label}\" saved")
                         } else {
                             format!("「{label}」已保存")
                         };
-                        app.toast_ok("账户已更新", detail);
+                        app.toast_ok(tr("账户已更新"), detail);
                         close = true;
                     }
                     Err(err) => {
-                        app.toast_err("保存失败", format!("账户修改未能落盘：{err}"));
+                        let body = if is_en() { format!("Failed to save account changes: {err}") } else { format!("账户修改未能落盘：{err}") };
+                        app.toast_err(tr("保存失败"), body);
                     }
                 }
             }
-            Err(msg) => app.toast_err("无法保存", msg),
+            Err(msg) => app.toast_err(tr("无法保存"), msg),
         }
     }
 
@@ -294,7 +300,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn apply_edit(app: &mut KeyVaultApp, draft: Draft) -> Result<(String, bool), &'static str> {
     let label = draft.label.trim().to_owned();
     if label.is_empty() {
-        return Err("显示名称不能为空");
+        return Err(tr("显示名称不能为空"));
     }
 
     // 先校验类型字段，确保不留半修改状态。
@@ -304,7 +310,7 @@ fn apply_edit(app: &mut KeyVaultApp, draft: Draft) -> Result<(String, bool), &'s
             let server_url = server_url.trim().to_owned();
             let email = email.trim().to_owned();
             if server_url.is_empty() || email.is_empty() {
-                return Err("服务器地址与登录邮箱均不能为空");
+                return Err(tr("服务器地址与登录邮箱均不能为空"));
             }
             AccountKind::Bitwarden { server_url, email }
         }
@@ -313,12 +319,12 @@ fn apply_edit(app: &mut KeyVaultApp, draft: Draft) -> Result<(String, bool), &'s
         },
     };
 
-    let vault = app.vault.as_mut().ok_or("保险库尚未打开")?;
+    let vault = app.vault.as_mut().ok_or(tr("保险库尚未打开"))?;
     let account = vault
         .accounts
         .iter_mut()
         .find(|a| a.id == draft.id)
-        .ok_or("目标账户已不存在")?;
+        .ok_or(tr("目标账户已不存在"))?;
 
     let bw_endpoint_changed = match (&account.kind, &next_kind) {
         (
@@ -431,6 +437,7 @@ mod tests {
                     auto_sync_interval_mins: 15,
                     bidirectional: true,
                     saved_password: Some(keyvault_core::model::SecretString::new("pw")),
+                    bw_refresh_token: None,
                 },
             );
         }

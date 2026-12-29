@@ -8,6 +8,7 @@
 use cpui::{IconName, Ui};
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 
 /// SSH 签名审批弹窗入口（`modals.rs::render_all` 每帧调用）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
@@ -24,18 +25,18 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 先存决策再关弹窗（借用纪律：children 闭包外统一回传）。
     let mut decision: Option<bool> = None;
     ui.dialog("ssh_sign_approval")
-        .title("SSH 签名请求")
+        .title(tr("SSH 签名请求"))
         .children(|ui| {
-            ui.text("一个 SSH 客户端正在请求使用以下密钥进行签名：")
+            ui.text(tr("一个 SSH 客户端正在请求使用以下密钥进行签名："))
                 .text_sm()
                 .muted()
                 .w_fill();
 
             // 指纹 / 注释两行（mono 截断防溢出）。
-            key_row(ui, "指纹", &fingerprint);
-            key_row(ui, "注释", &comment);
+            key_row(ui, tr("指纹"), &fingerprint);
+            key_row(ui, tr("注释"), &comment);
 
-            ui.text("来源：SSH Agent 签名请求（30 秒未决策自动拒绝）")
+            ui.text(tr("来源：SSH Agent 签名请求（30 秒未决策自动拒绝）"))
                 .text_sm()
                 .muted()
                 .w_fill();
@@ -43,21 +44,21 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 底部按钮行：拒绝（danger）/ 允许签名（primary）。
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
                 if ui
-                    .button("拒绝")
+                    .button(tr("拒绝"))
                     .danger()
                     .small()
                     .icon(IconName::Ban)
-                    .tooltip("拒绝本次签名请求")
+                    .tooltip(tr("拒绝本次签名请求"))
                     .clicked()
                 {
                     decision = Some(false);
                 }
                 if ui
-                    .button("允许签名")
+                    .button(tr("允许签名"))
                     .primary()
                     .small()
                     .icon(IconName::ShieldCheck)
-                    .tooltip("允许使用该密钥签名")
+                    .tooltip(tr("允许使用该密钥签名"))
                     .clicked()
                 {
                     decision = Some(true);
@@ -79,8 +80,11 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn resolve(app: &mut KeyVaultApp, allow: bool) {
     if let Some(pending) = app.ssh_agent.pending_sign.take() {
         let _ = pending.reply.send(allow);
-        let title = if allow { "已允许签名" } else { "已拒绝签名" };
-        let body = if allow {
+        let title = tr(if allow { "已允许签名" } else { "已拒绝签名" });
+        let body = if is_en() {
+            if allow { format!("Key {} authorized for this signature", pending.fingerprint) }
+            else { format!("Signature request for key {} denied", pending.fingerprint) }
+        } else if allow {
             format!("密钥 {} 已完成本次签名授权", pending.fingerprint)
         } else {
             format!("密钥 {} 的签名请求已拒绝", pending.fingerprint)

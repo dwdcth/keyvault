@@ -18,7 +18,11 @@ use cpui::{IconName, Style, Tone, Ui};
 use keyvault_core::config::SshAgentMode;
 
 use crate::app::KeyVaultApp;
+use crate::i18n::{is_en, tr};
 use crate::theme::card_style;
+
+#[path = "settings_logs.rs"]
+mod logs;
 
 /// SSH Agent 卡片副标题（Wave 7 平台分支：Unix socket / Windows 命名管道）。
 #[cfg(not(windows))]
@@ -46,6 +50,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     render_ssh_agent(app, ui);
     render_gpg_tools(app, ui);
     crate::views::settings_crypto::render(app, ui);
+    logs::render(app, ui);
 }
 
 /// SSH Agent 卡片：工作模式 / 开关 / （模式分支）监听或推送表单。
@@ -57,7 +62,7 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut sync_now = false;
     ui.container(card).children(|ui| {
         ui.heading("SSH Agent");
-        ui.text(SSH_CHANNEL_DESC).text_sm().muted();
+        ui.text(tr(SSH_CHANNEL_DESC)).text_sm().muted();
 
         // 工作模式选择器：changed 即「停旧 → 持久化 → 起新」
         // （stop/start 按**切换前**的 cfg.mode 分派，先停再改，防串台）。
@@ -66,10 +71,10 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             SshAgentMode::Push => "push".to_owned(),
         };
         let mode_options = [
-            ("listen".to_owned(), "独立监听（支持每次签名弹窗）"),
-            ("push".to_owned(), "推送到系统 OpenSSH Agent（免设 SSH_AUTH_SOCK）"),
+            ("listen".to_owned(), tr("独立监听（支持每次签名弹窗）")),
+            ("push".to_owned(), tr("推送到系统 OpenSSH Agent（免设 SSH_AUTH_SOCK）")),
         ];
-        form_row(ui, "工作模式", |ui| {
+        form_row(ui, tr("工作模式"), |ui| {
             if ui.select(&mut mode_val, &mode_options).w_fill().changed() {
                 let new_mode = if mode_val == "push" {
                     SshAgentMode::Push
@@ -88,11 +93,11 @@ fn render_ssh_agent(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // 启用开关：changed 即启停 + 持久化。
-        form_row(ui, "守护进程", |ui| {
+        form_row(ui, tr("守护进程"), |ui| {
             if ui
                 .switch(
                     &mut app.cfg.ssh_agent.enabled,
-                    if push_mode { "启用密钥推送" } else { "启用 SSH Agent" },
+                    tr(if push_mode { "启用密钥推送" } else { "启用 SSH Agent" }),
                 )
                 .changed()
             {
@@ -137,40 +142,40 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
     } else {
         app.ssh_agent.socket_path.clone()
     };
-    form_row(ui, "监听状态", |ui| {
+    form_row(ui, tr("监听状态"), |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             // Wave 8：错误徽标缩短为固定文案（完整错误经 tooltip 可见），
             // 避免长异常文本撑破徽标 / 挤占同行路径显示。
             match app.ssh_agent.status.as_deref() {
                 Some("监听中") => {
-                    ui.badge("监听中").success();
+                    ui.badge(tr("监听中")).success();
                 }
                 Some(detail) => {
-                    ui.badge("异常")
+                    ui.badge(tr("异常"))
                         .danger()
                         .tooltip(detail);
                 }
                 None => {
-                    ui.badge("未启动").tone(Tone::Neutral);
+                    ui.badge(tr("未启动")).tone(Tone::Neutral);
                 }
             }
             // 已加载密钥数徽章。
-            ui.badge(format!("{} 把密钥", app.ssh_agent.loaded_keys));
+            ui.badge(if is_en() { format!("{} keys", app.ssh_agent.loaded_keys) } else { format!("{} 把密钥", app.ssh_agent.loaded_keys) });
             ui.text(&socket_disp).text_sm().mono().truncate().w_fill();
         });
     });
 
     // Socket 路径编辑 + 应用重启（支持回车提交）。
-    form_row(ui, "Socket 路径", |ui| {
+    form_row(ui, tr("Socket 路径"), |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             let submitted = ui
                 .text_input(&mut app.cfg.ssh_agent.socket_path)
-                .placeholder(SSH_SOCKET_PLACEHOLDER)
+                .placeholder(tr(SSH_SOCKET_PLACEHOLDER))
                 .w_fill()
                 .mono()
                 .response()
                 .submitted();
-            if ui.button("应用并重启监听").outline().small().clicked() || submitted {
+            if ui.button(tr("应用并重启监听")).outline().small().clicked() || submitted {
                 *apply_socket = true;
             }
         });
@@ -179,7 +184,7 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
     // export SSH_AUTH_SOCK 一键复制（Wave 8：改走 platform::copy_text——
     // socket 路径非机密材料，不启动「剪贴板自动清空」倒计时，不打断用户
     // 已复制敏感内容的清空计划）。
-    form_row(ui, "环境变量", |ui| {
+    form_row(ui, tr("环境变量"), |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text(format!("export SSH_AUTH_SOCK={socket_disp}"))
                 .text_sm()
@@ -187,7 +192,7 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
                 .truncate()
                 .w_fill();
             if ui
-                .button("复制 export")
+                .button(tr("复制 export"))
                 .outline()
                 .small()
                 .icon(IconName::Copy)
@@ -195,22 +200,22 @@ fn render_listen_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, apply_socket: &mut
             {
                 if crate::platform::copy_text(&format!("export SSH_AUTH_SOCK={socket_disp}")) {
                     app.toast_ok(
-                        "已复制",
-                        "export 语句已进入剪贴板（不启动自动清空倒计时）",
+                        tr("已复制"),
+                        tr("export 语句已进入剪贴板（不启动自动清空倒计时）"),
                     );
                 } else {
-                    app.toast_err("复制失败", "剪贴板不可用");
+                    app.toast_err(tr("复制失败"), tr("剪贴板不可用"));
                 }
             }
         });
     });
 
     // 每次签名需桌面确认。
-    form_row(ui, "签名审批", |ui| {
+    form_row(ui, tr("签名审批"), |ui| {
         if ui
             .switch(
                 &mut app.cfg.ssh_agent.require_confirm,
-                "每次签名需弹窗确认（30 秒未决策自动拒绝）",
+                tr("每次签名需弹窗确认（30 秒未决策自动拒绝）"),
             )
             .changed()
         {
@@ -224,42 +229,42 @@ fn render_push_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sync_now: &mut bool)
     // 解析后的推送目标（未配置时给出提示文案）。
     let target = keyvault_ssh_agent::resolve_push_socket(&app.cfg.ssh_agent.push_socket);
     let target_disp = if target.as_os_str().is_empty() {
-        "（未配置：请设置 $SSH_AUTH_SOCK 或填写下方路径）".to_owned()
+        tr("（未配置：请设置 $SSH_AUTH_SOCK 或填写下方路径）").to_owned()
     } else {
         target.display().to_string()
     };
 
     // 同步状态徽章（后台线程回写的文案）+ 已推送密钥数。
-    form_row(ui, "同步状态", |ui| {
+    form_row(ui, tr("同步状态"), |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             match app.ssh_agent.status.as_deref() {
                 Some(text) if !text.contains("失败") && !text.contains("未配置") => {
                     ui.badge(text).success();
                 }
                 Some(text) => {
-                    ui.badge("同步异常").danger().tooltip(text);
+                    ui.badge(tr("同步异常")).danger().tooltip(text);
                 }
                 None => {
-                    ui.badge("待同步").tone(Tone::Neutral);
+                    ui.badge(tr("待同步")).tone(Tone::Neutral);
                 }
             }
-            ui.badge(format!("{} 把密钥", app.ssh_agent.loaded_keys));
+            ui.badge(if is_en() { format!("{} keys", app.ssh_agent.loaded_keys) } else { format!("{} 把密钥", app.ssh_agent.loaded_keys) });
             ui.text(&target_disp).text_sm().mono().truncate().w_fill();
         });
     });
 
     // 目标系统管道 / Socket 输入（空 = 平台默认）+「立即同步」（支持回车提交）。
-    form_row(ui, "目标 Agent", |ui| {
+    form_row(ui, tr("目标 Agent"), |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             let submitted = ui
                 .text_input(&mut app.cfg.ssh_agent.push_socket)
-                .placeholder(PUSH_SOCKET_PLACEHOLDER)
+                .placeholder(tr(PUSH_SOCKET_PLACEHOLDER))
                 .w_fill()
                 .mono()
                 .response()
                 .submitted();
             if ui
-                .button("立即同步")
+                .button(tr("立即同步"))
                 .outline()
                 .small()
                 .icon(IconName::Sync)
@@ -272,11 +277,7 @@ fn render_push_form(app: &mut KeyVaultApp, ui: &mut Ui<'_>, sync_now: &mut bool)
     });
 
     // 推送模式策略注脚（免设 SSH_AUTH_SOCK 的代价：确认策略不在本应用）。
-    ui.text(
-        "推送模式下签名确认由系统 Agent 策略控制（不支持本应用弹窗确认）；\
-         锁定 / 停用 / 退出时将自动从系统 Agent 逐钥移除已推送密钥\
-         （不影响您自己加载的其他密钥）。",
-    )
+    ui.text(tr("推送模式下签名确认由系统 Agent 策略控制（不支持本应用弹窗确认）；锁定 / 停用 / 退出时将自动从系统 Agent 逐钥移除已推送密钥（不影响您自己加载的其他密钥）。"))
     .text_sm()
     .muted();
 }

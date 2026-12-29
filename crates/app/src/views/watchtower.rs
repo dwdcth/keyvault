@@ -19,17 +19,23 @@ use keyvault_core::watchtower::{Check, WatchtowerOptions};
 
 use crate::app::{KeyVaultApp, Tab};
 use crate::bus::AppMsg;
+use crate::i18n::{is_en, tr};
 use crate::theme::{card_style, empty_state, fmt_rel_time, stat_card};
 
-// 纯逻辑部件（cfg ↔ extras 组装 / 开关映射 / 描述文案 / HIBP 快照缩减）
+// 持久化 / 已读未读 / 逐条忽略 / 增量缓存 / 高危通知（行数红线；挂载为
+// `crate::views::watchtower::state`）。
+#[path = "../watchtower_state.rs"]
+pub mod state;
+
+// 纯逻辑部件（cfg ↔ extras 组装 / 开关映射 / 描述文案 / HIBP 快照缩减 / 设置卡）
 // 拆分至子模块（行数红线）。
 #[path = "watchtower_parts.rs"]
 mod parts;
 
 // P1-9 主控接线点：`app.rs::refresh_watchtower` 复用本函数（配置开关 +
 // 目录缓存不丢弃），勿改私有。
-pub use parts::{apply_check_flag, check_flags, extras_from_cfg, normalized_rp_ids};
-use parts::{check_desc, is_critical, reduced_for_hibp};
+pub use parts::{WT_FILTERS, extras_from_cfg, normalized_rp_ids};
+use parts::{check_desc, checks_settings_card, dismissed_findings_card, is_critical, reduced_for_hibp, score_card};
 
 /// 14 项体检的固定顺序（Wave 10 Track C 扩容）。
 const CHECKS: [Check; 14] = [
@@ -61,11 +67,12 @@ static WT_SCANNING: AtomicBool = AtomicBool::new(false);
 static WT_DIR_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 锁定清理（`app_security::lock_now` 接线调用）：复位扫描 / 目录 busy
-/// 标志并丢弃在途的目录更新结果（P2——锁定后残留结果会在解锁后被误采纳）。
+/// 标志、丢弃在途目录更新结果并清空内存体检缓存（P2 / P2-4）。
 pub fn clear_on_lock() {
     WT_SCANNING.store(false, Ordering::Relaxed);
     WT_DIR_BUSY.store(false, Ordering::Relaxed);
     *DIR_UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    state::clear_on_lock();
 }
 
 /// 后台体检是否进行中（防重入派发）。
@@ -153,9 +160,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             // 目录已更新：meta 缓存失效（下一帧重读新时间戳）。
             invalidate_meta_cache(ui);
             if update.all_ok() {
-                app.toast_ok("目录已更新", update.summary());
+                app.toast_ok(tr("目录已更新"), update.summary());
             } else {
-                app.toast_err("目录部分更新失败", update.summary());
+                app.toast_err(tr("目录部分更新失败"), update.summary());
             }
         }
     }
@@ -165,18 +172,24 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         spawn_scan(app, ui);
     }
     // 后台扫描回报由 `AppMsg::WatchtowerDone` 写入 `wt_report`；此处读取。
-    let Some(report) = app.wt_report.as_ref() else {
+    let Some(raw_report) = app.wt_report.as_ref() else {
         // 尚无报告（首扫进行中）：给出进行中提示。
         empty_state(
             ui,
             IconName::Shield,
-            "正在体检…",
-            "后台扫描弱密码与 14 类风险，完成后自动展示",
+            tr("正在体检…"),
+            tr("后台扫描弱密码与 14 类风险，完成后自动展示"),
         );
         ui.spinner();
         ui.request_repaint_after(std::time::Duration::from_millis(200));
         return;
     };
+
+    // 报告去重记账 + 未读高危发现系统通知（P2-4）。
+    state::on_report_ready(raw_report, app.notifications.as_ref());
+    let unread = state::unread_count(raw_report);
+    let dismissed_total = state::dismissed_entries().len();
+    let report = state::filter_report(raw_report);
 
     // ===== 数据快照（report / app 只读借用，交互全部延迟派发） =====
     let score = report.score;
@@ -195,7 +208,6 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let focus = app.wt_focus;
 
     // 下钻行快照（当前 focus 的受影响条目：ID / 名称 / 详情 / 相对更新）。
-    // 单次索引替代双重线性扫描：条目 ID → 条目引用 + (item, check) → 详情。
     let drill_rows: Vec<(String, String, String, String)> = focus
         .map(|check| {
             let by_id: std::collections::HashMap<&str, &VaultItem> = app
@@ -229,20 +241,49 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         stat_card(
             ui,
             IconName::Warning,
-            "风险条目",
+            tr("风险条目"),
             &affected_total.to_string(),
-            "去重后受影响条目",
+            tr("去重后受影响条目"),
             Tone::Warning,
         );
         stat_card(
             ui,
             IconName::Search,
-            "检出项",
+            tr("检出项"),
             &findings_total.to_string(),
-            "14 类风险合计发现",
+            tr("14 类风险合计发现"),
             Tone::Neutral,
         );
     });
+
+    // ===== 未读提示与「全部已读」（P2-4）=====
+    let mut want_mark_read = false;
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        if unread > 0 {
+            let unread_text = if is_en() { format!("Unread {unread}") } else { format!("未读 {unread}") };
+            ui.badge(unread_text).warning();
+        } else {
+            ui.badge(tr("全部已读")).success();
+        }
+        if dismissed_total > 0 {
+            let dim_text = if is_en() { format!("Dismissed {dismissed_total}") } else { format!("已忽略发现 {dismissed_total}") };
+            ui.badge(dim_text).tone(Tone::Neutral);
+        }
+        ui.spacer();
+        if unread > 0
+            && ui
+                .button(tr("全部已读"))
+                .outline()
+                .small()
+                .icon(IconName::Check)
+                .clicked()
+        {
+            want_mark_read = true;
+        }
+    });
+    if want_mark_read {
+        state::mark_all_read(raw_report);
+    }
 
     // ===== 目录数据状态栏 + 「更新目录」（P1-11 / P1-12 / P1-13）=====
     directory_card(app, ui);
@@ -252,16 +293,16 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         let t = ui.theme();
         ui.icon(IconName::Cloud).size(15).text_color(t.accent);
-        ui.text("HIBP 在线泄露检测（仅发送 SHA-1 前 5 位）")
+        ui.text(tr("HIBP 在线泄露检测（仅发送 SHA-1 前 5 位）"))
             .text_sm()
             .muted()
             .w_fill()
             .truncate();
         // 检测进行中：禁用 + 文案切换（防并发重复请求）。
         let clicked = if app.hibp_busy {
-            ui.button("检测中…").outline().small().disabled(true).clicked()
+            ui.button(tr("检测中…")).outline().small().disabled(true).clicked()
         } else {
-            ui.button("开始检测").outline().small().icon(IconName::Search).clicked()
+            ui.button(tr("开始检测")).outline().small().icon(IconName::Search).clicked()
         };
         start_hibp = clicked;
     });
@@ -301,9 +342,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         empty_state(
             ui,
             IconName::ShieldCheck,
-            "安全体检通过",
-            "未发现弱密码 / 重复 / 泄露等 14 类风险",
+            tr("安全体检通过"),
+            tr("未发现弱密码 / 重复 / 泄露等 14 类风险"),
         );
+        dismissed_findings_card(app, ui);
         return;
     }
 
@@ -347,13 +389,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             .rounded(radius_lg),
                     )
                     .children_with_response(|ui| {
-                        ui.text(check.label()).text_sm().font_semibold();
+                        ui.text(tr(check.label())).text_sm().font_semibold();
                         ui.text(count.to_string())
                             .text_size(18)
                             .font_bold()
                             .mono()
                             .text_color(count_color);
-                        ui.text(check_desc(check)).text_sm().muted().line_clamp(2);
+                        ui.text(tr(check_desc(check))).text_sm().muted().line_clamp(2);
                     });
                 if resp.clicked() {
                     pending_focus = Some(check);
@@ -370,66 +412,116 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if let Some(check) = focus {
         drill_card(app, ui, check, &drill_rows);
     }
+
+    // ===== 可折叠「已忽略发现」恢复面板（P2-4）=====
+    dismissed_findings_card(app, ui);
 }
 
-/// 目录数据状态卡：三源时间戳 + 「更新目录」按钮（后台 worker 拉取缓存，
-/// 完成后经 `WatchtowerDone` 重扫 + 结果槽 Toast）。
+/// 目录数据状态卡：三源时间戳 + 「更新目录」+ HIBP API Key 输入（P1-11 / P1-12 / P1-13）。
 fn directory_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // P2：meta 经帧级缓存读取（首帧 / 更新完成后才落盘重读，不逐帧 IO）。
     let meta = cached_meta(ui);
     let busy: bool = WT_DIR_BUSY.load(Ordering::Relaxed);
+    let cfg_hibp = app.cfg.watchtower_opts.hibp_api_key.clone();
+    // ui.local_mut 读写保持同一层级；仅当外部 cfg 变化时重同步，不覆盖用户编辑草稿。
+    let (mut hibp_draft, mut hibp_synced): (String, String) = ui.local_mut(
+        "wt_hibp_api_key_draft",
+        || (cfg_hibp.clone(), cfg_hibp.clone()),
+        |s| s.clone(),
+    );
+    if cfg_hibp != hibp_synced {
+        hibp_draft = cfg_hibp.clone();
+        hibp_synced = cfg_hibp;
+    }
     let mut want_update = false;
+    let mut want_save_key = false;
     let t = ui.theme();
     let card = card_style(&t);
+    let tfa_snap_count = extra::embedded_tfa_domains().len();
+    let pk_snap_count = extra::embedded_passkey_domains().len();
 
     ui.container(card).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.icon(IconName::Database)
                 .size(15)
                 .text_color(t.accent);
-            ui.text("站点目录数据（2fa.directory · passkeys.directory · HIBP）")
+            ui.text(tr("站点目录数据（2fa.directory · passkeys.directory · HIBP）"))
                 .text_sm()
                 .font_semibold()
                 .w_fill()
                 .truncate();
             let mut btn = ui
-                .button("更新目录")
+                .button(tr("更新目录"))
                 .outline()
                 .small()
                 .icon(IconName::Download);
             if busy {
-                btn = btn.disabled(true).tooltip("正在后台拉取目录数据…");
+                btn = btn.disabled(true).tooltip(tr("正在后台拉取目录数据…"));
             }
             if btn.clicked() {
                 want_update = true;
             }
         });
-        let stamp = |s: &Option<extra::IndexStamp>| match s {
-            Some(stamp) => format!("{}（{} 条）", stamp.fetched_at.format("%Y-%m-%d"), stamp.count),
-            None => "未拉取".to_owned(),
+        let stamp = |s: &Option<extra::IndexStamp>, fallback: Option<usize>| match (s, fallback) {
+            (Some(stamp), _) if is_en() => format!("{} ({} entries)", stamp.fetched_at.format("%Y-%m-%d"), stamp.count),
+            (Some(stamp), _) => format!("{}（{} 条）", stamp.fetched_at.format("%Y-%m-%d"), stamp.count),
+            (None, Some(n)) if is_en() => format!("Built-in snapshot ({n} entries)"),
+            (None, Some(n)) => format!("内置快照（{n} 条）"),
+            (None, None) => tr("未拉取").to_owned(),
         };
-        ui.text(format_args!(
-            "2FA 目录：{} · Passkey 目录：{} · HIBP 泄露：{}",
-            stamp(&meta.tfa),
-            stamp(&meta.passkeys),
-            stamp(&meta.breaches),
-        ))
-        .text_sm()
-        .muted();
+        let (s_tfa, s_pk, s_br) = (stamp(&meta.tfa, Some(tfa_snap_count)), stamp(&meta.passkeys, Some(pk_snap_count)), stamp(&meta.breaches, None));
+        let dir_line = if is_en() {
+            format!("2FA dir: {s_tfa} · Passkey dir: {s_pk} · HIBP breaches: {s_br}")
+        } else {
+            format!("2FA 目录：{s_tfa} · Passkey 目录：{s_pk} · HIBP 泄露：{s_br}")
+        };
+        ui.text(dir_line).text_sm().muted();
         if meta.tfa.is_none() || meta.passkeys.is_none() {
-            ui.text("未拉取目录数据：站点级检查自动跳过（绝不凭空猜测支持列表）；点击「更新目录」联网获取并缓存。")
+            ui.text(tr("当前使用内置离线快照作为基线；点击「更新目录」联网获取完整目录并缓存。"))
                 .text_sm()
                 .muted();
         }
+        // P1-13：HIBP API Key 掩码输入与保存（仅用于网站级泄露 API 鉴权头）。
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("HIBP API Key").text_sm().muted();
+            ui.text_input(&mut hibp_draft)
+                .password()
+                .revealable()
+                .placeholder(tr("可选：填写后带 hibp-api-key 头拉取网站泄露列表"))
+                .w_fill();
+            if ui
+                .button(tr("保存 Key"))
+                .outline()
+                .small()
+                .icon(IconName::Save)
+                .clicked()
+            {
+                want_save_key = true;
+            }
+        });
         if busy {
             ui.row().gap(6).items_center().children(|ui| {
                 ui.spinner();
-                ui.text("后台拉取中（每源最长 60 秒，失败自动降级跳过）")
+                ui.text(tr("后台拉取中（每源最长 60 秒，失败自动降级跳过）"))
                     .text_sm()
                     .muted();
             });
         }
     });
+
+    if want_save_key {
+        let trimmed = hibp_draft.trim().to_owned();
+        app.cfg.watchtower_opts.hibp_api_key = trimmed.clone();
+        app.save_cfg();
+        hibp_draft = trimmed.clone();
+        hibp_synced = trimmed;
+        app.toast_ok(tr("已保存"), tr("HIBP API Key 已写入配置文件"));
+    }
+    ui.local_mut(
+        "wt_hibp_api_key_draft",
+        || (String::new(), String::new()),
+        |s| *s = (hibp_draft, hibp_synced),
+    );
 
     if want_update
         && let Some(bus) = app.bus.clone()
@@ -474,149 +566,6 @@ fn directory_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 检查项设置卡（P2-5 逐项开关 / P2-6 PIN 豁免 / P2-4 忽略名单管理）。
-fn checks_settings_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let t = ui.theme();
-    let card = card_style(&t);
-    // 快照 → 复选框改本地 → 退出后 diff 写回（避免闭包内 &mut app）。
-    let mut flags = check_flags(&app.cfg.watchtower_opts);
-    let mut skip_pin = app.cfg.watchtower_opts.skip_pin_passwords;
-    let ignored_count = app.cfg.watchtower_opts.ignored_item_ids.len();
-    let enabled_count = flags.iter().filter(|(_, on)| *on).count();
-    let total_flags = flags.len();
-    let mut expanded = ui.local_mut("wt_checks_expanded", || false, |v| *v);
-    let mut want_clear_ignored = false;
-
-    ui.container(card).children(|ui| {
-        ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.heading("检查项设置");
-                ui.badge(format!("已启用 {enabled_count}/{total_flags}")).tone(Tone::Neutral);
-                if ignored_count > 0 {
-                    ui.badge(format!("忽略 {ignored_count} 条")).warning();
-                }
-            });
-            if ui
-                .button(if expanded { "收起" } else { "展开设置" })
-                .ghost()
-                .small()
-                .clicked()
-            {
-                expanded = !expanded;
-            }
-        });
-        if expanded {
-            ui.flow().gap(8).children(|ui| {
-                for (index, entry) in flags.iter_mut().enumerate() {
-                    let check = entry.0;
-                    ui.key(("wt_check", index), |ui| {
-                        // PasskeyAvailable 无独立开关：草稿不落回即恒显示开启。
-                        let mut draft = entry.1;
-                        if ui.checkbox(&mut draft, check.label()).changed()
-                            && check != Check::PasskeyAvailable
-                        {
-                            entry.1 = draft;
-                        }
-                    });
-                }
-            });
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                // 值经 &mut 直接改草稿，退出卡片后统一 diff 写回。
-                ui.checkbox(&mut skip_pin, "弱密码豁免纯数字 PIN（≤12 位）");
-                if ignored_count > 0 {
-                    ui.text(format_args!("忽略名单：{ignored_count} 条"))
-                        .text_sm()
-                        .muted();
-                    if ui
-                        .button("清空忽略名单")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Trash)
-                        .clicked()
-                    {
-                        want_clear_ignored = true;
-                    }
-                }
-            });
-            ui.text("「可用 Passkey」随目录数据自动启停；忽略名单经下钻表每行「忽略」按钮维护。")
-                .text_sm()
-                .muted();
-        }
-    });
-    ui.local_mut("wt_checks_expanded", || false, |v| *v = expanded);
-
-    // ===== diff 写回：任一变化 → cfg 持久化 + 重扫 =====
-    let original = check_flags(&app.cfg.watchtower_opts);
-    let flags_changed = flags != original;
-    let pin_changed = skip_pin != app.cfg.watchtower_opts.skip_pin_passwords;
-    if flags_changed || pin_changed || want_clear_ignored {
-        for ((check, _), (_, new_value)) in original.into_iter().zip(flags) {
-            apply_check_flag(&mut app.cfg.watchtower_opts, check, new_value);
-        }
-        app.cfg.watchtower_opts.skip_pin_passwords = skip_pin;
-        if want_clear_ignored {
-            app.cfg.watchtower_opts.ignored_item_ids.clear();
-        }
-        app.save_cfg();
-        // 触发懒重扫（下一帧 spawn_scan 以新开关出报告）。
-        app.wt_report = None;
-    }
-}
-
-/// 大号安全评分卡（score/100，按分数取色）。
-fn score_card(ui: &mut Ui<'_>, score: u32) {
-    let t = ui.theme();
-    let (color, icon) = if score >= 80 {
-        (t.success, IconName::ShieldCheck)
-    } else if score >= 60 {
-        (t.warning, IconName::Shield)
-    } else {
-        (t.danger, IconName::Warning)
-    };
-    let surface = t.surface;
-    let border = t.border;
-    let radius_lg = t.radius_lg;
-    ui.container(
-        Style::column()
-            .w_fill()
-            .p(14)
-            .gap(6)
-            .bg(surface)
-            .border(1, border)
-            .rounded(radius_lg),
-    )
-    .children(|ui| {
-        ui.row()
-            .w_fill()
-            .items_center()
-            .justify_between()
-            .children(|ui| {
-                ui.text("安全评分").text_sm().muted();
-                ui.container(
-                    Style::row()
-                        .w(28)
-                        .h(28)
-                        .items_center()
-                        .justify_center()
-                        .bg(color.alpha(0.12))
-                        .rounded(8),
-                )
-                .children(|ui| {
-                    ui.icon(icon).size(15).text_color(color);
-                });
-            });
-        ui.text(format!("{score}/100"))
-            .text_size(20)
-            .font_bold()
-            .mono()
-            .text_color(color);
-        ui.text("满分 100 · 越高越安全")
-            .text_sm()
-            .muted()
-            .truncate();
-    });
-}
-
 /// 下钻卡：标题（分类 · 受影响 N）+ 表格（名称 / 详情 / 更新）+ 关闭。
 ///
 /// 行点击 → 跳转密码库并选中条目（`pending_jump` 延迟派发）。
@@ -629,25 +578,29 @@ fn drill_card(
     let t = ui.theme();
     let card = card_style(&t);
     let row_h = t.row_height;
-    let label = check.label();
+    let label = tr(check.label());
     let total = drill_rows.len().to_string();
 
     let mut pending_jump: Option<usize> = None;
+    let mut pending_dismiss: Option<(String, Check)> = None;
     let mut pending_ignore: Option<String> = None;
     let mut pending_close = false;
     ui.container(card).children(|ui| {
         // 标题行 + 关闭按钮。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.heading(format!("{label} · 受影响条目 {total}"))
-                .w_fill()
-                .truncate();
+            let title = if is_en() {
+                format!("{label} · Affected items: {total}")
+            } else {
+                format!("{label} · 受影响条目 {total}")
+            };
+            ui.heading(title).w_fill().truncate();
             let closed = ui
                 .button("")
                 .ghost()
                 .small()
                 .icon_only()
                 .icon(IconName::Close)
-                .tooltip("收起下钻")
+                .tooltip(tr("收起下钻"))
                 .clicked();
             if closed {
                 pending_close = true;
@@ -655,7 +608,7 @@ fn drill_card(
         });
 
         if drill_rows.is_empty() {
-            empty_state(ui, IconName::Success, "这一项没有发现问题", "继续保持");
+            empty_state(ui, IconName::Success, tr("这一项没有发现问题"), tr("继续保持"));
         } else {
             let mut drill_sel = ui.local_mut(
                 "wt_drill_sel",
@@ -669,12 +622,12 @@ fn drill_card(
                 },
             );
             let cols = [
-                TableColumn::new("名称").w_fill(),
-                TableColumn::new("详情").w_fill(),
-                TableColumn::new("更新").w(110),
+                TableColumn::new(tr("名称")).w_fill(),
+                TableColumn::new(tr("详情")).w_fill(),
+                TableColumn::new(tr("更新")).w(110),
             ];
             let table_h = ((drill_rows.len() as f32) * row_h + 40.0).clamp(160.0, 320.0);
-            // `.show()` 闭包内不触碰 `app`：行点击与双击/Enter 延迟收集。
+            // `.show()` 闭包内不触碰 `app`：行点击与忽略动作延迟收集。
             let table = ui
                 .table(&cols, drill_rows.len())
                 .h(table_h)
@@ -682,11 +635,20 @@ fn drill_card(
                 .selected(&mut drill_sel)
                 .show(|row, idx| {
                     let r = &drill_rows[idx];
-                    // 名称 + 行内「忽略」（P2-4：写入 cfg 忽略名单并重扫）。
+                    // 名称 + 「忽略此项」（单发现级）+ 「忽略条目」（整条级）。
                     row.cell(|ui| {
                         ui.row().w_fill().gap(4).items_center().children(|ui| {
                             if ui.button(r.1.as_str()).ghost().small().w_fill().clicked() {
                                 pending_jump = Some(idx);
+                            }
+                            if ui
+                                .button(tr("忽略此项"))
+                                .ghost()
+                                .small()
+                                .tooltip(tr("仅忽略此条发现（可在下方「已忽略发现」中恢复）"))
+                                .clicked()
+                            {
+                                pending_dismiss = Some((r.0.clone(), check));
                             }
                             if ui
                                 .button("")
@@ -694,7 +656,7 @@ fn drill_card(
                                 .small()
                                 .icon_only()
                                 .icon(IconName::EyeOff)
-                                .tooltip("忽略此条目的体检提醒（可在「检查项设置」清空名单）")
+                                .tooltip(tr("忽略此条目的全部体检提醒（可在「检查项设置」清空名单）"))
                                 .clicked()
                             {
                                 pending_ignore = Some(r.0.clone());
@@ -705,6 +667,7 @@ fn drill_card(
                     row.text(r.3.as_str()).text_sm().muted();
                 });
             if pending_jump.is_none()
+                && pending_dismiss.is_none()
                 && pending_ignore.is_none()
                 && let Some(i) = table.activated()
             {
@@ -719,11 +682,15 @@ fn drill_card(
     });
     // 退出容器闭包后统一派发。
     if let Some(i) = pending_jump
-        && let Some(r) = drill_rows.get(i) {
-            app.vault_selected = Some(r.0.clone());
-            app.vault_reveal_pw = false;
-            app.tab = Tab::Vault;
-        }
+        && let Some(r) = drill_rows.get(i)
+    {
+        app.vault_selected = Some(r.0.clone());
+        app.vault_reveal_pw = false;
+        app.tab = Tab::Vault;
+    }
+    if let Some((item_id, check)) = pending_dismiss {
+        state::dismiss_finding(&item_id, check);
+    }
     if let Some(item_id) = pending_ignore {
         app.cfg.watchtower_opts.ignored_item_ids.insert(item_id);
         app.save_cfg();

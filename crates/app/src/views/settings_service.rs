@@ -19,6 +19,7 @@ use cpui::{IconName, Style, Tone, Ui};
 use crate::app::KeyVaultApp;
 use crate::bus::{AppMsg, UiBus};
 use crate::daemon_client::{self, DaemonClient, LanInfo, PairingInfo, StatusInfo};
+use crate::i18n::{is_en, tr};
 use crate::theme::{card_style, fmt_rel_time};
 
 /// 探测缓存自动刷新间隔（超过即异步重探测）。
@@ -139,27 +140,27 @@ fn drain_outcomes(app: &mut KeyVaultApp, local: &mut ServiceLocal) {
                 local.busy = false;
                 match res {
                     Ok(()) => {
-                        app.toast_ok("服务已解锁", "keyvaultd 已解密保险库，开始服务后台请求");
+                        app.toast_ok(tr("服务已解锁"), tr("keyvaultd 已解密保险库，开始服务后台请求"));
                         spawn_probe(bus.clone(), local);
                     }
-                    Err(e) => app.toast_err("解锁服务失败", e),
+                    Err(e) => app.toast_err(tr("解锁服务失败"), e),
                 }
             }
             ServiceOutcome::Locked(res) => {
                 local.busy = false;
                 match res {
                     Ok(()) => {
-                        app.toast_ok("服务已锁定", "keyvaultd 内存明文已擦除");
+                        app.toast_ok(tr("服务已锁定"), tr("keyvaultd 内存明文已擦除"));
                         spawn_probe(bus.clone(), local);
                     }
-                    Err(e) => app.toast_err("锁定服务失败", e),
+                    Err(e) => app.toast_err(tr("锁定服务失败"), e),
                 }
             }
             ServiceOutcome::BackedUp(res) => {
                 local.busy = false;
                 match res {
-                    Ok(path) => app.toast_ok("后台备份完成", format!("已写入 {path}")),
-                    Err(e) => app.toast_err("后台备份失败", e),
+                    Ok(path) => app.toast_ok(tr("后台备份完成"), if is_en() { format!("Written to {path}") } else { format!("已写入 {path}") }),
+                    Err(e) => app.toast_err(tr("后台备份失败"), e),
                 }
             }
             ServiceOutcome::Quit(res) => {
@@ -169,9 +170,9 @@ fn drain_outcomes(app: &mut KeyVaultApp, local: &mut ServiceLocal) {
                         local.status = None;
                         local.pairing = None;
                         local.unlock_pw.clear();
-                        app.toast_ok("后台服务已停止", "keyvaultd 正在优雅退出");
+                        app.toast_ok(tr("后台服务已停止"), tr("keyvaultd 正在优雅退出"));
                     }
-                    Err(e) => app.toast_err("停止后台服务失败", e),
+                    Err(e) => app.toast_err(tr("停止后台服务失败"), e),
                 }
             }
             ServiceOutcome::LanStatus(res) => {
@@ -186,12 +187,12 @@ fn drain_outcomes(app: &mut KeyVaultApp, local: &mut ServiceLocal) {
                         app.cfg.lan.bind = bind;
                         app.cfg.lan.enabled = true;
                         app.save_cfg();
-                        app.toast_ok("局域网共享已启动", format!("监听 {}", info.bind));
+                        app.toast_ok(tr("局域网共享已启动"), if is_en() { format!("Listening on {}", info.bind) } else { format!("监听 {}", info.bind) });
                         merge_lan(local, info);
                     }
                     Err(e) => {
                         app.cfg.lan.enabled = false;
-                        app.toast_err("启动共享失败", e);
+                        app.toast_err(tr("启动共享失败"), e);
                     }
                 }
             }
@@ -200,30 +201,30 @@ fn drain_outcomes(app: &mut KeyVaultApp, local: &mut ServiceLocal) {
                 match res {
                     Ok(()) => {
                         local.pairing = None;
-                        app.toast_ok("局域网共享已停止", "LAN 监听已关闭");
+                        app.toast_ok(tr("局域网共享已停止"), tr("LAN 监听已关闭"));
                         spawn_refresh_lan(bus.clone(), local);
                     }
-                    Err(e) => app.toast_err("停止共享失败", e),
+                    Err(e) => app.toast_err(tr("停止共享失败"), e),
                 }
             }
             ServiceOutcome::NewCode(res) => {
                 local.busy = false;
                 match res {
                     Ok(p) => {
-                        app.toast_ok("已生成新配对码", format!("{}，过期 {}", p.code, p.expires_at));
+                        app.toast_ok(tr("已生成新配对码"), if is_en() { format!("{}, expires {}", p.code, p.expires_at) } else { format!("{}，过期 {}", p.code, p.expires_at) });
                         local.pairing = Some(p);
                     }
-                    Err(e) => app.toast_err("生成配对码失败", e),
+                    Err(e) => app.toast_err(tr("生成配对码失败"), e),
                 }
             }
             ServiceOutcome::Revoked(res) => {
                 local.busy = false;
                 match res {
                     Ok(()) => {
-                        app.toast_ok("已撤销设备", "该设备的访问令牌已吊销");
+                        app.toast_ok(tr("已撤销设备"), tr("该设备的访问令牌已吊销"));
                         spawn_refresh_lan(bus.clone(), local);
                     }
-                    Err(e) => app.toast_err("撤销设备失败", e),
+                    Err(e) => app.toast_err(tr("撤销设备失败"), e),
                 }
             }
         }
@@ -279,19 +280,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     // ===== 卡 1：后台服务 =====
     ui.container(card).children(|ui| {
-        ui.heading("后台服务");
-        ui.text("keyvaultd 后台常驻：关闭本界面后继续服务浏览器插件、SSH Agent 与定时备份。")
+        ui.heading(tr("后台服务"));
+        ui.text(tr("keyvaultd 后台常驻：关闭本界面后继续服务浏览器插件、SSH Agent 与定时备份。"))
             .text_sm()
             .muted();
 
-        form_row(ui, "Socket 路径", |ui| {
+        form_row(ui, tr("Socket 路径"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(socket_path.display().to_string())
                     .text_sm()
                     .mono()
                     .truncate()
                     .w_fill();
-                if ui.button("刷新")
+                if ui.button(tr("刷新"))
                     .outline()
                     .small()
                     .icon(IconName::Refresh)
@@ -303,13 +304,13 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
 
-        form_row(ui, "服务状态", |ui| {
+        form_row(ui, tr("服务状态"), |ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 match &local.status {
-                    None => { ui.badge("未运行").tone(Tone::Neutral); }
-                    Some(s) if s.locked => { ui.badge("运行中 · 已锁定").warning(); }
+                    None => { ui.badge(tr("未运行")).tone(Tone::Neutral); }
+                    Some(s) if s.locked => { ui.badge(tr("运行中 · 已锁定")).warning(); }
                     Some(s) => {
-                        ui.badge(format!("运行中 · 已解锁 {} 条目", s.item_count)).success();
+                        ui.badge(if is_en() { format!("Running · Unlocked ({} items)", s.item_count) } else { format!("运行中 · 已解锁 {} 条目", s.item_count) }).success();
                     }
                 }
                 if let Some(s) = &local.status {
@@ -319,44 +320,44 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 if probing || busy {
                     ui.spinner();
-                    ui.text(if busy { "处理中…" } else { "探测中…" })
+                    ui.text(tr(if busy { "处理中…" } else { "探测中…" }))
                         .text_sm()
                         .muted();
                 }
             });
         });
 
-        form_row(ui, "服务模式偏好", |ui| {
-            if ui.switch(&mut app.cfg.daemon.enabled, "偏好服务模式（启动时探测 keyvaultd）")
+        form_row(ui, tr("服务模式偏好"), |ui| {
+            if ui.switch(&mut app.cfg.daemon.enabled, tr("偏好服务模式（启动时探测 keyvaultd）"))
                 .changed()
             {
                 app.save_cfg();
             }
         });
 
-        form_row(ui, "Linux 密钥环服务", |ui| {
+        form_row(ui, tr("Linux 密钥环服务"), |ui| {
             ui.column().gap(4).children(|ui| {
                 if ui
                     .switch(
                         &mut app.cfg.daemon.secret_service,
-                        "Linux 密钥环服务（org.freedesktop.secrets）",
+                        tr("Linux 密钥环服务（org.freedesktop.secrets）"),
                     )
                     .changed()
                 {
                     app.save_cfg();
                 }
-                ui.text("keyvaultd 重启生效，纯 Rust zbus，零 libdbus。")
+                ui.text(tr("keyvaultd 重启生效，纯 Rust zbus，零 libdbus。"))
                     .text_sm()
                     .muted();
             });
         });
 
         if running_locked {
-            form_row(ui, "主密码", |ui| {
+            form_row(ui, tr("主密码"), |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     let submitted = ui
                         .text_input(&mut local.unlock_pw)
-                        .placeholder("输入主密码解锁后台服务")
+                        .placeholder(tr("输入主密码解锁后台服务"))
                         .password()
                         .revealable()
                         .mono()
@@ -364,7 +365,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .response()
                         .submitted();
                     let pw_empty = local.unlock_pw.is_empty();
-                    if ui.button("解锁服务")
+                    if ui.button(tr("解锁服务"))
                         .primary()
                         .small()
                         .icon(IconName::Unlock)
@@ -374,7 +375,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     {
                         want_unlock = true;
                     }
-                    if ui.button("停止服务")
+                    if ui.button(tr("停止服务"))
                         .danger()
                         .small()
                         .disabled(busy)
@@ -385,9 +386,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             });
         } else if running_unlocked {
-            form_row(ui, "服务控制", |ui| {
+            form_row(ui, tr("服务控制"), |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if ui.button("锁定服务")
+                    if ui.button(tr("锁定服务"))
                         .outline()
                         .small()
                         .icon(IconName::Lock)
@@ -396,7 +397,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     {
                         want_lock = true;
                     }
-                    if ui.button("立即备份")
+                    if ui.button(tr("立即备份"))
                         .outline()
                         .small()
                         .icon(IconName::Save)
@@ -405,7 +406,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     {
                         want_backup = true;
                     }
-                    if ui.button("停止服务")
+                    if ui.button(tr("停止服务"))
                         .danger()
                         .small()
                         .disabled(busy)
@@ -421,14 +422,14 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 卡 2：局域网共享 =====
     let card = card_style(&t);
     ui.container(card).children(|ui| {
-        ui.heading("局域网共享");
+        ui.heading(tr("局域网共享"));
         let danger = ui.theme().danger;
-        ui.text("默认关闭。仅在你信任的局域网内启用；新设备配对时务必核对本机 TLS 指纹一致。")
+        ui.text(tr("默认关闭。仅在你信任的局域网内启用；新设备配对时务必核对本机 TLS 指纹一致。"))
             .text_sm()
             .text_color(danger);
 
-        form_row(ui, "启用共享", |ui| {
-            if ui.switch(&mut app.cfg.lan.enabled, "启用局域网 HTTPS 共享").changed() {
+        form_row(ui, tr("启用共享"), |ui| {
+            if ui.switch(&mut app.cfg.lan.enabled, tr("启用局域网 HTTPS 共享")).changed() {
                 if app.cfg.lan.enabled {
                     want_lan_enable = true;
                 } else {
@@ -437,7 +438,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
-        form_row(ui, "监听地址", |ui| {
+        form_row(ui, tr("监听地址"), |ui| {
             let submitted = ui
                 .text_input(&mut local.lan_bind)
                 .placeholder("192.168.1.5:8443")
@@ -450,29 +451,29 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
-        form_row(ui, "新设备权限", |ui| {
+        form_row(ui, tr("新设备权限"), |ui| {
             ui.row().w_fill().gap(16).items_center().children(|ui| {
-                if ui.switch(&mut app.cfg.lan.read_only, "默认只读").changed() {
+                if ui.switch(&mut app.cfg.lan.read_only, tr("默认只读")).changed() {
                     app.save_cfg();
                 }
-                if ui.switch(&mut app.cfg.lan.hide_export, "默认隐藏导出").changed() {
+                if ui.switch(&mut app.cfg.lan.hide_export, tr("默认隐藏导出")).changed() {
                     app.save_cfg();
                 }
             });
         });
 
-        form_row(ui, "混合后量子 TLS", |ui| {
+        form_row(ui, tr("混合后量子 TLS"), |ui| {
             ui.column().gap(4).children(|ui| {
                 if ui
                     .switch(
                         &mut app.cfg.lan.pqc_tls,
-                        "抗量子混合 TLS（X25519MLKEM768）",
+                        tr("抗量子混合 TLS（X25519MLKEM768）"),
                     )
                     .changed()
                 {
                     app.save_cfg();
                 }
-                ui.text("启动或重启局域网共享后生效。")
+                ui.text(tr("启动或重启局域网共享后生效。"))
                     .text_sm()
                     .muted();
             });
@@ -480,7 +481,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             if !lan_running {
-                if ui.button("启动共享")
+                if ui.button(tr("启动共享"))
                     .primary()
                     .icon(IconName::Wifi)
                     .disabled(busy)
@@ -488,7 +489,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 {
                     want_lan_enable = true;
                 }
-            } else if ui.button("停止共享")
+            } else if ui.button(tr("停止共享"))
                 .danger()
                 .icon(IconName::WifiOff)
                 .disabled(busy)
@@ -498,7 +499,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
             if busy {
                 ui.spinner();
-                ui.text("后台通信中…").text_sm().muted();
+                ui.text(tr("后台通信中…")).text_sm().muted();
             }
         });
 
@@ -506,29 +507,29 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if let Some(l) = &lan
             && l.enabled
         {
-            form_row(ui, "监听", |ui| {
+            form_row(ui, tr("监听"), |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text(&l.bind).text_sm().mono();
                     if l.pqc_tls {
-                        ui.badge("PQC 混合 TLS")
+                        ui.badge(tr("PQC 混合 TLS"))
                             .success()
-                            .tooltip("X25519MLKEM768 混合密钥交换已激活");
+                            .tooltip(tr("X25519MLKEM768 混合密钥交换已激活"));
                     } else {
-                        ui.badge("传统 TLS")
+                        ui.badge(tr("传统 TLS"))
                             .tone(Tone::Neutral)
-                            .tooltip("未启用 X25519MLKEM768 混合密钥交换");
+                            .tooltip(tr("未启用 X25519MLKEM768 混合密钥交换"));
                     }
                 });
             });
 
-            form_row(ui, "TLS 指纹", |ui| {
+            form_row(ui, tr("TLS 指纹"), |ui| {
                 ui.column().gap(4).children(|ui| {
-                    ui.text("新设备输入配对码前，请核对此 SHA-256 指纹与本机一致。")
+                    ui.text(tr("新设备输入配对码前，请核对此 SHA-256 指纹与本机一致。"))
                         .text_sm()
                         .muted();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(&l.tls_sha256).text_sm().mono().truncate().w_fill();
-                        if ui.button("复制指纹")
+                        if ui.button(tr("复制指纹"))
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
@@ -540,17 +541,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             });
 
-            form_row(ui, "配对码", |ui| {
+            form_row(ui, tr("配对码"), |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if let Some(p) = &local.pairing {
                         ui.text(&p.code).mono().text_size(16);
-                        ui.text(format_args!("过期：{}", p.expires_at))
+                        ui.text(if is_en() { format!("Expires: {}", p.expires_at) } else { format!("过期：{}", p.expires_at) })
                             .text_sm()
                             .muted();
                     } else {
-                        ui.text("无活跃配对码").text_sm().muted();
+                        ui.text(tr("无活跃配对码")).text_sm().muted();
                     }
-                    if ui.button("生成新配对码")
+                    if ui.button(tr("生成新配对码"))
                         .outline()
                         .small()
                         .icon(IconName::Plus)
@@ -563,21 +564,21 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
 
             if l.devices.is_empty() {
-                ui.text("尚无已配对设备。").text_sm().muted();
+                ui.text(tr("尚无已配对设备。")).text_sm().muted();
             } else {
-                ui.text("已配对设备").text_sm().muted();
+                ui.text(tr("已配对设备")).text_sm().muted();
                 for dev in &l.devices {
                     let mut revoke = false;
                     ui.key(&dev.id, |ui| {
                         ui.row().w_fill().gap(10).items_center().children(|ui| {
                             ui.text(&dev.name).text_sm();
                             if dev.read_only {
-                                ui.badge("只读").tone(Tone::Neutral);
+                                ui.badge(tr("只读")).tone(Tone::Neutral);
                             } else {
-                                ui.badge("可写").warning();
+                                ui.badge(tr("可写")).warning();
                             }
                             if dev.hide_export {
-                                ui.badge("隐藏导出").tone(Tone::Neutral);
+                                ui.badge(tr("隐藏导出")).tone(Tone::Neutral);
                             }
                             ui.text(fmt_rel_time(parse_ts(&dev.paired_at)))
                                 .text_sm()
@@ -589,7 +590,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                 .icon(IconName::Trash)
                                 .icon_only()
                                 .disabled(busy)
-                                .tooltip("撤销设备")
+                                .tooltip(tr("撤销设备"))
                                 .clicked()
                             {
                                 revoke = true;
@@ -647,7 +648,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let bind = local.lan_bind.trim().to_owned();
         if bind.is_empty() {
             app.cfg.lan.enabled = false;
-            app.toast_err("请填写监听地址", "形如 192.168.1.5:8443");
+            app.toast_err(tr("请填写监听地址"), tr("形如 192.168.1.5:8443"));
         } else {
             let (read_only, hide_export, pqc_tls) =
                 (app.cfg.lan.read_only, app.cfg.lan.hide_export, app.cfg.lan.pqc_tls);
@@ -690,9 +691,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
     if let Some(fp) = want_copy_fp {
         if crate::platform::copy_text(&fp) {
-            app.toast_ok("已复制", "TLS 指纹已进入剪贴板（不启动自动清空倒计时）");
+            app.toast_ok(tr("已复制"), tr("TLS 指纹已进入剪贴板（不启动自动清空倒计时）"));
         } else {
-            app.toast_err("复制失败", "剪贴板不可用");
+            app.toast_err(tr("复制失败"), tr("剪贴板不可用"));
         }
     }
 
