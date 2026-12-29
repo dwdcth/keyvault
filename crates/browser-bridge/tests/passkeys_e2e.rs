@@ -656,6 +656,7 @@ fn passkeys_register_and_get_roundtrip_official_wire() {
     let r = client.transact(
         "passkeys-register",
         json!({
+            "keys": [{"id": "keyvault-browser-1", "key": "perm-key-b64"}],
             "passkeys": {
                 "url": "https://example.com",
                 "rpId": "example.com",

@@ -73,6 +73,12 @@ fn scanning() -> bool {
     WT_SCANNING.load(Ordering::Relaxed)
 }
 
+/// 置位 / 复位后台体检进行中标志（供 `app_vault::refresh_watchtower` 与
+/// `app_run` 的 `WatchtowerDone` 臂同步更新）。
+pub fn set_scanning(active: bool) {
+    WT_SCANNING.store(active, Ordering::Relaxed);
+}
+
 /// 目录 meta 的帧级缓存（P2：避免每帧读盘 + 解析 JSON——首帧 / 目录更新
 /// 完成后重读一次，期间快照复用）。
 fn cached_meta(ui: &mut Ui<'_>) -> DirectoryMeta {
@@ -139,11 +145,6 @@ pub fn spawn_scan(app: &mut KeyVaultApp, _ui: &mut Ui<'_>) {
 
 /// 安全体检页渲染。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // 报告已就绪 → 清除后台扫描标志（WatchtowerDone 由 app_run 写入报告，
-    // 本视图无从挂钩其时机，以「有报告」为完成信号）。
-    if app.wt_report.is_some() {
-        WT_SCANNING.store(false, Ordering::Relaxed);
-    }
     // ===== 目录更新结果槽（任何早退之前消费，防 busy 标志悬挂）=====
     {
         let mut slot = DIR_UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner());

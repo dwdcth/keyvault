@@ -45,6 +45,8 @@ pub struct EditDraft {
     /// 待确认的目标类型（Wave 8：编辑中切换 `kind_tag` 会清空类型化草稿，
     /// 有数据时先经确认弹窗；`None` = 无待确认切换）。
     pub pending_kind: Option<ItemKindTag>,
+    /// 关闭前「放弃未保存修改？」二次确认横幅开关。
+    pub confirm_discard: bool,
     // ===== Wave 10 Track B 扩容 =====
     /// 多 URL 列表 + 逐 URL 匹配模式（P1-1）。
     pub urls: Vec<UrlDraft>,
@@ -62,7 +64,7 @@ pub struct EditDraft {
 
 /// 类型化编辑草稿（全部为表单友好 `String`；变体大小差异属表单形态使然）。
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum KindDraft {
     /// 登录（`LoginData`）。
     Login {
@@ -326,6 +328,7 @@ impl EditDraft {
             favorite: false,
             kind_draft,
             pending_kind: None,
+            confirm_discard: false,
             urls: Vec::new(),
             fields: Vec::new(),
             folder: String::new(),
@@ -432,6 +435,7 @@ impl EditDraft {
             favorite: item.favorite,
             kind_draft,
             pending_kind: None,
+            confirm_discard: false,
             urls: item
                 .urls
                 .iter()
@@ -781,6 +785,9 @@ impl EditDraft {
         }
     }
 }
+
+#[path = "edit_dirty.rs"]
+mod dirty;
 
 // 内联测试整体拆分至独立文件（行数红线；`#[path]` 挂载为
 // `edit::tests`，`use super::*` 语义不变）。

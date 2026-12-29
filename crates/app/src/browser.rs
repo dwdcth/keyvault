@@ -25,6 +25,8 @@ pub struct BrowserUiState {
     pub socket_path: String,
     /// 已关联浏览器（设置页列表与撤销用；与磁盘 pairings 文件同步）。
     pub pairings: Vec<PairedClient>,
+    /// 上次同步磁盘 pairings 文件的 mtime（供 app/daemon 互通）。
+    pub pairings_mtime: Option<std::time::SystemTime>,
     /// 待审批配对（弹窗按钮点击时取走 `reply` 回传结果）。
     pub pending_pairing: Option<PendingPairing>,
     /// 待审批的 Passkey 注册 / 登录请求（唤起主窗弹窗确认）。
@@ -139,6 +141,31 @@ impl SessionHandler for ProxyHandler {
             Some(_) => Err("UI 回复类型不符".to_owned()),
             None => Err("UI 回复超时".to_owned()),
         }
+    }
+
+    fn get_database_groups(&self) -> Option<serde_json::Value> {
+        match self.ask(BrowserRequestKind::GetDatabaseGroups) {
+            Some(BrowserReply::DatabaseGroups(groups)) => groups,
+            _ => None,
+        }
+    }
+
+    fn create_new_group(&self, name: &str) -> Option<(String, String)> {
+        match self.ask(BrowserRequestKind::CreateNewGroup {
+            name: name.to_owned(),
+        }) {
+            Some(BrowserReply::CreatedGroup(res)) => res,
+            _ => None,
+        }
+    }
+
+    fn request_autotype(&self, search: &str) -> bool {
+        matches!(
+            self.ask(BrowserRequestKind::RequestAutoType {
+                search: search.to_owned(),
+            }),
+            Some(BrowserReply::AutoTypeAck(true))
+        )
     }
 
     fn passkeys_register(
@@ -305,6 +332,7 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             app.request_open_main(None);
         }
         BrowserRequestKind::IsPaired { id, key } => {
+            sync_pairings_from_disk(app);
             let paired = app
                 .browser
                 .pairings
@@ -334,8 +362,21 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
             let _ = reply.send(BrowserReply::Totp(code));
         }
         BrowserRequestKind::GeneratePassword => {
-            let opts = keyvault_core::generator::PasswordOptions::default();
+            let g = &app.cfg.generator_opts;
+            let opts = keyvault_core::generator::PasswordOptions {
+                length: g.password_length,
+                upper: g.password_upper,
+                lower: g.password_lower,
+                digits: g.password_digits,
+                symbols: g.password_symbols,
+                exclude_ambiguous: g.password_exclude_ambiguous,
+            };
             let pw = keyvault_core::generator::generate_password(&opts)
+                .or_else(|_| {
+                    keyvault_core::generator::generate_password(
+                        &keyvault_core::generator::PasswordOptions::default(),
+                    )
+                })
                 .unwrap_or_default();
             let _ = reply.send(BrowserReply::Password(pw));
         }
@@ -346,6 +387,30 @@ pub fn on_browser_request(app: &mut KeyVaultApp, request: BrowserRequest) {
                 Err(err) => BrowserReply::SetLoginErr(err),
             };
             let _ = reply.send(answer);
+        }
+        BrowserRequestKind::GetDatabaseGroups => {
+            let groups = (!app.locked)
+                .then_some(app.vault.as_ref())
+                .flatten()
+                .map(|vault| browser_set_login::database_groups_json(&vault.folders));
+            let _ = reply.send(BrowserReply::DatabaseGroups(groups));
+        }
+        BrowserRequestKind::CreateNewGroup { name } => {
+            let created = if app.locked {
+                None
+            } else {
+                browser_set_login::create_group(app, &name)
+            };
+            let _ = reply.send(BrowserReply::CreatedGroup(created));
+        }
+        BrowserRequestKind::RequestAutoType { search } => {
+            let trimmed = search.trim();
+            if !trimmed.is_empty() {
+                app.vault_search = trimmed.to_owned();
+            }
+            app.request_open_main(None);
+            crate::views::quick_search::trigger_auto_type();
+            let _ = reply.send(BrowserReply::AutoTypeAck(true));
         }
         BrowserRequestKind::Lock => {
             app.lock_now();
@@ -408,7 +473,18 @@ pub fn revoke_pairing(app: &mut KeyVaultApp, id: &str) {
 /// 从磁盘载入配对列表（启动时调用）。
 pub fn load_pairings(app: &mut KeyVaultApp) {
     let path = bridge::pairing::pairings_default_path();
+    app.browser.pairings_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     app.browser.pairings = bridge::pairing::load_pairings(&path);
+}
+
+/// 磁盘 mtime 变化时重载配对列表（app/daemon 互通）。
+fn sync_pairings_from_disk(app: &mut KeyVaultApp) {
+    let path = bridge::pairing::pairings_default_path();
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if mtime != app.browser.pairings_mtime {
+        app.browser.pairings = bridge::pairing::load_pairings(&path);
+        app.browser.pairings_mtime = mtime;
+    }
 }
 
 /// 持久化配对列表（失败仅 Toast 提示，不中断调用方流程）。
@@ -421,6 +497,8 @@ fn save_pairings(app: &mut KeyVaultApp) {
             "配对保存失败",
             err.to_string(),
         );
+    } else {
+        app.browser.pairings_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     }
 }
 
@@ -453,7 +531,8 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
         .items
         .iter()
         .filter(|item| {
-            !locked_accounts.contains(item.account_id.as_str())
+            matches!(item.kind, keyvault_core::model::ItemKind::Login(_))
+                && !locked_accounts.contains(item.account_id.as_str())
                 && bridge::matcher::item_matches_domains(
                     item,
                     url,

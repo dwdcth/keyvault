@@ -225,22 +225,24 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .text_sm()
                 .muted();
         } else {
-            for (idx, p) in presets.iter().enumerate() {
-                ui.key(("preset_row", idx, p.name.as_str()), |ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.badge(p.name.as_str()).primary();
-                        ui.text(summarize(p)).text_sm().muted().truncate().w_fill();
-                        if ui.button("").ghost().small().icon_only().icon(IconName::Check)
-                            .tooltip("应用该方案").clicked() {
-                            apply_idx = Some(idx);
-                        }
-                        if ui.button("").ghost().small().icon_only().icon(IconName::Trash)
-                            .tooltip("删除该方案").clicked() {
-                            remove_idx = Some(idx);
-                        }
+            ui.scroll().w_fill().h(320.0).gap(8).children(|ui| {
+                for (idx, p) in presets.iter().enumerate() {
+                    ui.key(("preset_row", idx, p.name.as_str()), |ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.badge(p.name.as_str()).primary();
+                            ui.text(summarize(p)).text_sm().muted().truncate().w_fill();
+                            if ui.button("").ghost().small().icon_only().icon(IconName::Check)
+                                .tooltip("应用该方案").clicked() {
+                                apply_idx = Some(idx);
+                            }
+                            if ui.button("").ghost().small().icon_only().icon(IconName::Trash)
+                                .tooltip("删除该方案").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
                     });
-                });
-            }
+                }
+            });
             ui.separator();
         }
         // 保存当前过滤为新方案。

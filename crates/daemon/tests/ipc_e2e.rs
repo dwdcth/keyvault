@@ -208,12 +208,12 @@ fn ipc_end_to_end_full_flow() {
     assert!(li["items"].as_array().unwrap().is_empty());
 
     // ③ 错误密码 → ok:false。
-    let resp = client.call(Op::Unlock { password: "这是错误密码".to_owned() });
+    let resp = client.call(Op::Unlock { password: keyvault_core::model::SecretString::new("这是错误密码") });
     assert!(!resp.ok, "错误密码不应解锁");
     assert!(resp.error.as_deref().is_some_and(|e| !e.is_empty()));
 
     // ④ 正确密码解锁 → status 变为未解锁且条目数 ≥ 2。
-    let resp = client.call(Op::Unlock { password: MASTER_PASSWORD.to_owned() });
+    let resp = client.call(Op::Unlock { password: keyvault_core::model::SecretString::new(MASTER_PASSWORD) });
     assert!(resp.ok, "正确密码应解锁：{:?}", resp.error);
     let st = client.result(Op::Status);
     assert_eq!(st["locked"], false);

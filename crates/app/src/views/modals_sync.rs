@@ -227,71 +227,73 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.dialog("bw_sync_pw")
         .title("Bitwarden 同步")
         .children(|ui| {
-            ui.text("登录 Bitwarden 拉取云端条目并建立同步映射（推送本地修改需先完成登录）。")
+            let mut submitted = false;
+            let mut forget_saved = false;
+            ui.scroll().w_fill().h(300.0).gap(10).children(|ui| {
+                ui.text("登录 Bitwarden 拉取云端条目并建立同步映射（推送本地修改需先完成登录）。")
+                    .text_sm()
+                    .muted();
+                field(ui, "服务器", |ui| {
+                    ui.text(&server_url).text_sm().mono().truncate().w_fill();
+                });
+                field(ui, "邮箱", |ui| {
+                    ui.text(&email).text_sm().mono().truncate().w_fill();
+                });
+                field(ui, "主密码", |ui| {
+                    submitted = ui
+                        .text_input(&mut draft.password)
+                        .password()
+                        .revealable()
+                        .placeholder("Bitwarden 主密码")
+                        .w_fill()
+                        .response()
+                        .submitted();
+                });
+                // 同步方向（单向只读 / 双向全库同步），与账户卡片开关保持一致。
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("同步方向").text_sm().muted();
+                    let ro_btn = ui.button("单向（只读）").small();
+                    let ro_hit = if !draft.bidirectional { ro_btn.primary().clicked() } else { ro_btn.outline().clicked() };
+                    if ro_hit { draft.bidirectional = false; }
+                    let bi_btn = ui.button("双向同步").small();
+                    let bi_hit = if draft.bidirectional { bi_btn.primary().clicked() } else { bi_btn.outline().clicked() };
+                    if bi_hit { draft.bidirectional = true; }
+                });
+                ui.text(if draft.bidirectional {
+                    "拉取云端并将本软件全部未删除密码同步到该账户。"
+                } else {
+                    "仅从云端拉取到本软件，不向该账户推送任何条目。"
+                })
                 .text_sm()
                 .muted();
-            field(ui, "服务器", |ui| {
-                ui.text(&server_url).text_sm().mono().truncate().w_fill();
-            });
-            field(ui, "邮箱", |ui| {
-                ui.text(&email).text_sm().mono().truncate().w_fill();
-            });
-            let mut submitted = false;
-            field(ui, "主密码", |ui| {
-                submitted = ui
-                    .text_input(&mut draft.password)
-                    .password()
-                    .revealable()
-                    .placeholder("Bitwarden 主密码")
-                    .w_fill()
-                    .response()
-                    .submitted();
-            });
-            // 同步方向（单向只读 / 双向全库同步），与账户卡片开关保持一致。
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("同步方向").text_sm().muted();
-                let ro_btn = ui.button("单向（只读）").small();
-                let ro_hit = if !draft.bidirectional { ro_btn.primary().clicked() } else { ro_btn.outline().clicked() };
-                if ro_hit { draft.bidirectional = false; }
-                let bi_btn = ui.button("双向同步").small();
-                let bi_hit = if draft.bidirectional { bi_btn.primary().clicked() } else { bi_btn.outline().clicked() };
-                if bi_hit { draft.bidirectional = true; }
-            });
-            ui.text(if draft.bidirectional {
-                "拉取云端并将本软件全部未删除密码同步到该账户。"
-            } else {
-                "仅从云端拉取到本软件，不向该账户推送任何条目。"
-            })
-            .text_sm()
-            .muted();
-            // 记住密码 + 清除已存密码。
-            let mut forget_saved = false;
-            ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
-                if ui
-                    .switch(&mut draft.remember, "记住密码（加密保存在本地保险库）")
-                    .changed()
-                    && !draft.remember
-                {
-                    draft.auto_sync = false;
-                }
-                if has_saved_pw {
-                    forget_saved = ui.button("清除已存密码").ghost().small().clicked();
-                }
-            });
-            // 自动同步（开启自动联动记住密码）。
-            if ui
-                .switch(&mut draft.auto_sync, "自动同步（解锁后及定时触发）")
-                .changed()
-                && draft.auto_sync
-            {
-                draft.remember = true;
-            }
-            if draft.auto_sync {
-                let opts = interval_options();
-                field(ui, "同步间隔", |ui| {
-                    ui.select(&mut draft.interval_mins, &opts).w_fill();
+                // 记住密码 + 清除已存密码。
+                ui.row().w_fill().gap(8).items_center().justify_between().children(|ui| {
+                    if ui
+                        .switch(&mut draft.remember, "记住密码（加密保存在本地保险库）")
+                        .changed()
+                        && !draft.remember
+                    {
+                        draft.auto_sync = false;
+                    }
+                    if has_saved_pw {
+                        forget_saved = ui.button("清除已存密码").ghost().small().clicked();
+                    }
                 });
-            }
+                // 自动同步（开启自动联动记住密码）。
+                if ui
+                    .switch(&mut draft.auto_sync, "自动同步（解锁后及定时触发）")
+                    .changed()
+                    && draft.auto_sync
+                {
+                    draft.remember = true;
+                }
+                if draft.auto_sync {
+                    let opts = interval_options();
+                    field(ui, "同步间隔", |ui| {
+                        ui.select(&mut draft.interval_mins, &opts).w_fill();
+                    });
+                }
+            });
 
             let pw_empty = draft.password.is_empty();
             // Wave 8：同步进行中禁用（sync_busy 门控，防并发会话）。
@@ -370,7 +372,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 crate::bw_auto_sync::mark_attempted(app.lock_epoch, &account_id);
                 app.bw_sync_target = None;
                 app.sync_busy = true;
-                let password = std::mem::take(&mut *draft.password);
+                let password = SecretString::new(std::mem::take(&mut *draft.password));
                 cleared = true;
                 ui.close_dialog("bw_sync_pw");
                 start_sync_worker(

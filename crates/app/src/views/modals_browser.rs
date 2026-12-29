@@ -129,6 +129,13 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     let mut picked: Option<usize> = None;
     let mut decision: Option<bool> = None;
+    if is_get && candidates.len() > 1 && ui.is_dialog_open(PASSKEY_DIALOG) {
+        if ui.take_key(cpui::Key::Down) {
+            picked = Some((selected + 1) % candidates.len());
+        } else if ui.take_key(cpui::Key::Up) {
+            picked = Some(selected.checked_sub(1).unwrap_or(candidates.len() - 1));
+        }
+    }
 
     ui.dialog(PASSKEY_DIALOG).title(title).children(|ui| {
         if is_get {

@@ -5,6 +5,7 @@
 
 mod app;
 mod app_run;
+mod app_vault;
 mod autostart;
 mod autotype_ui;
 mod i18n;

@@ -64,6 +64,7 @@ impl KeyVaultApp {
     /// `MasterKey` 与主密码同时丢弃。
     pub fn lock_now(&mut self) {
         self.locked = true;
+        self.unlock_busy = false;
         self.master_password = None;
         self.cached_master_key = None;
         self.vault = None;

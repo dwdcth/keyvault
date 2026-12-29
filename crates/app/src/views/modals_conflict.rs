@@ -52,6 +52,19 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         local.selected_idx = total - 1;
         local.revealed = false;
     }
+    if ui.is_dialog_open(DIALOG_ID) && total > 1 {
+        let next = if ui.take_key(cpui::Key::Down) || ui.shortcut_pressed(cpui::Shortcut::new('j')) {
+            Some((local.selected_idx + 1) % total)
+        } else if ui.take_key(cpui::Key::Up) || ui.shortcut_pressed(cpui::Shortcut::new('k')) {
+            Some(local.selected_idx.checked_sub(1).unwrap_or(total - 1))
+        } else {
+            None
+        };
+        if let Some(idx) = next {
+            local.selected_idx = idx;
+            local.revealed = false;
+        }
+    }
     let (selected_idx, revealed) = (local.selected_idx, local.revealed);
     let sidebar_rows: Vec<SidebarRow> = app.sync_conflicts.queue.iter().enumerate()
         .map(|(idx, p)| SidebarRow {

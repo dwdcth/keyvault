@@ -243,7 +243,7 @@ fn dispatch(ctx: &IpcContext, req: Request) -> Response {
     match req.op {
         Op::Status => Response::ok(id, status_result(ctx)),
         Op::Unlock { password } => {
-            ok_or_err(id, ctx.state.unlock(&password).map(|_| serde_json::json!({})))
+            ok_or_err(id, ctx.state.unlock(password.as_str()).map(|_| serde_json::json!({})))
         }
         Op::Lock => {
             ctx.state.lock_now();
@@ -263,7 +263,7 @@ fn dispatch(ctx: &IpcContext, req: Request) -> Response {
         Op::Generate { length, upper, lower, digits, symbols, exclude_ambiguous } => ok_or_err(
             id,
             ctx.state
-                .generate(&keyvault_lan_server::GenerateParams {
+                .generate_with_options(&keyvault_core::generator::PasswordOptions {
                     length,
                     upper,
                     lower,
@@ -271,7 +271,7 @@ fn dispatch(ctx: &IpcContext, req: Request) -> Response {
                     symbols,
                     exclude_ambiguous,
                 })
-                .map(|value| GenerateInfo { value }),
+                .map(|value| GenerateInfo { value: keyvault_core::model::SecretString::new(value) }),
         ),
         Op::BackupNow => ok_or_err(
             id,
@@ -339,7 +339,7 @@ fn lan_op(ctx: &IpcContext, id: u64, action: LanAction) -> Response {
             Some(code) => Response::ok(
                 id,
                 to_value(proto::PairingInfo {
-                    code: code.code,
+                    code: keyvault_core::model::SecretString::new(code.code),
                     expires_at: code.expires_at.to_rfc3339(),
                 }),
             ),

@@ -173,6 +173,9 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             return;
         };
         ui.dialog("kdbx_export").title("导出 .kdbx4").children(|ui| {
+            let mut submitted = false;
+            let mut pw_ok = false;
+            ui.scroll().w_fill().h(320.0).gap(10).children(|ui| {
             ui.text(format!(
                 "将账户「{}」的全部条目（含回收站）导出为独立 .kdbx4 数据库。",
                 draft.account_label
@@ -207,7 +210,6 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
 
             // 加密口令（空口令给出校验提示并禁用确认，绝不调用导出；回车提交）。
-            let mut submitted = false;
             field(ui, "加密口令", |ui| {
                 submitted = ui
                     .text_input(&mut draft.password)
@@ -219,6 +221,7 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .submitted();
             });
             let pw_check = validate_export_password(&draft.password);
+            pw_ok = pw_check.is_ok();
             if let Err(msg) = pw_check {
                 ui.alert(msg).warning();
             }
@@ -255,10 +258,11 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             if clear_keyfile {
                 draft.keyfile = None;
             }
+            });
 
             // 底部操作行（busy 门控：导出在途时禁用，防重复触发）。
             let busy = busy::busy(KdbxOp::Export);
-            let can_go = draft.path.is_some() && pw_check.is_ok() && !busy;
+            let can_go = draft.path.is_some() && pw_ok && !busy;
             let mut cancel = false;
             let mut go = false;
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -440,6 +444,9 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.dialog("kdbx_sync")
             .title("同步 KeePass 账户")
             .children(|ui| {
+                let mut submitted = false;
+                let mut pw_ok = false;
+                ui.scroll().w_fill().h(320.0).gap(10).children(|ui| {
                 ui.text(format!(
                     "同步「{account_label}」与 {}：本地条目为基准写回文件；\
                      文件中被外部修改 / 新增的条目会先拉取为本地新条目（防盲覆盖）。",
@@ -449,7 +456,6 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .muted();
 
                 // 口令（必填；回车提交）。
-                let mut submitted = false;
                 field(ui, "数据库口令", |ui| {
                     submitted = ui
                         .text_input(&mut draft.password)
@@ -461,6 +467,7 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         .submitted();
                 });
                 let pw_check = validate_export_password(&draft.password);
+                pw_ok = pw_check.is_ok();
                 if let Err(msg) = pw_check {
                     ui.alert(msg).warning();
                 }
@@ -497,9 +504,10 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 if clear_keyfile {
                     draft.keyfile = None;
                 }
+                });
 
                 let busy = busy::busy(KdbxOp::Sync);
-                let can_go = pw_check.is_ok() && !busy;
+                let can_go = pw_ok && !busy;
                 let mut cancel = false;
                 let mut go = false;
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {

@@ -43,6 +43,7 @@ use keyvault_core::passkeys::{
 use serde::{Deserialize, Serialize};
 
 /// 官方 KeePassXC-Browser Passkeys 错误码（字符串线值，对齐 `BrowserMessageBuilder.cpp`）。
+pub const ERR_PASSKEYS_ASSOCIATION_FAILED: &str = "11";
 pub const ERR_PASSKEYS_NO_LOGINS_FOUND: &str = "15";
 pub const ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED: &str = "21";
 pub const ERR_PASSKEYS_REQUEST_CANCELED: &str = "22";
@@ -55,7 +56,9 @@ pub const ERR_PASSKEYS_INVALID_USER_ID: &str = "33";
 /// 将 passkeys 内部错误文本映射为官方 KeePassXC-Browser `errorCode`。
 pub fn error_code_for_message(err: &str) -> &'static str {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("no matching credential") {
+    if lower.contains("no associated key") || lower.contains("association failed") {
+        ERR_PASSKEYS_ASSOCIATION_FAILED
+    } else if lower.contains("no matching credential") {
         ERR_PASSKEYS_NO_LOGINS_FOUND
     } else if lower.contains("excluded") {
         ERR_PASSKEYS_CREDENTIAL_IS_EXCLUDED
@@ -115,6 +118,12 @@ pub struct PasskeysPayload {
     /// RP 匹配时 origin 与候选任一命中即可）。
     #[serde(rename = "relatedOrigins", default, skip_serializing_if = "Option::is_none")]
     pub related_origins: Option<Vec<String>>,
+    /// WebAuthn 扩展：`credProps`（返回 `{ credProps: { rk: true } }`）。
+    #[serde(default)]
+    pub ext_cred_props: bool,
+    /// WebAuthn 扩展：`uvm`（返回 `{ uvm: [[1, 1, 1]] }`）。
+    #[serde(default)]
+    pub ext_uvm: bool,
 }
 
 /// Passkeys 响应载荷（base64 字段）。
@@ -147,6 +156,9 @@ pub struct PasskeysResponse {
     /// get：签名计数。
     #[serde(rename = "signCount", default, skip_serializing_if = "Option::is_none")]
     pub sign_count: Option<u32>,
+    /// WebAuthn 扩展结果（如 `credProps` / `uvm`）。
+    #[serde(rename = "clientExtensionResults", default, skip_serializing_if = "Option::is_none")]
+    pub client_extension_results: Option<serde_json::Value>,
 }
 
 /// 校验注册请求（供桌面确认弹窗前置校验，避免无效请求弹框）并返回解析后的 `rp_id`。
@@ -251,6 +263,7 @@ pub fn register_into(
         signature: None,
         user_handle: None,
         sign_count: None,
+        client_extension_results: build_extension_results(req),
     };
     store.push(cred);
     Ok(response)
@@ -324,6 +337,7 @@ pub fn assert_with_credential(
         signature: Some(B64.encode(&signature)),
         user_handle: Some(B64.encode(&cred.user_id)),
         sign_count: Some(cred.sign_count),
+        client_extension_results: build_extension_results(req),
     };
     Ok(response)
 }
@@ -402,6 +416,16 @@ pub fn payload_from_message(msg: &crate::protocol::InnerMessage) -> PasskeysPayl
     let alg = algorithms
         .as_deref()
         .and_then(|list| list.iter().copied().find(|a| matches!(a, -7 | -8)).or_else(|| list.first().copied()));
+    let ext_cred_props = options
+        .get("extensions")
+        .and_then(|v| v.get("credProps"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let ext_uvm = options
+        .get("extensions")
+        .and_then(|v| v.get("uvm"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     PasskeysPayload {
         url: non_empty(msg.origin.as_deref()).map(str::to_owned),
         // rpId：get（RequestOptions）为 `publicKey.rpId` 直属字段；
@@ -417,6 +441,8 @@ pub fn payload_from_message(msg: &crate::protocol::InnerMessage) -> PasskeysPayl
         alg,
         algorithms,
         related_origins: msg.related_origins.clone().filter(|v| !v.is_empty()),
+        ext_cred_props,
+        ext_uvm,
     }
 }
 
@@ -452,15 +478,31 @@ pub fn public_key_credential_json(resp: &PasskeysResponse) -> serde_json::Value 
             inner.insert("userHandle".to_owned(), serde_json::json!(encoded));
         }
     }
-    inner.insert("clientExtensionResults".to_owned(), serde_json::json!({}));
+    let ext = resp
+        .client_extension_results
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    inner.insert("clientExtensionResults".to_owned(), ext.clone());
     serde_json::json!({
         "authenticatorAttachment": "platform",
-        "clientExtensionResults": {},
+        "clientExtensionResults": ext,
         "id": raw_id,
         "rawId": raw_id,
         "response": inner,
         "type": "public-key",
     })
+}
+
+/// 构造 WebAuthn `clientExtensionResults`（对齐 KeePassXC `PasskeyUtils::buildExtensionData`）。
+fn build_extension_results(req: &PasskeysPayload) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if req.ext_cred_props {
+        map.insert("credProps".to_owned(), serde_json::json!({ "rk": true }));
+    }
+    if req.ext_uvm {
+        map.insert("uvm".to_owned(), serde_json::json!([[1, 1, 1]]));
+    }
+    (!map.is_empty()).then_some(serde_json::Value::Object(map))
 }
 
 /// STANDARD base64 → URL-safe 无填充 base64（解析失败原样回退）。

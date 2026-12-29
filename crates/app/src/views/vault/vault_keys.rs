@@ -118,7 +118,7 @@ pub(super) fn handle(
             }
             return;
         }
-        if ui.key_pressed(Key::Delete) || ui.key_pressed(Key::Backspace) {
+        if ui.key_pressed(Key::Delete) {
             app.modal_confirm_delete = Some(id);
             return;
         }

@@ -223,32 +223,34 @@ pub fn on_done(
                 );
                 return;
             };
-            match app.try_unlock(password.as_str()) {
-                Ok(()) => {
-                    keyring_unlock::mark_present(&app.vault_path);
-                    refresh_stored_cache(&app.vault_path);
-                    app.lock_error = None;
-                    app.lock_password.clear();
-                    app.lock_confirm.clear();
-                    app.toast_ok(
-                        format!("已通过 {provider} 解锁"),
-                        "生物识别验证通过",
-                    );
-                }
-                Err(keyvault_core::error::CoreError::BadPassword) => {
-                    // 保险库主密码已变更：清理陈旧凭据并回退手动输密码。
-                    let _ = keyring_unlock::clear(&app.vault_path);
-                    refresh_stored_cache(&app.vault_path);
-                    app.lock_error = Some(
-                        "验证已通过，但已保存凭据无法解锁当前保险库（已清理，请用主密码解锁）"
-                            .to_owned(),
-                    );
-                }
-                Err(err) => {
-                    // 瞬态 IO / 格式错误不清除密钥环凭据，避免误删。
-                    app.lock_error = Some(format!(
-                        "验证已通过，但打开保险库失败（已保留密钥环凭据）：{err}"
-                    ));
+            if let Some(res) = app.start_async_unlock(
+                password,
+                true,
+                format!("已通过 {provider} 解锁"),
+                "生物识别验证通过",
+            ) {
+                match res {
+                    Ok(()) => {
+                        keyring_unlock::mark_present(&app.vault_path);
+                        refresh_stored_cache(&app.vault_path);
+                        app.lock_error = None;
+                        app.lock_password.clear();
+                        app.lock_confirm.clear();
+                        app.toast_ok(format!("已通过 {provider} 解锁"), "生物识别验证通过");
+                    }
+                    Err(keyvault_core::error::CoreError::BadPassword) => {
+                        let _ = keyring_unlock::clear(&app.vault_path);
+                        refresh_stored_cache(&app.vault_path);
+                        app.lock_error = Some(
+                            "验证已通过，但已保存凭据无法解锁当前保险库（已清理，请用主密码解锁）"
+                                .to_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        app.lock_error = Some(format!(
+                            "验证已通过，但打开保险库失败（已保留密钥环凭据）：{err}"
+                        ));
+                    }
                 }
             }
         }

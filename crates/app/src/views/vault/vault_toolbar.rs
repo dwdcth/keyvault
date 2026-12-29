@@ -398,19 +398,39 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     let mut open_folder_mgr = false;
     let mut open_presets = false;
 
-    // 预计算补全候选 & 检查搜索框上帧焦点：聚焦态按 Tab 采纳首条补全，按 Esc 清空搜索。
+    // 预计算补全候选 & 检查搜索框上帧焦点：聚焦态 ↑/↓ 切换高亮、Tab 采纳高亮项、Esc 清空搜索。
     let was_focused: bool = ui.local_mut("vault_search_focused", || false, |v| *v);
     let modal_open = crate::views::keyboard::any_modal_open(ui);
     let ac_items = super::search_ac::suggestions_for(app);
+    let (mut ac_query, mut ac_idx) = ui.local_mut(
+        "vault_search_ac",
+        || (String::new(), 0_usize),
+        |s| s.clone(),
+    );
+    if ac_query != app.vault_search || ac_items.is_empty() {
+        ac_query = app.vault_search.clone();
+        ac_idx = 0;
+    } else if ac_idx >= ac_items.len() {
+        ac_idx = ac_items.len() - 1;
+    }
     if was_focused && !modal_open {
-        if !ac_items.is_empty() && !ui.input().shift && ui.take_key(cpui::Key::Tab) {
+        if !ac_items.is_empty() && ui.take_key(cpui::Key::Down) {
+            ac_idx = (ac_idx + 1) % ac_items.len();
+        } else if !ac_items.is_empty() && ui.take_key(cpui::Key::Up) {
+            ac_idx = ac_idx.checked_sub(1).unwrap_or(ac_items.len() - 1);
+        } else if !ac_items.is_empty() && !ui.input().shift && ui.take_key(cpui::Key::Tab) {
+            let pick = &ac_items[ac_idx];
             app.vault_search = super::search_ac::apply_suggestion(
                 &app.vault_search,
-                &ac_items[0].token,
-                ac_items[0].complete,
+                &pick.token,
+                pick.complete,
             );
+            ac_query = app.vault_search.clone();
+            ac_idx = 0;
         } else if !app.vault_search.is_empty() && ui.take_key(cpui::Key::Escape) {
             app.vault_search.clear();
+            ac_query.clear();
+            ac_idx = 0;
         }
     }
 
@@ -595,7 +615,7 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
     });
 
     // ===== 实时过滤自动补全条（复用预计算结果）=====
-    super::search_ac::render_bar(app, ui, &ac_items);
+    super::search_ac::render_bar(app, ui, &ac_items, ac_idx);
 
     // ===== 高级语法帮助面板 =====
     if local.help_open {
@@ -638,8 +658,11 @@ pub(super) fn search_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) -> bool {
         });
     }
 
-    // 写回局部状态与搜索框焦点态。
+    // 写回局部状态、补全高亮与搜索框焦点态。
     ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = local);
+    ui.local_mut("vault_search_ac", || (String::new(), 0_usize), |s| {
+        *s = (ac_query, ac_idx);
+    });
     ui.local_mut("vault_search_focused", || false, |v| *v = search_focused);
     search_focused
 }

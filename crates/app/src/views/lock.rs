@@ -547,13 +547,14 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let password = app.lock_password.clone();
     let pin_val = pin_ui.3.clone();
     let btn_empty = if use_pin { pin_val.is_empty() } else { password.is_empty() };
-    let btn_label = if use_pin { "使用 PIN 解锁" } else { "解锁" };
+    let busy_pw = !use_pin && app.unlock_busy;
+    let btn_label = if use_pin { "使用 PIN 解锁" } else if busy_pw { "正在解锁…" } else { "解锁" };
     if ui
         .button(btn_label)
         .primary()
         .w_fill()
         .icon(IconName::Unlock)
-        .disabled(btn_empty)
+        .disabled(btn_empty || busy_pw)
         .clicked()
     {
         submit = true;
@@ -602,14 +603,17 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
             }
         } else {
-            match app.try_unlock(&password) {
-                Ok(()) => {
-                    app.lock_error = None;
-                    app.lock_password.clear();
-                    app.lock_confirm.clear();
-                    app.toast_ok("已解锁", "保险库已打开");
+            let pw = keyvault_core::model::SecretString::new(&password);
+            if let Some(res) = app.start_async_unlock(pw, false, "已解锁", "保险库已打开") {
+                match res {
+                    Ok(()) => {
+                        app.lock_error = None;
+                        app.lock_password.clear();
+                        app.lock_confirm.clear();
+                        app.toast_ok("已解锁", "保险库已打开");
+                    }
+                    Err(e) => app.lock_error = Some(e.to_string()),
                 }
-                Err(e) => app.lock_error = Some(e.to_string()),
             }
         }
     }

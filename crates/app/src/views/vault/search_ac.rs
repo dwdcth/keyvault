@@ -78,10 +78,16 @@ pub(super) fn suggestions_for(app: &KeyVaultApp) -> Vec<Suggestion> {
 }
 
 /// 渲染搜索框下方的实时补全胶囊条（无匹配或末尾为空白时零输出）。
-pub(super) fn render_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, items: &[Suggestion]) {
+pub(super) fn render_bar(
+    app: &mut KeyVaultApp,
+    ui: &mut Ui<'_>,
+    items: &[Suggestion],
+    active_idx: usize,
+) {
     if items.is_empty() {
         return;
     }
+    let active_idx = active_idx.min(items.len() - 1);
 
     let mut picked: Option<(String, bool)> = None;
     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -90,23 +96,29 @@ pub(super) fn render_bar(app: &mut KeyVaultApp, ui: &mut Ui<'_>, items: &[Sugges
         ui.text("补全").text_sm().muted();
         ui.flow().gap(6).children(|ui| {
             for (idx, cand) in items.iter().enumerate() {
+                let is_active = idx == active_idx;
                 ui.key(&cand.token, |ui| {
                     let base = if cand.hint.is_empty() {
                         cand.token.clone()
                     } else {
                         format!("{} ({})", cand.token, cand.hint)
                     };
-                    let label = if idx == 0 {
+                    let label = if is_active {
                         format!("⇥ {base}")
                     } else {
                         base
                     };
-                    let tip = if idx == 0 {
-                        "按 Tab 或点击填入过滤条件"
+                    let tip = if is_active {
+                        "按 ↑/↓ 切换，Tab 或点击填入过滤条件"
                     } else {
-                        "点击填入过滤条件"
+                        "点击填入过滤条件（↑/↓ 可切换高亮项）"
                     };
-                    if ui.button(label).outline().small().tooltip(tip).clicked() {
+                    let btn = if is_active {
+                        ui.button(label).primary().small()
+                    } else {
+                        ui.button(label).outline().small()
+                    };
+                    if btn.tooltip(tip).clicked() {
                         picked = Some((cand.token.clone(), cand.complete));
                     }
                 });

@@ -132,8 +132,8 @@ pub use manifest::{BrowserKind, ALL_KINDS};
 pub use pairing::PairedClient;
 pub use passkeys::{PasskeysPayload, PasskeysResponse};
 pub use protocol::{
-    AssociatedKey, Envelope, FrameError, InnerMessage, LoginEntry, SetLoginRequest, StringField,
-    ERR_DATABASE_NOT_OPEN, ERR_DECRYPT_FAILED, ERR_INVALID_ACTION, MAX_FRAME,
+    AssociatedKey, DatabaseGroup, Envelope, FrameError, InnerMessage, LoginEntry, SetLoginRequest,
+    StringField, ERR_DATABASE_NOT_OPEN, ERR_DECRYPT_FAILED, ERR_INVALID_ACTION, MAX_FRAME,
     encode_frame, increment_nonce, read_frame, write_frame,
 };
 pub use session::BrowserSession;
@@ -169,7 +169,7 @@ pub enum BridgeError {
 ///
 /// 实现方在**连接线程**被调用，允许阻塞等待 UI 回复（默认超时由实现方决定，
 /// 建议不超过 60 秒——超时按拒绝处理）。
-pub trait SessionHandler: Send {
+pub trait SessionHandler: Send + Sync {
     /// 保险库当前是否锁定（决定错误码 `1` 路径）。
     fn locked(&self) -> bool;
     /// 数据库稳定标识（SHA-256 hex；基于保险库内容而非主密码，可空实现返回空串）。
@@ -204,6 +204,18 @@ pub trait SessionHandler: Send {
     /// 保险库锁定且请求允许唤起解锁时，唤醒桌面端并等待解锁完成。
     /// 返回 `true` 表示当前已解锁可继续；`false` 表示超时、取消或未实现。
     fn trigger_unlock(&self) -> bool {
+        false
+    }
+    /// 获取数据库分组树（`get-database-groups`）。返回 `None` 表示不支持或无分组。
+    fn get_database_groups(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// 创建分组（`create-new-group`），支持 `"父/子"` 路径，返回 `(name, uuid)`。
+    fn create_new_group(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
+    /// 请求全局自动输入（`request-autotype`）。
+    fn request_autotype(&self, _search: &str) -> bool {
         false
     }
     /// 触发桌面端立即锁定。

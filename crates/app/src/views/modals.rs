@@ -258,6 +258,17 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         super::modals_fields::render_field_rows(app, ui, &mut submitted);
         });
 
+        // 未保存修改放弃确认横幅（置于滚动区外，始终可见）。
+        let mut keep_editing = false;
+        let mut discard_now = false;
+        if app.edit_draft.confirm_discard {
+            ui.alert("有未保存的修改，确定放弃？").warning();
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                keep_editing = ui.button("继续编辑").outline().small().clicked();
+                discard_now = ui.button("放弃修改").danger().small().clicked();
+            });
+        }
+
         // 底部固定操作栏（滚出可视区外，始终可见取消 / 保存；支持 Cmd/Ctrl+S）。
         ui.separator();
         let save_shortcut = ui.shortcut_pressed(cpui::Shortcut::command('s'));
@@ -273,8 +284,18 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         });
 
         // 先 match app 存结果，再决定是否关弹窗（避免借用交叉）。
-        if cancel {
+        if keep_editing {
+            app.edit_draft.confirm_discard = false;
+        } else if discard_now {
+            app.edit_draft.confirm_discard = false;
             ui.close_dialog("edit_item");
+        } else if cancel {
+            if app.edit_draft.is_dirty(app.vault.as_ref()) {
+                app.edit_draft.confirm_discard = true;
+            } else {
+                app.edit_draft.confirm_discard = false;
+                ui.close_dialog("edit_item");
+            }
         } else if save || ((save_shortcut || submitted) && app.edit_draft.pending_kind.is_none()) {
             let name_empty = app.edit_draft.name.trim().is_empty();
             // pw_mismatch 修正（Wave 8）：新建且已输入密码时，确认框**必须
@@ -294,6 +315,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             } else {
                 match app.commit_edit() {
                     Ok(()) => {
+                        app.edit_draft.confirm_discard = false;
                         ui.close_dialog("edit_item");
                     }
                     Err(e) => app.toast_err("保存失败", e.to_string()),
@@ -301,6 +323,14 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         }
     });
+    if ui.dialog_dismissed("edit_item") {
+        if app.edit_draft.is_dirty(app.vault.as_ref()) {
+            app.edit_draft.confirm_discard = true;
+            ui.open_dialog("edit_item");
+        } else {
+            app.edit_draft.confirm_discard = false;
+        }
+    }
 }
 
 // ===== 2. 添加账户弹窗 =====

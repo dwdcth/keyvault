@@ -21,6 +21,7 @@
 //! | `lan` | `{action:…}`（enable/disable/status/new_code/revoke） | [`LanInfo`] / [`PairingInfo`] / `{}` |
 //! | `prompt` | `{action:…}`（list/get/respond） | `[PromptSummary…]` / [`PromptDetail`] / `{}` |
 
+use keyvault_core::model::SecretString;
 use serde::{Deserialize, Serialize};
 
 /// 控制协议版本（不匹配时 `status` 仍可应答，result.version 供客户端判断）。
@@ -85,8 +86,8 @@ pub enum Op {
     Status,
     /// 以主密码解锁（错误密码 / 已解锁再解锁 → `ok:false`）。
     Unlock {
-        /// 主密码。
-        password: String,
+        /// 主密码（`SecretString`：Drop 擦除 + Debug 脱敏）。
+        password: SecretString,
     },
     /// 立即锁定（擦除内存明文；幂等）。
     Lock,
@@ -296,8 +297,8 @@ pub struct GetItem {
     pub name: String,
     /// 用户名。
     pub username: String,
-    /// 明文密码。
-    pub password: String,
+    /// 明文密码（`SecretString`：Drop 擦除 + Debug 脱敏）。
+    pub password: SecretString,
     /// URL 列表。
     pub urls: Vec<String>,
     /// 备注。
@@ -322,8 +323,8 @@ pub struct TotpInfo {
 /// `generate` 的 result 载荷。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateInfo {
-    /// 生成的密码。
-    pub value: String,
+    /// 生成的密码（`SecretString`：Drop 擦除 + Debug 脱敏）。
+    pub value: SecretString,
 }
 
 /// `backup_now` 的 result 载荷。
@@ -336,8 +337,8 @@ pub struct BackupInfo {
 /// `lan new_code` 的 result 载荷。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairingInfo {
-    /// 6 位数字码。
-    pub code: String,
+    /// 6 位数字码（`SecretString`：Drop 擦除 + Debug 脱敏）。
+    pub code: SecretString,
     /// 过期时刻（RFC 3339）。
     pub expires_at: String,
 }
@@ -361,7 +362,7 @@ mod tests {
     fn request_roundtrip_all_ops() {
         let cases: Vec<Request> = vec![
             Request { id: 1, op: Op::Status },
-            Request { id: 2, op: Op::Unlock { password: "pw".to_owned() } },
+            Request { id: 2, op: Op::Unlock { password: SecretString::new("pw") } },
             Request { id: 3, op: Op::Lock },
             Request { id: 4, op: Op::List { query: "git".to_owned(), limit: 50 } },
             Request { id: 5, op: Op::List { query: String::new(), limit: 100 } },
@@ -480,7 +481,7 @@ mod tests {
             "urls": [], "notes": "", "totp_uri": null, "tags": [], "updated_at": "t"
         }))
         .expect("解析失败");
-        assert_eq!(item.password, "p");
+        assert_eq!(item.password.as_str(), "p");
         assert!(item.totp_uri.is_none());
     }
 }

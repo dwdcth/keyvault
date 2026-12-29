@@ -160,6 +160,18 @@ pub struct InnerMessage {
     /// 分组名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// 分组 UUID（`set-login` 指定目标文件夹 ID）。
+    #[serde(rename = "groupUuid", default, skip_serializing_if = "Option::is_none")]
+    pub group_uuid: Option<String>,
+    /// 是否下载站点图标（`set-login`；兼容解析）。
+    #[serde(rename = "downloadFavicon", default, skip_serializing_if = "Option::is_none")]
+    pub download_favicon: Option<String>,
+    /// `get-database-groups` 响应：分组树载荷。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<serde_json::Value>,
+    /// `request-autotype` 请求：搜索域名/关键词。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
     /// passkeys-register / passkeys-get 请求载荷（Wave 3）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkeys: Option<crate::passkeys::PasskeysPayload>,
@@ -220,6 +232,18 @@ pub struct AssociatedKey {
     pub key: String,
 }
 
+/// 数据库分组树节点（`get-database-groups` 响应元素）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseGroup {
+    /// 分组显示名。
+    pub name: String,
+    /// 分组 UUID（本地 Folder ID）。
+    pub uuid: String,
+    /// 子分组列表。
+    #[serde(default)]
+    pub children: Vec<DatabaseGroup>,
+}
+
 /// `set-login` 请求（宿主侧领域形态，编解码由 [`InnerMessage`] 承担）。
 #[derive(Debug, Clone)]
 pub struct SetLoginRequest {
@@ -231,8 +255,12 @@ pub struct SetLoginRequest {
     pub login: String,
     /// 密码。
     pub password: String,
-    /// 分组。
+    /// 分组名 / 路径。
     pub group: String,
+    /// 目标分组 UUID（存在时优先于 `group`）。
+    pub group_uuid: Option<String>,
+    /// 条目显示名（可选，新建时优先于 URL host）。
+    pub name: Option<String>,
     /// 更新的条目 UUID（`None` = 新建）。
     pub uuid: Option<String>,
 }

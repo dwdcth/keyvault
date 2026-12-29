@@ -195,7 +195,16 @@ pub(crate) fn build_create_login_request(
         pick(&["service", "application", "Title"])
     };
     let uuid = replace.then(|| find_replace_target(state, attrs, &url, &login)).flatten();
-    SetLoginRequest { url, submit_url: None, login, password, group, uuid }
+    SetLoginRequest {
+        url,
+        submit_url: None,
+        login,
+        password,
+        group,
+        group_uuid: None,
+        name: None,
+        uuid,
+    }
 }
 
 /// 定位 `replace == true` 时的待覆盖条目 ID。

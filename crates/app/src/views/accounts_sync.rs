@@ -261,13 +261,13 @@ pub fn start_sync_worker(
     account_id: String,
     server_url: String,
     email: String,
-    password: String,
+    password: keyvault_core::model::SecretString,
     pending_prefs: Option<keyvault_core::model::SyncAccountPrefs>,
     is_auto: bool,
 ) {
     let expected_endpoint = (server_url.clone(), email.clone());
     bus.spawn(move |bus| {
-        let result = Box::new(sync_worker_body(&server_url, &email, &password));
+        let result = Box::new(sync_worker_body(&server_url, &email, password.as_str()));
         bus.send(AppMsg::BitwardenSyncDone {
             epoch,
             account_id,

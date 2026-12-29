@@ -172,7 +172,11 @@ fn trigger_unlock_wakes_and_continues_on_supported_actions() {
     assert_eq!(rig.handler.calls(), 0);
     let r = rig.call(
         "passkeys-register",
-        json!({ "origin": "https://example.com", "triggerUnlock": "true" }),
+        json!({
+            "origin": "https://example.com",
+            "keys": [{ "id": "client-1", "key": "perm-key-b64" }],
+            "triggerUnlock": "true",
+        }),
     );
     assert_eq!(rig.handler.calls(), 1);
     assert_eq!(r["success"], "true", "UnlockableHandler 默认未接入 passkeys（官方契约 success=\"true\" + errorCode）");

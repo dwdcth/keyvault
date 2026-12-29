@@ -93,10 +93,17 @@ impl SessionHandler for PasskeysHandler {
     ) -> Result<crate::passkeys::PasskeysResponse, String> {
         crate::passkeys::assert_from(&mut self.store.lock().unwrap(), req)
     }
+    fn get_database_groups(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!([{"name": "Root", "uuid": "root", "children": []}]))
+    }
+    fn create_new_group(&self, name: &str) -> Option<(String, String)> {
+        Some((name.to_owned(), "uuid-new-group".to_owned()))
+    }
+    fn request_autotype(&self, search: &str) -> bool {
+        !search.is_empty()
+    }
     fn lock(&self) {}
 }
-
-/// 双端测试台：服务端会话 + 模拟客户端密钥（真实加解密）。
 struct TestRig<H: SessionHandler> {
     session: BrowserSession,
     client: SessionKeys,
@@ -550,16 +557,63 @@ fn invalid_json_returns_error_3() {
     assert_eq!(v["errorCode"], "3");
 }
 
-/// 未知 action → 明文错误帧（错误码 3）。
+/// 未知 action → 加密错误帧（错误码 3，携带递增 nonce 与 requestID）。
 #[test]
 fn unknown_action_rejected() {
     let mut rig = TestRig::new(FakeHandler { locked: false });
     let nonce = random_nonce();
     let inner = json!({"nonce": B64.encode(nonce)});
-    let frame = rig.encrypt_frame("frobnicate", inner, nonce);
+    let mut raw_val: Value = serde_json::from_str(&rig.encrypt_frame("frobnicate", inner, nonce)).unwrap();
+    raw_val["requestID"] = json!("req-42");
+    let frame = raw_val.to_string();
     let resp = rig.send_raw(&frame);
     assert_eq!(resp["action"], "frobnicate");
-    assert_eq!(resp["errorCode"], "3");
+    assert_eq!(resp["requestID"], "req-42");
+    assert_eq!(resp["nonce"], B64.encode(increment_nonce(&nonce)));
+    let pt = rig
+        .client
+        .open(&rig.server_public_b64, &increment_nonce(&nonce), &B64.decode(resp["message"].as_str().unwrap()).unwrap())
+        .unwrap();
+    let decoded: Value = serde_json::from_slice(&pt).unwrap();
+    assert_eq!(decoded["errorCode"], "3");
+    assert_eq!(decoded["success"], "false");
+
+    // 同一帧重放必须被 nonce 防重放窗口拒绝。
+    let replay = rig.send_raw(&frame);
+    assert_eq!(replay["errorCode"], "3");
+    assert_eq!(replay["error"], "nonce replay");
+    assert_eq!(replay["requestID"], "req-42");
+}
+
+#[test]
+fn groups_and_autotype_actions() {
+    let mut rig = TestRig::new(PasskeysHandler {
+        locked: false,
+        store: Mutex::new(Vec::new()),
+    });
+    // 未关联时拒绝分组操作。
+    let denied = rig.call("get-database-groups", json!({}));
+    assert_eq!(denied["success"], "false");
+
+    // 携带已关联 keys → 成功返回分组树。
+    let groups = rig.call(
+        "get-database-groups",
+        json!({"keys": [{"id": "client-1", "key": "perm-key-b64"}]}),
+    );
+    assert_eq!(groups["success"], "true");
+    assert_eq!(groups["groups"][0]["name"], "Root");
+
+    // 会话已关联后创建新分组成功。
+    let assoc = rig.call("test-associate", json!({"id": "client-1", "key": "perm-key-b64"}));
+    assert_eq!(assoc["success"], "true");
+    let created = rig.call("create-new-group", json!({"groupName": "工作/开发"}));
+    assert_eq!(created["success"], "true");
+    assert_eq!(created["name"], "工作/开发");
+    assert_eq!(created["uuid"], "uuid-new-group");
+
+    // request-autotype 放行。
+    let at = rig.call("request-autotype", json!({"search": "example.com"}));
+    assert_eq!(at["success"], "true");
 }
 
 /// 未交换密钥就发加密消息 → 解密失败路径（错误码 2）。
@@ -601,12 +655,15 @@ fn passkeys_official_wire_shape() {
                     "name": "alice",
                     "displayName": "Alice"
                 },
-                "pubKeyCredParams": [{"type": "public-key", "alg": -7}]
+                "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+                "extensions": {"credProps": true, "uvm": true}
             }
         }),
     );
     assert_eq!(r["success"], "true", "官方线 register 应成功: {r}");
     let cred = &r["response"];
+    assert_eq!(cred["clientExtensionResults"]["credProps"]["rk"], true);
+    assert_eq!(cred["clientExtensionResults"]["uvm"], json!([[1, 1, 1]]));
     assert_eq!(cred["type"], "public-key");
     let raw_id = cred["rawId"].as_str().unwrap();
     // base64url（无 `+/=`）且与旧形态 credentialId 解码同源。
@@ -620,12 +677,27 @@ fn passkeys_official_wire_shape() {
     // 兼容：旧 `passkeys_response` 并存。
     assert!(r["passkeys_response"]["credentialId"].is_string());
 
-    // passkeys-get 官方线：allowCredentials 的 base64url id 过滤。
+    // 未关联 keys 的 passkeys-get 必须被门禁拒绝（errorCode 11）。
     let raw_id_owned = raw_id.to_owned();
     let r = rig.call(
         "passkeys-get",
         json!({
             "origin": "https://example.com",
+            "publicKey": {
+                "challenge": B64.encode("get-no-keys"),
+                "rpId": "example.com"
+            }
+        }),
+    );
+    assert_eq!(r["errorCode"], "11");
+    assert_eq!(r["response"]["errorCode"], 11);
+
+    // passkeys-get 官方线：携带已关联 keys + allowCredentials 的 base64url id 过滤。
+    let r = rig.call(
+        "passkeys-get",
+        json!({
+            "origin": "https://example.com",
+            "keys": [{"id": "client-1", "key": "perm-key-b64"}],
             "publicKey": {
                 "challenge": B64.encode("get-challenge"),
                 "rpId": "example.com",

@@ -727,10 +727,18 @@ impl App for KeyVaultApp {
                 },
                 // Track C（watchtower 异步扫描回报）：直接替换报告。
                 AppMsg::WatchtowerDone { epoch, report } => {
+                    if epoch == self.lock_epoch {
+                        crate::views::watchtower::set_scanning(false);
+                    }
                     if self.stale_cloud_report_ignored(epoch) {
                         continue;
                     }
                     self.wt_report = Some(report);
+                }
+                AppMsg::UnlockDone {
+                    epoch, vault_path, from_biometric, toast_title, toast_body, result,
+                } => {
+                    self.handle_unlock_done(epoch, vault_path, from_biometric, toast_title, toast_body, *result);
                 }
                 AppMsg::RemoteSyncReady => crate::remote_sync_ui::drain(self),
                 // Wave 10 Track E：更新检查后台回报（静态槽 → 设置页展示）。

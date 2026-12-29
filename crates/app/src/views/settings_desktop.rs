@@ -34,11 +34,16 @@ fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ("en-US".to_owned(), "English (US)".to_owned()),
         ];
         form_row(ui, tr("语言"), |ui| {
-            if ui.select(&mut lang_val, &lang_opts).w(200).changed() {
-                app.cfg.language = lang_val.clone();
-                crate::i18n::set_lang(&lang_val);
-                app.save_cfg();
-            }
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.select(&mut lang_val, &lang_opts).w(200).changed() {
+                    app.cfg.language = lang_val.clone();
+                    crate::i18n::set_lang(&lang_val);
+                    app.save_cfg();
+                }
+                ui.text("（英文界面为实验性支持，部分详情与弹窗暂以中文显示）")
+                    .text_sm()
+                    .muted();
+            });
         });
 
         // 开机自启（文件 / 注册表操作即时生效；失败回滚不持久化，

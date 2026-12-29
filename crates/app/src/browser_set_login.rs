@@ -42,42 +42,46 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
                 item.password_changed_at = Some(now);
             }
             upsert_url(item, &req.url);
-            // 分组仅在 notes 为空时补记（绝不清掉既有备注）。
-            if !req.group.is_empty() && item.notes.is_empty() {
-                item.notes = format!("浏览器分组：{}", req.group);
+            // 分组映射为真实 folder_id（group_uuid 优先，其次按 group 路径查找/创建）。
+            let target_folder = resolve_target_folder(vault, req.group_uuid.as_deref(), &req.group);
+            if target_folder.is_some()
+                && let Some(item) = vault.item_mut(uuid)
+            {
+                item.folder_id = target_folder;
             }
-            item.updated_at = now;
+            if let Some(item) = vault.item_mut(uuid) {
+                item.updated_at = now;
+            }
             keyvault_core::bitwarden::sync::mark_dirty(vault, uuid);
         }
         None => {
             if vault.accounts.iter().any(|a| a.id == account_id && a.locked) {
                 return Err("账户已锁定，无法保存浏览器凭据".to_owned());
             }
-            let notes = if req.group.is_empty() {
-                String::new()
-            } else {
-                format!("浏览器分组：{}", req.group)
-            };
+            let folder_id = resolve_target_folder(vault, req.group_uuid.as_deref(), &req.group);
+            let default_name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| host_of(&req.url))
+                .or_else(|| (!req.login.is_empty()).then(|| req.login.clone()))
+                .unwrap_or_else(|| req.url.clone());
             let mut item = keyvault_core::model::VaultItem {
                 id: keyvault_core::model::Vault::new_uuid(),
                 account_id,
-                // 新条目 name 默认解析 host（KeePassXC 语义）；解析不出
-                // 回退 login，再回退原始 URL 文本。
-                name: host_of(&req.url)
-                    .or_else(|| {
-                        (!req.login.is_empty()).then(|| req.login.clone())
-                    })
-                    .unwrap_or_else(|| req.url.clone()),
+                name: default_name,
                 username: req.login.clone(),
                 password: keyvault_core::model::SecretString::new(&req.password),
                 urls: Vec::new(),
                 totp: None,
-                notes,
+                notes: String::new(),
                 tags: vec!["浏览器".to_owned()],
                 fields: Vec::new(),
                 attachments: Vec::new(),
                 kind: keyvault_core::model::ItemKind::Login(Default::default()),
-                folder_id: None,
+                folder_id,
                 favorite: false,
                 deleted: false,
                 deleted_at: None,
@@ -85,10 +89,10 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
                 password_changed_at: Some(now),
                 created_at: now,
                 updated_at: now,
-            reprompt: false,
-            archived_at: None,
-            password_history: Vec::new(),
-            uri_match_modes: Default::default(),
+                reprompt: false,
+                archived_at: None,
+                password_history: Vec::new(),
+                uri_match_modes: Default::default(),
             };
             upsert_url(&mut item, &req.url);
             keyvault_core::bitwarden::sync::mark_dirty(vault, &item.id.clone());
@@ -96,6 +100,100 @@ pub(super) fn set_login_item(app: &mut KeyVaultApp, req: &SetLoginRequest) -> Re
         }
     }
     app.save_vault().map_err(|e| e.to_string())
+}
+
+/// 构造 KeePassXC `get-database-groups` 分组树 JSON（含根组 `KeyVault`）。
+pub(super) fn database_groups_json(folders: &[keyvault_core::model::Folder]) -> serde_json::Value {
+    serde_json::json!([{
+        "name": "KeyVault",
+        "uuid": "00000000000000000000000000000000",
+        "children": build_group_children(folders, None),
+    }])
+}
+
+/// 创建或复用分组路径（支持 `"父/子"`），持久化后返回 `(末级名, uuid)`。
+pub(super) fn create_group(app: &mut KeyVaultApp, path: &str) -> Option<(String, String)> {
+    let vault = app.vault.as_mut()?;
+    let (name, id, created) = ensure_folder_path(vault, path)?;
+    if created && app.save_vault().is_err() {
+        return None;
+    }
+    Some((name, id))
+}
+
+fn build_group_children(
+    folders: &[keyvault_core::model::Folder],
+    parent_id: Option<&str>,
+) -> Vec<serde_json::Value> {
+    folders
+        .iter()
+        .filter(|f| f.parent_id.as_deref() == parent_id)
+        .map(|f| {
+            serde_json::json!({
+                "name": f.name,
+                "uuid": f.id,
+                "children": build_group_children(folders, Some(f.id.as_str())),
+            })
+        })
+        .collect()
+}
+
+fn ensure_folder_path(
+    vault: &mut keyvault_core::model::Vault,
+    path: &str,
+) -> Option<(String, String, bool)> {
+    let parts: Vec<&str> = path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut parent_id: Option<String> = None;
+    let mut last_name = String::new();
+    let mut last_id = String::new();
+    let mut created_any = false;
+    for part in parts {
+        if let Some(existing) = vault
+            .folders
+            .iter()
+            .find(|f| f.parent_id == parent_id && f.name == part)
+        {
+            last_name = existing.name.clone();
+            last_id = existing.id.clone();
+            parent_id = Some(last_id.clone());
+        } else {
+            let id = keyvault_core::model::Vault::new_uuid();
+            vault.folders.push(keyvault_core::model::Folder {
+                id: id.clone(),
+                name: part.to_owned(),
+                parent_id: parent_id.clone(),
+            });
+            last_name = part.to_owned();
+            last_id = id.clone();
+            parent_id = Some(id);
+            created_any = true;
+        }
+    }
+    Some((last_name, last_id, created_any))
+}
+
+fn resolve_target_folder(
+    vault: &mut keyvault_core::model::Vault,
+    group_uuid: Option<&str>,
+    group: &str,
+) -> Option<String> {
+    if let Some(uuid) = group_uuid.map(str::trim).filter(|s| !s.is_empty())
+        && vault.folders.iter().any(|f| f.id == uuid)
+    {
+        return Some(uuid.to_owned());
+    }
+    let trimmed = group.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    ensure_folder_path(vault, trimmed).map(|(_, id, _)| id)
 }
 
 /// URL upsert：请求 URL 非空时提升为主 URL（去重），既有其余 URL 原序
@@ -189,12 +287,18 @@ mod tests {
             login: "newuser".to_owned(),
             password: "全新密码".to_owned(),
             group: "工作分组".to_owned(),
+            group_uuid: None,
+            name: None,
             uuid: Some(id.clone()),
         };
         set_login_item(&mut app, &req).expect("set-login 更新");
         let item = app.vault.as_ref().unwrap().item(&id).unwrap();
-        // notes 保留（此前被「浏览器分组：…」整体覆盖）。
+        // notes 保留（此前被「浏览器分组：…」整体覆盖），分组写入 folder_id。
         assert_eq!(item.notes, "重要备注：勿删");
+        assert_eq!(
+            app.vault.as_ref().unwrap().folder_name(item.folder_id.as_deref()),
+            Some("工作分组")
+        );
         // URL upsert：请求 URL 提为主 URL，既有次要 URL 保留。
         assert_eq!(item.urls[0], "https://github.com/login");
         assert!(item.urls.contains(&"https://gist.github.com".to_owned()));
@@ -222,13 +326,16 @@ mod tests {
             login: "banshan".to_owned(),
             password: old_pw, // 同密码。
             group: "分组X".to_owned(),
+            group_uuid: None,
+            name: None,
             uuid: Some(id.clone()),
         };
         set_login_item(&mut app, &req).expect("set-login 更新");
-        let item = app.vault.as_ref().unwrap().item(&id).unwrap();
+        let vault = app.vault.as_ref().unwrap();
+        let item = vault.item(&id).unwrap();
         assert_eq!(item.password_changed_at, old_changed, "同密码不得刷新时间戳");
-        // demo 条目 notes 为空 → 分组补记生效。
-        assert_eq!(item.notes, "浏览器分组：分组X");
+        assert_eq!(item.notes, "", "分组应写入真实 folder_id 而非污染 notes");
+        assert_eq!(vault.folder_name(item.folder_id.as_deref()), Some("分组X"));
     }
 
     /// 新建条目：name 默认解析 host；password_changed_at = 创建时刻；带 URL。
@@ -241,6 +348,8 @@ mod tests {
             login: "alice".to_owned(),
             password: "pw".to_owned(),
             group: String::new(),
+            group_uuid: None,
+            name: None,
             uuid: None,
         };
         set_login_item(&mut app, &req).expect("set-login 新建");
@@ -262,6 +371,8 @@ mod tests {
             login: "bob".to_owned(),
             password: "pw".to_owned(),
             group: String::new(),
+            group_uuid: None,
+            name: None,
             uuid: None,
         };
         set_login_item(&mut app, &req2).expect("set-login 新建 2");
@@ -294,6 +405,26 @@ mod tests {
             Some(chrono::Utc::now() + chrono::Duration::days(30));
         let entries = vault_logins(&app, "https://github.com", None);
         assert!(entries.iter().any(|e| e.uuid == id && e.expired.is_none()));
+    }
+
+    #[test]
+    fn groups_json_create_and_login_kind_filter() {
+        let (mut app, _dir) = app_with_real_vault();
+        let (leaf, uuid) = create_group(&mut app, "公司/邮箱").expect("创建嵌套分组");
+        assert_eq!(leaf, "邮箱");
+        let groups = database_groups_json(&app.vault.as_ref().unwrap().folders);
+        let top = groups[0]["children"].as_array().unwrap();
+        assert!(top.iter().any(|n| n["name"] == "公司" && n["children"][0]["uuid"] == uuid));
+
+        // 非 Login 类型条目（如 Note）不得出现在 vault_logins 填充结果中。
+        let mut note = plain_login_item();
+        note.id = "note-secret".to_owned();
+        note.account_id = app.vault.as_ref().unwrap().primary_account().unwrap().id.clone();
+        note.kind = keyvault_core::model::ItemKind::Note;
+        note.urls = vec!["https://github.com".to_owned()];
+        app.vault.as_mut().unwrap().items.push(note);
+        let entries = vault_logins(&app, "https://github.com", None);
+        assert!(entries.iter().all(|e| e.uuid != "note-secret"));
     }
 
     /// upsert_url 纯函数：空请求 URL 保留全部；同值去重。
@@ -339,6 +470,8 @@ mod tests {
                 login: "evil".to_owned(),
                 password: "evil".to_owned(),
                 group: String::new(),
+                group_uuid: None,
+                name: None,
                 uuid: Some(id),
             },
         )

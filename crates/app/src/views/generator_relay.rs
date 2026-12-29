@@ -342,8 +342,17 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         ui.heading("生成邮箱别名");
 
+        let is_stalwart = provider == RelayProvider::Stalwart;
+        if is_stalwart {
+            ui.alert("Stalwart 暂不支持自动创建别名（无公开简洁 REST API），请改选其他服务商。")
+                .warning();
+        }
         let mut gen_btn = ui.button("生成邮箱别名").primary().w_fill().icon(IconName::Plus);
-        if state.busy {
+        if is_stalwart {
+            gen_btn = gen_btn
+                .disabled(true)
+                .tooltip("Stalwart 暂不支持自动创建邮箱别名");
+        } else if state.busy {
             gen_btn = gen_btn.disabled(true).tooltip("正在请求转发服务…");
         }
         if gen_btn.clicked() {

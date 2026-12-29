@@ -73,7 +73,7 @@ impl PairingState {
             self.active = None; // 惰性清理过期码
             return false;
         }
-        if active.code == presented {
+        if constant_time_eq::constant_time_eq(active.code.as_bytes(), presented.as_bytes()) {
             self.active = None; // 一次性：成功即销毁
             true
         } else {

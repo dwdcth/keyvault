@@ -47,12 +47,21 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let mut bridge_handle = None;
     if app_cfg.browser.enabled && app_cfg.daemon.browser_bridge {
         let socket = resolve_browser_socket(&app_cfg.browser.socket_path);
+        let gen_opts = keyvault_core::generator::PasswordOptions {
+            length: app_cfg.generator_opts.password_length,
+            upper: app_cfg.generator_opts.password_upper,
+            lower: app_cfg.generator_opts.password_lower,
+            digits: app_cfg.generator_opts.password_digits,
+            symbols: app_cfg.generator_opts.password_symbols,
+            exclude_ambiguous: app_cfg.generator_opts.password_exclude_ambiguous,
+        };
         let handler = DaemonBridgeHandler::new(
             Arc::clone(&state),
             Arc::clone(&hub),
             spawn.clone(),
             app_cfg.url_rules.blocked_uris.clone(),
-        );
+        )
+        .with_generator_opts(gen_opts);
         match keyvault_browser_bridge::server::start_server(
             Some(&socket),
             handler,

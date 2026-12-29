@@ -13,8 +13,8 @@ use cpui_desktop::{GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
 use keyvault_core::bitwarden::BitwardenClient;
 use keyvault_core::config::ThemeMode;
-use keyvault_core::model::{AccountKind, ItemKindTag, SecretString, SendItem, VaultItem};
-use keyvault_core::watchtower::{self, Check, WatchtowerOptions, WatchtowerReport};
+use keyvault_core::model::{ItemKindTag, SecretString, SendItem, VaultItem};
+use keyvault_core::watchtower::{Check, WatchtowerReport};
 use keyvault_core::{search::SearchFilter, store, CoreError};
 
 use crate::bus::UiBus;
@@ -108,6 +108,8 @@ pub struct KeyVaultApp {
     pub vault: Option<keyvault_core::model::Vault>,
     /// 是否处于锁定态。
     pub locked: bool,
+    /// 异步解锁进行中（Argon2id + 全库解密卸载至后台线程）。
+    pub unlock_busy: bool,
     /// 是否首次运行（文件不存在 → 引导创建）。
     pub first_run: bool,
 
@@ -323,6 +325,7 @@ impl KeyVaultApp {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             locked: true,
+            unlock_busy: false,
             first_run: !vault_path.exists(),
             tab: Tab::Vault,
             ssh_agent: crate::ssh_agent_ui::SshAgentUiState::default(),
@@ -469,125 +472,6 @@ impl KeyVaultApp {
             let tooltip = if self.locked { "KeyVault · 已锁定" } else { "KeyVault" };
             tray.set_tooltip(tooltip);
             tray.set_menu(&platform::build_tray_menu(self.locked, self.set_close_tray));
-        }
-    }
-
-    /// 以主密码解锁保险库文件。
-    pub fn try_unlock(&mut self, password: &str) -> Result<(), CoreError> {
-        let mut file = store::open(&self.vault_path)?;
-        let key = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf)?;
-        let vault = file.unlock_with_key(&key)?;
-        file.drop_ciphertext();
-        self.cached_master_key = Some(key);
-        self.vault_file = Some(file);
-        self.vault = Some(vault);
-        self.vault_rev += 1;
-        self.master_password = Some(SecretString::new(password));
-        self.locked = false;
-        let vp = self.vault_path.clone();
-        self.cfg.record_recent_vault(&vp);
-        self.save_cfg();
-        self.on_vault_unlocked();
-        self.refresh_watchtower();
-        Ok(())
-    }
-
-    /// 首次创建主密码并初始化空保险库（含本地默认账户）。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn try_create(&mut self, password: &str) -> Result<(), CoreError> {
-        let mut vault = keyvault_core::model::Vault::default();
-        vault.accounts.push(keyvault_core::model::Account {
-            id: keyvault_core::model::Vault::new_uuid(),
-            label: "本地保险库".to_owned(),
-            kind: AccountKind::Local,
-            color_seed: self.cfg.accent,
-            locked: false,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            last_sync_at: None,
-        });
-        let mut file = store::create(&self.vault_path, password, &vault)?;
-        self.cached_master_key =
-            keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
-        file.drop_ciphertext();
-        self.vault_file = Some(file);
-        self.vault = Some(vault);
-        self.vault_rev += 1;
-        self.master_password = Some(SecretString::new(password));
-        self.locked = false;
-        self.first_run = false;
-        let vp = self.vault_path.clone();
-        self.cfg.record_recent_vault(&vp);
-        self.save_cfg();
-        self.on_vault_unlocked();
-        Ok(())
-    }
-
-    /// 载入演示数据（用户点击触发 / 离屏验收）。
-    pub fn seed_demo(&mut self) {
-        let vault = crate::demo::demo_vault();
-        let password = crate::demo::DEMO_PASSWORD;
-        if let Ok(mut file) = store::create(&self.vault_path, password, &vault) {
-            self.cached_master_key =
-                keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf).ok();
-            file.drop_ciphertext();
-            self.vault_file = Some(file);
-            self.vault = Some(vault);
-            self.vault_rev += 1;
-            self.master_password = Some(SecretString::new(password));
-            self.locked = false;
-            self.first_run = false;
-            self.on_vault_unlocked();
-            self.refresh_watchtower();
-            self.push_toast(ToastTone::Info, "演示数据就绪", "已载入示例条目，可随意浏览");
-        }
-    }
-
-    /// 立即保存保险库（重新加密 + 原子写 + 备份轮换）。
-    ///
-    /// Wave 8：优先复用缓存的主密钥走 `relock_with_key`（免二次 Argon2id）；
-    /// 缓存缺失时回退主密码现派生。`vault` / `vault_file` 不可用即返回
-    /// `Err`（此前 `vault_file` 为 `None` 时静默成功的路径会让调用方误以为
-    /// 已落盘——错误必须向上传播由 UI 提示）。
-    pub fn save_vault(&mut self) -> Result<(), CoreError> {
-        // 修订号递增：过滤缓存随之失效（所有内容变更路径都经过本方法）。
-        self.vault_rev += 1;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| CoreError::other("保险库未解锁"))?;
-        let file = self
-            .vault_file
-            .as_ref()
-            .ok_or_else(|| CoreError::other("保险库文件句柄不可用"))?;
-        if let Some(key) = self.cached_master_key.as_ref() {
-            file.relock_with_key(vault, key)?;
-        } else {
-            let password = self
-                .master_password
-                .as_ref()
-                .map(SecretString::as_str)
-                .ok_or_else(|| CoreError::other("主密码不可用"))?;
-            let key = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf)?;
-            file.relock_with_key(vault, &key)?;
-        }
-        self.toast_ok("已保存", "保险库已加密写入并轮换备份");
-        Ok(())
-    }
-
-    /// 重跑安全体检（弱密码 zxcvbn + 在线 HIBP 命中集 + 已泄露前缀）。
-    pub fn refresh_watchtower(&mut self) {
-        if let Some(vault) = &self.vault {
-            let opts = WatchtowerOptions {
-                weak_score_max: self.wt_weak_score_max,
-                expiring_days: self.wt_expiring_days,
-                // 离线前缀模式保留字段（当前恒空）；在线 HIBP 命中集由 worker 回写。
-                compromised_prefixes: Default::default(),
-                compromised_items: self.wt_hibp_items.clone(),
-            };
-            let extras = crate::views::watchtower::extras_from_cfg(
-                &self.cfg.watchtower_opts, crate::views::watchtower::normalized_rp_ids(vault));
-            self.wt_report = Some(watchtower::scan_with(&vault.items, &opts, &extras));
         }
     }
 

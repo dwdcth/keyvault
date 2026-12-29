@@ -26,7 +26,7 @@ use std::os::unix::net::UnixListener;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -144,17 +144,23 @@ pub fn start_server<H: SessionHandler + 'static>(
         let socket_path = socket_path
             .map(Path::to_path_buf)
             .unwrap_or_else(default_socket_path);
-        // 移除遗留 socket 文件（bind 会因文件已存在而失败；NotFound 忽略）。
-        // 仅 Unix——Windows 命名管道命名空间由内核管理，无文件清理概念
-        // （严禁对 `\\.\pipe\...` remove_file）。
-        let _ = fs::remove_file(&socket_path);
+        // 若 socket 已存在且可连接，说明已有存活的 KeyVault / KeePassXC 实例在监听，
+        // 拒绝覆写以免静默抢占并打断对端；仅在陈旧遗留文件（连接失败）时清理。
+        if socket_path.exists() {
+            if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
+                return Err(BridgeError::Protocol(
+                    "浏览器桥接 Socket 已被其他 KeyVault 或 KeePassXC 实例占用".to_owned(),
+                ));
+            }
+            let _ = fs::remove_file(&socket_path);
+        }
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(SOCKET_FILE_MODE))?;
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
-        let handler = Arc::new(Mutex::new(handler));
+        let handler = Arc::new(handler);
         let accept_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("browser-bridge-accept".to_owned())
@@ -183,7 +189,7 @@ pub fn start_server<H: SessionHandler + 'static>(
 
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
-        let handler = Arc::new(Mutex::new(handler));
+        let handler = Arc::new(handler);
         let accept_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("browser-bridge-accept".to_owned())
@@ -203,7 +209,7 @@ pub fn start_server<H: SessionHandler + 'static>(
 fn accept_loop<H: SessionHandler + 'static>(
     listener: UnixListener,
     stop: &AtomicBool,
-    handler: &Arc<Mutex<H>>,
+    handler: &Arc<H>,
     active: &Arc<AtomicUsize>,
     max_connections: usize,
 ) {
@@ -256,7 +262,7 @@ fn accept_loop<H: SessionHandler + 'static>(
 fn accept_loop_pipe<H: SessionHandler + 'static>(
     listener: win_pipe::PipeListener,
     stop: &AtomicBool,
-    handler: &Arc<Mutex<H>>,
+    handler: &Arc<H>,
     active: &Arc<AtomicUsize>,
     max_connections: usize,
 ) {
@@ -328,7 +334,7 @@ fn try_admit(active: &AtomicUsize, max_connections: usize) -> bool {
 /// 断开本连接，服务端与其他连接不受影响。
 fn serve_connection<S: Read + Write, H: SessionHandler + 'static>(
     mut stream: S,
-    handler: &Arc<Mutex<H>>,
+    handler: &Arc<H>,
 ) {
     let mut session = BrowserSession::new();
     loop {
@@ -338,12 +344,8 @@ fn serve_connection<S: Read + Write, H: SessionHandler + 'static>(
             // 非 UTF-8：断开。
             Err(_) => return,
         };
-        // 回调串行（SessionHandler: Send；Mutex 跨连接共享）。
-        let response = match handler.lock() {
-            Ok(guard) => session.handle_frame(&frame, &*guard),
-            // 其他连接线程 panic 导致锁中毒：本连接拒绝服务并断开。
-            Err(_) => return,
-        };
+        // 按连接并发调用（SessionHandler: Send + Sync），单个连接阻塞不拖累其他连接。
+        let response = session.handle_frame(&frame, handler.as_ref());
         if protocol::write_frame(&mut stream, &response).is_err() {
             return;
         }
@@ -522,5 +524,26 @@ mod tests {
         let resp = read_frame(&mut ok).unwrap();
         assert!(resp.contains("publicKey"));
         handle.stop();
+    }
+
+    /// 存活 socket 冲突保护：第二个 start_server 必须报错且不破坏首个实例。
+    #[test]
+    fn live_socket_refuses_overwrite() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("busy.sock");
+        let h1 = start_server(Some(&socket), NullHandler, 4).unwrap();
+        let err = start_server(Some(&socket), NullHandler, 4).expect_err("应拒绝覆盖存活 socket");
+        assert!(err.to_string().contains("占用"), "意外错误: {err}");
+        let mut client = UnixStream::connect(&socket).unwrap();
+        let frame = json!({
+            "action": "change-public-keys",
+            "publicKey": base64::engine::general_purpose::STANDARD.encode([0_u8; 32]),
+            "clientID": "still-alive",
+            "nonce": base64::engine::general_purpose::STANDARD.encode([4_u8; 24]),
+        })
+        .to_string();
+        write_frame(&mut client, &frame).unwrap();
+        assert!(read_frame(&mut client).unwrap().contains("success"));
+        h1.stop();
     }
 }

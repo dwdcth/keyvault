@@ -17,6 +17,7 @@ const ALL_MODAL_KEYS: &[&str] = &[
     "quick_search",
     "reprompt_verify",
     "browser_pair",
+    "browser_passkey",
     "ssh_sign_approval",
     "bw_sync_pw",
     "bw_2fa",
@@ -72,6 +73,8 @@ fn any_modal_pending_or_open(app: &KeyVaultApp, ui: &Ui<'_>) -> bool {
         || app.modal_export_open
         || app.bw_sync_target.is_some()
         || app.sync_conflicts.open
+        || app.browser.pending_pairing.is_some()
+        || app.browser.pending_passkey.is_some()
         || app.quick_search_trigger
         || any_modal_open(ui)
 }
@@ -283,5 +286,83 @@ mod tests {
             assert_eq!(hint, "Ctrl+K");
             assert_eq!(shint, "Ctrl+Shift+C");
         }
+    }
+
+    /// 自动扫描 views/ 下所有 `ui.dialog(...)` / `ui.sheet(...)` 键名（含常量引用），
+    /// 确保没有遗漏登记在 `ALL_MODAL_KEYS` 中。
+    #[test]
+    fn all_view_dialog_keys_are_registered() {
+        let views_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut files = Vec::new();
+        let mut stack = vec![views_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("read_to_string");
+            if text.contains("all_view_dialog_keys_are_registered") {
+                continue;
+            }
+            let consts = collect_str_consts(&text);
+            for key in extract_dialog_keys(&text, &consts) {
+                if !ALL_MODAL_KEYS.contains(&key.as_str()) {
+                    missing.push(format!("{}: {key}", path.display()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "未登记到 ALL_MODAL_KEYS 的弹窗键：{missing:?}");
+    }
+
+    fn collect_str_consts(text: &str) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        for line in text.lines() {
+            let s = line.trim();
+            let Some(rest) = s
+                .strip_prefix("const ")
+                .or_else(|| s.strip_prefix("pub const "))
+                .or_else(|| s.strip_prefix("pub(crate) const "))
+            else {
+                continue;
+            };
+            let Some((lhs, rhs)) = rest.split_once(':') else { continue };
+            let Some((_, val)) = rhs.split_once('=') else { continue };
+            let val = val.trim().trim_end_matches(';').trim();
+            if let Some(lit) = val.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                map.insert(lhs.trim().to_owned(), lit.to_owned());
+            }
+        }
+        map
+    }
+
+    fn extract_dialog_keys(
+        text: &str,
+        consts: &std::collections::HashMap<String, String>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for needle in ["ui.dialog(", "ui.sheet("] {
+            let mut rest = text;
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                rest = after;
+                let Some(end) = after.find(')') else { break };
+                let arg = after[..end].trim();
+                if let Some(lit) = arg.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                    if !lit.is_empty() && !lit.contains("...") {
+                        out.push(lit.to_owned());
+                    }
+                } else if let Some(val) = consts.get(arg) {
+                    out.push(val.clone());
+                }
+            }
+        }
+        out
     }
 }

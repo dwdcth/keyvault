@@ -225,6 +225,14 @@ impl DaemonState {
     }
 
     /// 强密码生成（不落库；不要求解锁）。
+    pub fn generate_with_options(
+        &self,
+        opts: &keyvault_core::generator::PasswordOptions,
+    ) -> Result<String, String> {
+        keyvault_core::generator::generate_password(opts).map_err(|e| e.to_string())
+    }
+
+    /// 强密码生成（LAN 兼容入口）。
     pub fn generate(&self, params: &GenerateParams) -> Result<String, String> {
         let opts = keyvault_core::generator::PasswordOptions {
             length: params.length,
@@ -234,7 +242,33 @@ impl DaemonState {
             symbols: params.symbols,
             exclude_ambiguous: params.exclude_ambiguous,
         };
-        keyvault_core::generator::generate_password(&opts).map_err(|e| e.to_string())
+        self.generate_with_options(&opts)
+    }
+
+    /// 构造 KeePassXC `get-database-groups` 分组树 JSON（含根组 `KeyVault`）。
+    pub fn database_groups(&self) -> Option<serde_json::Value> {
+        let guard = lock(&self.inner);
+        let vault = guard.vault.as_ref()?;
+        let children = build_group_children(&vault.folders, None);
+        Some(serde_json::json!([{
+            "name": "KeyVault",
+            "uuid": "00000000000000000000000000000000",
+            "children": children,
+        }]))
+    }
+
+    /// 创建或复用分组路径（支持 `"父/子"`），持久化后返回 `(末级名, uuid)`。
+    pub fn create_new_group(&self, path: &str) -> Option<(String, String)> {
+        let result = {
+            let mut guard = lock(&self.inner);
+            let vault = guard.vault.as_mut()?;
+            ensure_folder_path(vault, path)?
+        };
+        let (name, uuid, created) = result;
+        if created && self.save_vault().is_err() {
+            return None;
+        }
+        Some((name, uuid))
     }
 
     /// 数据库稳定标识：保险库文件路径 SHA-256 hex（与 app 侧完全一致；锁定 → 空串）。
@@ -288,6 +322,17 @@ impl DaemonState {
                         item.urls.push(req.url.clone());
                     }
                     item.updated_at = now;
+                    // 若请求显式指定 group_uuid / group，则映射到真实 folder_id。
+                    let target_folder = resolve_target_folder(
+                        vault,
+                        req.group_uuid.as_deref(),
+                        &req.group,
+                    );
+                    if target_folder.is_some()
+                        && let Some(item) = vault.item_mut(uuid)
+                    {
+                        item.folder_id = target_folder;
+                    }
                     Some(uuid.clone())
                 }
                 None => {
@@ -295,27 +340,34 @@ impl DaemonState {
                         return Err("账户已锁定，无法保存浏览器凭据".to_owned());
                     }
                     let now = Utc::now();
-                    let notes = if req.group.is_empty() {
-                        String::new()
-                    } else {
-                        format!("浏览器分组：{}", req.group)
-                    };
+                    let folder_id = resolve_target_folder(
+                        vault,
+                        req.group_uuid.as_deref(),
+                        &req.group,
+                    );
+                    let default_name = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| host_of_url(&req.url))
+                        .unwrap_or_else(|| req.login.clone());
                     let urls = if req.url.is_empty() { Vec::new() } else { vec![req.url.clone()] };
                     vault.items.push(VaultItem {
                         id: Vault::new_uuid(),
                         account_id,
-                        // 新条目默认名：URL host（解析失败回退登录名）。
-                        name: host_of_url(&req.url).unwrap_or_else(|| req.login.clone()),
+                        name: default_name,
                         username: req.login.clone(),
                         password: SecretString::new(&req.password),
                         urls,
                         totp: None,
-                        notes,
+                        notes: String::new(),
                         tags: vec!["浏览器".to_owned()],
                         fields: Vec::new(),
                         attachments: Vec::new(),
                         kind: keyvault_core::model::ItemKind::Login(Default::default()),
-                        folder_id: None,
+                        folder_id,
                         favorite: false,
                         deleted: false,
                         deleted_at: None,
@@ -323,10 +375,10 @@ impl DaemonState {
                         password_changed_at: Some(now),
                         created_at: now,
                         updated_at: now,
-                    reprompt: false,
-                    archived_at: None,
-                    password_history: Vec::new(),
-                    uri_match_modes: Default::default(),
+                        reprompt: false,
+                        archived_at: None,
+                        password_history: Vec::new(),
+                        uri_match_modes: Default::default(),
                     });
                     None
                 }
@@ -586,13 +638,88 @@ fn to_get_item(item: &VaultItem) -> proto::GetItem {
         id: item.id.clone(),
         name: item.name.clone(),
         username: item.username.clone(),
-        password: item.password.as_str().to_owned(),
+        password: SecretString::new(item.password.as_str()),
         urls: item.urls.clone(),
         notes: item.notes.clone(),
         totp_uri: item.totp.as_ref().map(totp::to_otpauth_url),
         tags: item.tags.clone(),
         updated_at: item.updated_at.to_rfc3339(),
     }
+}
+
+/// 递归构建分组树 JSON 子节点。
+fn build_group_children(
+    folders: &[keyvault_core::model::Folder],
+    parent_id: Option<&str>,
+) -> Vec<serde_json::Value> {
+    folders
+        .iter()
+        .filter(|f| f.parent_id.as_deref() == parent_id)
+        .map(|f| {
+            serde_json::json!({
+                "name": f.name,
+                "uuid": f.id,
+                "children": build_group_children(folders, Some(f.id.as_str())),
+            })
+        })
+        .collect()
+}
+
+/// 按 `"父/子"` 路径复用或新建文件夹，返回 `(末级名, uuid, 是否新建)`。
+fn ensure_folder_path(vault: &mut Vault, path: &str) -> Option<(String, String, bool)> {
+    let parts: Vec<&str> = path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut parent_id: Option<String> = None;
+    let mut last_name = String::new();
+    let mut last_id = String::new();
+    let mut created_any = false;
+    for part in parts {
+        if let Some(existing) = vault
+            .folders
+            .iter()
+            .find(|f| f.parent_id == parent_id && f.name == part)
+        {
+            last_name = existing.name.clone();
+            last_id = existing.id.clone();
+            parent_id = Some(last_id.clone());
+        } else {
+            let id = Vault::new_uuid();
+            vault.folders.push(keyvault_core::model::Folder {
+                id: id.clone(),
+                name: part.to_owned(),
+                parent_id: parent_id.clone(),
+            });
+            last_name = part.to_owned();
+            last_id = id.clone();
+            parent_id = Some(id);
+            created_any = true;
+        }
+    }
+    Some((last_name, last_id, created_any))
+}
+
+/// 解析目标 folder_id：`group_uuid` 优先，其次按 `group` 路径查找/创建。
+fn resolve_target_folder(
+    vault: &mut Vault,
+    group_uuid: Option<&str>,
+    group: &str,
+) -> Option<String> {
+    if let Some(uuid) = group_uuid.map(str::trim).filter(|s| !s.is_empty())
+        && vault.folders.iter().any(|f| f.id == uuid)
+    {
+        return Some(uuid.to_owned());
+    }
+    let trimmed = group.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    ensure_folder_path(vault, trimmed).map(|(_, id, _)| id)
 }
 
 /// 备份目录：配置自定义目录，否则保险库同目录 `backups/`。
@@ -659,133 +786,5 @@ fn rollback_sign_count(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use keyvault_browser_bridge::passkeys::PasskeysPayload;
-    use keyvault_core::config::BackupConfig;
-    use keyvault_core::model::{Account, AccountKind, Vault};
-
-    /// 最小可解锁保险库（一个本地账户，零条目）。
-    fn minimal_vault() -> Vault {
-        let now = Utc::now();
-        Vault {
-            accounts: vec![Account {
-                id: "acct-local".to_owned(),
-                label: "本地保险库".to_owned(),
-                kind: AccountKind::Local,
-                color_seed: 7,
-                locked: false,
-                created_at: now,
-                updated_at: now,
-                last_sync_at: None,
-            }],
-            folders: Vec::new(),
-            items: Vec::new(),
-            sends: Vec::new(),
-            sync_state: Default::default(),
-            passkeys: Vec::new(),
-        }
-    }
-
-    /// 注册请求载荷（example.com / alice）。
-    fn register_payload() -> PasskeysPayload {
-        PasskeysPayload {
-            url: Some("https://example.com".to_owned()),
-            rp_id: Some("example.com".to_owned()),
-            user_name: Some("alice".to_owned()),
-            ..PasskeysPayload::default()
-        }
-    }
-
-    /// 断言请求载荷（credential_ids 空 = 该 RP 首条）。
-    fn get_payload() -> PasskeysPayload {
-        PasskeysPayload {
-            url: Some("https://example.com".to_owned()),
-            rp_id: Some("example.com".to_owned()),
-            ..PasskeysPayload::default()
-        }
-    }
-
-    /// 临时目录里建一个最小保险库并返回路径。
-    fn make_vault(dir: &std::path::Path) -> std::path::PathBuf {
-        let path = dir.join("passkeys.kvlt");
-        store::create(&path, "pw", &minimal_vault()).expect("建库失败");
-        path
-    }
-
-    #[test]
-    fn passkeys_register_get_and_persistence() {
-        let dir = tempfile::tempdir().expect("tempdir 失败");
-        let path = make_vault(dir.path());
-        let state = DaemonState::new(&path, 15, BackupConfig::default()).expect("状态构建失败");
-
-        // 未解锁：register / get 均拒绝且文案为协议契约的 "Database not opened"。
-        assert_eq!(
-            state.passkeys_register(&register_payload()).unwrap_err(),
-            "Database not opened"
-        );
-        assert_eq!(
-            state.passkeys_get(&get_payload()).unwrap_err(),
-            "Database not opened"
-        );
-
-        // 解锁后注册成功。
-        state.unlock("pw").expect("解锁失败");
-        let reg = state.passkeys_register(&register_payload()).expect("注册失败");
-        assert!(!reg.credential_id.is_empty());
-        assert!(reg.attestation_object.is_some());
-        assert!(reg.client_data_json.is_some());
-
-        // 断言成功且 sign_count 逐次递增（1 → 2）。
-        let got1 = state.passkeys_get(&get_payload()).expect("断言 1 失败");
-        assert_eq!(got1.sign_count, Some(1));
-        assert!(got1.signature.is_some());
-        let got2 = state.passkeys_get(&get_payload()).expect("断言 2 失败");
-        assert_eq!(got2.sign_count, Some(2));
-
-        // 持久化：重开保险库文件解锁后仍能看到该 passkey。
-        drop(state);
-        let vault = store::open(&path)
-            .expect("重开保险库失败")
-            .unlock("pw")
-            .expect("二次解锁失败");
-        assert_eq!(vault.passkeys.len(), 1);
-        assert_eq!(vault.passkeys[0].rp_id, "example.com");
-        assert_eq!(vault.passkeys[0].user_name, "alice");
-        // 断言计数也已落盘（最后一次 get 为 2）。
-        assert_eq!(vault.passkeys[0].sign_count, 2);
-    }
-
-    #[test]
-    fn passkeys_handler_blocks_blacklisted_origin() {
-        use keyvault_browser_bridge::SessionHandler;
-
-        use crate::browser_host::DaemonBridgeHandler;
-        use crate::prompt::{PromptHub, SpawnConfig};
-
-        let dir = tempfile::tempdir().expect("tempdir 失败");
-        let path = make_vault(dir.path());
-        let state = std::sync::Arc::new(
-            DaemonState::new(&path, 15, BackupConfig::default()).expect("状态构建失败"),
-        );
-        let handler = DaemonBridgeHandler::new(
-            state,
-            std::sync::Arc::new(PromptHub::new()),
-            SpawnConfig::default(),
-            vec!["https://example.com".to_owned()],
-        );
-        // 黑名单 origin → "Site is blocked"（先于解锁态检查）。
-        let mut req = register_payload();
-        req.url = Some("https://example.com/login".to_owned());
-        assert_eq!(handler.passkeys_register(&req).unwrap_err(), "Site is blocked");
-        assert_eq!(handler.passkeys_get(&req).unwrap_err(), "Site is blocked");
-        // 非黑名单 origin → 不被黑名单拦截（此时未解锁 → Database not opened）。
-        let mut ok_req = register_payload();
-        ok_req.url = Some("https://other.org".to_owned());
-        ok_req.rp_id = Some("other.org".to_owned());
-        assert_eq!(
-            handler.passkeys_register(&ok_req).unwrap_err(),
-            "Database not opened"
-        );
-    }
-}
+#[path = "state_tests.rs"]
+mod tests;

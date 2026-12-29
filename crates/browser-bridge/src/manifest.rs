@@ -216,6 +216,11 @@ pub fn install_manifest(
         fs::create_dir_all(parent)?;
     }
     fs::write(&path, manifest_json(kind, exe_path).as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    }
     #[cfg(windows)]
     {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};
@@ -477,7 +482,7 @@ mod tests {
         }
     }
 
-    /// 安装状态查询（Unix：文件存在性；与安装 / 卸载状态一致）。
+    /// 安装状态查询（Unix：文件存在性 + 0o644 权限；与安装 / 卸载状态一致）。
     #[test]
     fn is_manifest_installed_reflects_install_state() {
         let dir = TempDir::new().unwrap();
@@ -485,6 +490,16 @@ mod tests {
         assert!(!is_manifest_installed(kind, dir.path()));
         install_manifest(kind, dir.path(), "/bin/x").unwrap();
         assert!(is_manifest_installed(kind, dir.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(manifest_path(kind, dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o644, "manifest 权限应固定为 0o644");
+        }
         uninstall_manifest(kind, dir.path()).unwrap();
         assert!(!is_manifest_installed(kind, dir.path()));
     }

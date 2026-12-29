@@ -20,6 +20,7 @@ const MAX_AUTO_SYNC_FAILURES: u32 = 3;
 const MIN_BACKOFF_MINS: u32 = 5;
 const MAX_BACKOFF_SECS: u64 = 60 * 60;
 const PUSH_DEBOUNCE: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 struct AttemptState {
@@ -30,6 +31,7 @@ struct AttemptState {
 #[derive(Default)]
 struct Tracker {
     epoch: u64,
+    last_poll: Option<Instant>,
     attempts: HashMap<String, AttemptState>,
     push_fingerprints: HashMap<String, u64>,
     push_due: HashMap<String, Instant>,
@@ -39,6 +41,7 @@ impl Tracker {
     fn sync_epoch(&mut self, lock_epoch: u64) {
         if self.epoch != lock_epoch {
             self.epoch = lock_epoch;
+            self.last_poll = None;
             self.attempts.clear();
             self.push_fingerprints.clear();
             self.push_due.clear();
@@ -318,6 +321,11 @@ pub fn poll(app: &mut KeyVaultApp) {
             ..Tracker::default()
         });
         tracker.sync_epoch(app.lock_epoch);
+        // 节流：每秒最多扫描一次待推送指纹，避免 60fps 帧循环空转 O(N)。
+        if tracker.last_poll.is_some_and(|t| now.saturating_duration_since(t) < POLL_INTERVAL) {
+            return;
+        }
+        tracker.last_poll = Some(now);
         let mut picked_pull = None;
         let mut picked_push = None;
         for account in &vault.accounts {
@@ -348,7 +356,7 @@ pub fn poll(app: &mut KeyVaultApp) {
                     account.id.clone(),
                     server_url.clone(),
                     email.clone(),
-                    pw.as_str().to_owned(),
+                    pw.clone(),
                 ));
             }
             if prefs.auto_sync && vault.sync_mode(&account.id) == SyncMode::Bidirectional {

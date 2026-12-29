@@ -115,6 +115,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         };
         ui.dialog(DIALOG_ID).title("修改账户").children(|ui| {
             let mut submitted = false;
+            let mut kind_invalid = false;
+            ui.scroll().w_fill().h(300.0).gap(10).children(|ui| {
             field(ui, "显示名称", |ui| {
                 submitted |= ui
                     .text_input(&mut draft.label)
@@ -162,7 +164,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
 
             // 按账户类型显示专属字段。
-            let kind_invalid = match &mut draft.kind {
+            kind_invalid = match &mut draft.kind {
                 KindDraft::Local => {
                     ui.text("本地保险库账户：仅可修改显示名称与标识色。")
                         .text_sm()
@@ -222,6 +224,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     false
                 }
             };
+            });
 
             let can_save = !draft.label.trim().is_empty() && !kind_invalid;
             let mut cancel = false;

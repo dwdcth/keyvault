@@ -316,20 +316,25 @@ async fn generate(State(st): State<ConnState>, _auth: Authed, body: Bytes) -> Re
     if let Err(msg) = validate_generate_length(params.length) {
         return api_error(StatusCode::BAD_REQUEST, msg);
     }
-    match st.backend.generate(&params) {
-        Ok(value) => api_json(StatusCode::OK, &serde_json::json!({ "value": value })),
-        Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
+    let backend = std::sync::Arc::clone(&st.backend);
+    match tokio::task::spawn_blocking(move || backend.generate(&params)).await {
+        Ok(Ok(value)) => api_json(StatusCode::OK, &serde_json::json!({ "value": value })),
+        Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "密码生成任务中断"),
     }
 }
 
-/// `GET /api/export`：批量 `export_all` 单次取全（Wave 8 P0-12：消除
-/// 「逐条 get」的 N+1 锁往返）；`read_only` **或** `hide_export` → 403。
+/// `GET /api/export`：批量 `export_all` 经 `spawn_blocking` 单次取全，
+/// 避免大库 JSON 序列化与全量读取阻塞 tokio worker。
 async fn export(State(st): State<ConnState>, auth: Authed) -> Response {
     if auth.device.read_only || auth.device.hide_export {
         return api_error(StatusCode::FORBIDDEN, "无导出权限");
     }
-    let items = st.backend.export_all();
-    api_json(StatusCode::OK, &items)
+    let backend = std::sync::Arc::clone(&st.backend);
+    match tokio::task::spawn_blocking(move || backend.export_all()).await {
+        Ok(items) => api_json(StatusCode::OK, &items),
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "导出任务中断"),
+    }
 }
 
 /// `POST /api/logout`：吊销自身 Token → 204。

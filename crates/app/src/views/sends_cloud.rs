@@ -283,6 +283,7 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
     let mut remove_pw = false;
     let mut cancel = false;
     ui.dialog("cloud_send_edit").title("编辑云端 Send").children(|ui| {
+        ui.scroll().w_fill().h(360.0).gap(10).children(|ui| {
         crate::views::modals::field(ui, "名称", |ui| {
             ui.text_input(&mut draft.name).w_fill();
         });
@@ -303,6 +304,7 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
         });
         ui.switch(&mut draft.disabled, "停用该 Send（链接暂不可访问）");
         ui.switch(&mut draft.hide_email, "隐藏我的邮箱（hideEmail，保存后生效）");
+        });
         ui.row().w_fill().gap(8).justify_end().children(|ui| {
             if ui.button("移除访问口令").danger().small().clicked() {
                 remove_pw = true;

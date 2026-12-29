@@ -132,6 +132,21 @@ pub enum AppMsg {
         /// 体检报告。
         report: WatchtowerReport,
     },
+    /// 后台解锁完成（Argon2id + 全库解密移出 UI 线程）。
+    UnlockDone {
+        /// 派发时的锁定纪元（不匹配则丢弃）。
+        epoch: u64,
+        /// 发起解锁时的保险库路径快照。
+        vault_path: std::path::PathBuf,
+        /// 是否来自生物识别自动解锁（`BadPassword` 时需清理陈旧密钥环凭据）。
+        from_biometric: bool,
+        /// 解锁成功 Toast 标题。
+        toast_title: String,
+        /// 解锁成功 Toast 内容。
+        toast_body: String,
+        /// 解锁载荷或错误（装箱避免拉高 `AppMsg` 栈尺寸）。
+        result: Box<Result<UnlockedVaultData, keyvault_core::error::CoreError>>,
+    },
     /// 远端 `.kvlt` 同步（WebDAV / 同步文件夹）结果已就绪（唤醒 UI 线程 drain）。
     RemoteSyncReady,
     /// 更新检查完成（Wave 10 P1-28b；设置页按钮显式触发，默认不联网）。
@@ -155,6 +170,28 @@ pub enum SshAgentEvent {
         /// 审批回传通道（`true` = 允许）。
         reply: mpsc::Sender<bool>,
     },
+}
+
+/// 后台解锁成功载荷（手写 `Debug` 遮蔽主密钥与主密码）。
+pub struct UnlockedVaultData {
+    /// 已剥离密文的保险库文件句柄。
+    pub vault_file: keyvault_core::store::VaultFile,
+    /// 解密后的明文保险库。
+    pub vault: keyvault_core::model::Vault,
+    /// 缓存的主密钥（用于后续写回免二次 Argon2id）。
+    pub master_key: keyvault_core::crypto::MasterKey,
+    /// 主密码（`SecretString` Drop 零化）。
+    pub master_password: keyvault_core::model::SecretString,
+}
+
+impl std::fmt::Debug for UnlockedVaultData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnlockedVaultData")
+            .field("items", &self.vault.items.len())
+            .field("master_key", &"[REDACTED]")
+            .field("master_password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// 拉取同步 worker 的完成载荷：登录会话 + 解密后的远端状态。
@@ -231,6 +268,18 @@ pub enum BrowserRequestKind {
         /// 请求负载（浏览器协议形态）。
         request: keyvault_browser_bridge::protocol::SetLoginRequest,
     },
+    /// 获取数据库分组树。
+    GetDatabaseGroups,
+    /// 创建分组（支持 `"父/子"` 路径）。
+    CreateNewGroup {
+        /// 分组名或路径。
+        name: String,
+    },
+    /// 请求全局 Auto-Type。
+    RequestAutoType {
+        /// 搜索域名/关键词。
+        search: String,
+    },
     /// 锁定保险库。
     Lock,
     /// WebAuthn 注册 Passkey（Wave 7）。
@@ -270,6 +319,12 @@ pub enum BrowserReply {
     SetLoginOk,
     /// set-login 错误文本。
     SetLoginErr(String),
+    /// 分组树 JSON（`None` = 锁定或无分组）。
+    DatabaseGroups(Option<serde_json::Value>),
+    /// 新建分组结果 `(末级名, uuid)`。
+    CreatedGroup(Option<(String, String)>),
+    /// Auto-Type 请求是否已派发。
+    AutoTypeAck(bool),
     /// 锁定完成（`lock-database` 回复）。
     LockedOk,
     /// Passkey 注册 / 断言成功（协议响应）。

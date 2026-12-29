@@ -27,10 +27,14 @@ pub struct DaemonBridgeHandler {
     /// Blocked URIs 黑名单（Wave 4，`[url_rules]` 段；命中页面永不自动填充）。
     blocked_uris: Vec<String>,
     pairings_path: PathBuf,
-    /// 已配对浏览器（内存态，批准时追加并持久化）。
-    pairings: Mutex<Vec<PairedClient>>,
+    /// 已配对浏览器（内存态，批准时追加并持久化；按磁盘 mtime 同步 app 侧变更）。
+    pairings: Mutex<(Option<std::time::SystemTime>, Vec<PairedClient>)>,
+    /// 用户生成器选项（对齐 KeePassXC `generate-password` 语义）。
+    gen_opts: keyvault_core::generator::PasswordOptions,
     /// `trigger_unlock` 等待解锁上限（单测可缩短）。
     unlock_wait: Duration,
+    /// `passkeys_*` 审批等待上限（单测可缩短）。
+    passkey_wait: Duration,
 }
 
 impl DaemonBridgeHandler {
@@ -42,6 +46,7 @@ impl DaemonBridgeHandler {
         blocked_uris: Vec<String>,
     ) -> Self {
         let pairings_path = bridge::pairing::pairings_default_path();
+        let mtime = std::fs::metadata(&pairings_path).and_then(|m| m.modified()).ok();
         let pairings = bridge::pairing::load_pairings(&pairings_path);
         Self {
             state,
@@ -49,15 +54,63 @@ impl DaemonBridgeHandler {
             spawn,
             blocked_uris,
             pairings_path,
-            pairings: Mutex::new(pairings),
+            pairings: Mutex::new((mtime, pairings)),
+            gen_opts: keyvault_core::generator::PasswordOptions::default(),
             unlock_wait: PAIR_WAIT,
+            passkey_wait: PAIR_WAIT,
         }
+    }
+
+    /// 注入用户生成器选项（从 config.toml `[generator_opts]` 载入）。
+    pub fn with_generator_opts(
+        mut self,
+        opts: keyvault_core::generator::PasswordOptions,
+    ) -> Self {
+        self.gen_opts = opts;
+        self
     }
 
     #[cfg(test)]
     pub(crate) fn with_unlock_wait(mut self, wait: Duration) -> Self {
         self.unlock_wait = wait;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_passkey_wait(mut self, wait: Duration) -> Self {
+        self.passkey_wait = wait;
+        self
+    }
+
+    /// 磁盘 mtime 变化时重载配对列表，确保 app/daemon 互通。
+    fn sync_pairings_from_disk(
+        &self,
+        guard: &mut (Option<std::time::SystemTime>, Vec<PairedClient>),
+    ) {
+        let mtime = std::fs::metadata(&self.pairings_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime != guard.0 {
+            guard.1 = bridge::pairing::load_pairings(&self.pairings_path);
+            guard.0 = mtime;
+        }
+    }
+
+    /// 经 PromptHub 请求 Passkey 用户确认（UI 不在场且禁拉起时立即取消）。
+    fn confirm_passkey_prompt(&self, kind: &str, summary: String) -> bool {
+        let can_spawn = self.hub.should_spawn(&self.spawn);
+        if !self.hub.ui_present() && !can_spawn {
+            return false;
+        }
+        let (pid, rx) = self.hub.register(kind, summary);
+        if can_spawn {
+            self.spawn.try_spawn(&pid);
+        }
+        let approved = matches!(rx.recv_timeout(self.passkey_wait), Ok(true));
+        if !approved {
+            let _ = self.hub.respond(&pid, false);
+        }
+        approved
     }
 }
 
@@ -130,20 +183,25 @@ impl SessionHandler for DaemonBridgeHandler {
         }
         match rx.recv_timeout(PAIR_WAIT) {
             Ok(true) => {
-                let mut list = self
+                let mut guard = self
                     .pairings
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let id = bridge::pairing::next_id(&list);
-                list.push(PairedClient {
+                self.sync_pairings_from_disk(&mut guard);
+                let id = bridge::pairing::next_id(&guard.1);
+                guard.1.push(PairedClient {
                     id: id.clone(),
                     id_key: id_key.to_owned(),
                     key: key.to_owned(),
                     name: None,
                     paired_at: Utc::now(),
                 });
-                if let Err(e) = bridge::pairing::save_pairings(&self.pairings_path, &list) {
+                if let Err(e) = bridge::pairing::save_pairings(&self.pairings_path, &guard.1) {
                     eprintln!("[keyvaultd] 浏览器配对持久化失败：{e}");
+                } else {
+                    guard.0 = std::fs::metadata(&self.pairings_path)
+                        .and_then(|m| m.modified())
+                        .ok();
                 }
                 Some(id)
             }
@@ -153,8 +211,9 @@ impl SessionHandler for DaemonBridgeHandler {
     }
 
     fn is_associated(&self, id: &str, key: &str) -> bool {
-        let list = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter().any(|p| p.id == id && p.id_key == key)
+        let mut guard = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_pairings_from_disk(&mut guard);
+        guard.1.iter().any(|p| p.id == id && p.id_key == key)
     }
 
     fn get_logins(&self, url: &str, submit_url: Option<&str>) -> Vec<LoginEntry> {
@@ -174,12 +233,13 @@ impl SessionHandler for DaemonBridgeHandler {
                 .filter(|a| a.locked)
                 .map(|a| a.id.as_str())
                 .collect();
-            // matcher 内部已按逐 URL / 条目级 url_match 模式与等价域名匹配并排除回收站。
+            // 仅返回 Login 类型条目（排除 SSH Key / Env / Note），并按域名规则匹配。
             vault
                 .items
                 .iter()
                 .filter(|item| {
-                    !locked_accounts.contains(item.account_id.as_str())
+                    matches!(item.kind, keyvault_core::model::ItemKind::Login(_))
+                        && !locked_accounts.contains(item.account_id.as_str())
                         && bridge::matcher::item_matches_domains(
                             item,
                             url,
@@ -243,21 +303,46 @@ impl SessionHandler for DaemonBridgeHandler {
     }
 
     fn generate_password(&self) -> String {
-        let opts = keyvault_core::generator::PasswordOptions::default();
-        keyvault_core::generator::generate_password(&opts).unwrap_or_default()
+        keyvault_core::generator::generate_password(&self.gen_opts).unwrap_or_default()
     }
 
     fn set_login(&self, req: &SetLoginRequest) -> Result<(), String> {
         self.state.set_login(req)
     }
 
+    fn get_database_groups(&self) -> Option<serde_json::Value> {
+        self.state.database_groups()
+    }
+
+    fn create_new_group(&self, name: &str) -> Option<(String, String)> {
+        self.state.create_new_group(name)
+    }
+
     fn passkeys_register(
         &self,
         req: &bridge::passkeys::PasskeysPayload,
     ) -> Result<bridge::passkeys::PasskeysResponse, String> {
-        // 黑名单先行（Wave 4 契约：命中 origin 永不放行 passkeys 流程）。
+        // 黑名单先行（命中 origin 永不放行 passkeys 流程）。
         if req.url.as_deref().is_some_and(|u| url_match::is_blocked(&self.blocked_uris, u)) {
             return Err("Site is blocked".to_owned());
+        }
+        let rp_id = self.state.with_vault(|vault| {
+            let Some(vault) = vault else {
+                return Err("Database not opened".to_owned());
+            };
+            bridge::passkeys::validate_register_request(&vault.passkeys, req)
+        })?;
+        let user = req
+            .user_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user");
+        if !self.confirm_passkey_prompt(
+            "browser_passkey_register",
+            format!("浏览器请求创建通行密钥：{rp_id}（{user}）"),
+        ) {
+            return Err("request canceled".to_owned());
         }
         self.state.passkeys_register(req)
     }
@@ -268,6 +353,22 @@ impl SessionHandler for DaemonBridgeHandler {
     ) -> Result<bridge::passkeys::PasskeysResponse, String> {
         if req.url.as_deref().is_some_and(|u| url_match::is_blocked(&self.blocked_uris, u)) {
             return Err("Site is blocked".to_owned());
+        }
+        let (rp_id, count) = self.state.with_vault(|vault| {
+            let Some(vault) = vault else {
+                return Err("Database not opened".to_owned());
+            };
+            let (rp_id, matches) = bridge::passkeys::matching_credentials(&vault.passkeys, req)?;
+            if matches.is_empty() {
+                return Err("no matching credential".to_owned());
+            }
+            Ok((rp_id, matches.len()))
+        })?;
+        if !self.confirm_passkey_prompt(
+            "browser_passkey_get",
+            format!("浏览器请求使用通行密钥登录：{rp_id}（{count} 个候选）"),
+        ) {
+            return Err("request canceled".to_owned());
         }
         self.state.passkeys_get(req)
     }
@@ -379,6 +480,8 @@ mod tests {
             login: login.to_owned(),
             password: password.to_owned(),
             group: "分组A".to_owned(),
+            group_uuid: None,
+            name: None,
             uuid: uuid.map(str::to_owned),
         }
     }
@@ -438,7 +541,11 @@ mod tests {
             let created = vault.items.iter().find(|i| i.username == "alice").expect("新条目缺失");
             assert_eq!(created.name, "shop.example.org", "默认名应为 URL host");
             assert_eq!(created.urls, ["https://shop.example.org/signin".to_owned()]);
-            assert_eq!(created.notes, "浏览器分组：分组A");
+            assert_eq!(created.notes, "");
+            assert!(
+                vault.folder_name(created.folder_id.as_deref()) == Some("分组A"),
+                "分组应映射为真实 folder_id"
+            );
             assert!(created.password_changed_at.is_some());
         });
 
@@ -593,5 +700,61 @@ mod tests {
         assert!(handler_wait.trigger_unlock(), "并发解锁后应立即返回 true");
         assert!(worker.join().expect("worker"), "等待期间应登记 browser_unlock 提示");
         assert!(handler_wait.hub.snapshot().is_empty(), "解锁后应清理提示");
+    }
+
+    #[test]
+    fn passkeys_require_prompt_approval_and_logins_filter_kind() {
+        let mut vault = vault_with_login();
+        let mut note = vault.items[0].clone();
+        note.id = "item-note".to_owned();
+        note.kind = keyvault_core::model::ItemKind::Note;
+        vault.items.push(note);
+        let (_state, handler) = setup(vault);
+        let handler = handler.with_passkey_wait(Duration::from_secs(2));
+
+        // 非 Login 条目不得混入 get_logins。
+        let logins = handler.get_logins("https://example.com", None);
+        assert!(logins.iter().any(|e| e.uuid == "item-login"));
+        assert!(logins.iter().all(|e| e.uuid != "item-note"));
+
+        // UI 不在场且禁拉起 → passkeys_register 立即返回 request canceled。
+        let reg_req = bridge::passkeys::PasskeysPayload {
+            url: Some("https://example.com".to_owned()),
+            rp_id: Some("example.com".to_owned()),
+            user_name: Some("alice".to_owned()),
+            ..bridge::passkeys::PasskeysPayload::default()
+        };
+        assert_eq!(handler.passkeys_register(&reg_req).unwrap_err(), "request canceled");
+
+        // UI 在场但拒绝 → 返回 request canceled。
+        handler.hub.touch();
+        let hub_deny = Arc::clone(&handler.hub);
+        let t_deny = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Some(p) = hub_deny.snapshot().into_iter().find(|p| p.kind == "browser_passkey_register") {
+                    let _ = hub_deny.respond(&p.id, false);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+        assert_eq!(handler.passkeys_register(&reg_req).unwrap_err(), "request canceled");
+        assert!(t_deny.join().unwrap());
+
+        // UI 在场且批准 → 注册成功。
+        let hub_ok = Arc::clone(&handler.hub);
+        let t_ok = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Some(p) = hub_ok.snapshot().into_iter().find(|p| p.kind == "browser_passkey_register") {
+                    let _ = hub_ok.respond(&p.id, true);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+        assert!(handler.passkeys_register(&reg_req).is_ok());
+        assert!(t_ok.join().unwrap());
     }
 }

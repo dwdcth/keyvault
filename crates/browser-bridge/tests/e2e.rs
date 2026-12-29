@@ -313,15 +313,6 @@ impl TestClient {
         inner
     }
 
-    /// 加密发送一条 inner（真实加密），返回响应帧 JSON（不解密——供负例
-    /// 读取明文错误帧）。
-    fn transact_raw(&mut self, action: &str, inner: Value) -> Value {
-        let nonce = random_nonce();
-        let frame = self.encrypted_frame(action, inner, nonce);
-        protocol::write_frame(&mut self.stream, &frame).unwrap();
-        self.read_frame_json()
-    }
-
     /// 构造一条加密帧（inner 的 nonce 自动置为外层同值）。
     fn encrypted_frame(&self, action: &str, mut inner: Value, nonce: [u8; 24]) -> String {
         inner["action"] = json!(action);
@@ -589,11 +580,11 @@ fn rejects_unknown_action_and_wrong_client_id() {
     let mut client = TestClient::connect(&socket);
     client.change_public_keys("test-client");
 
-    // 未知 action（合法加密）。
-    let resp = client.transact_raw("frobnicate", json!({}));
-    assert_eq!(resp["action"], "frobnicate");
-    assert_eq!(resp["errorCode"], "3");
-    assert!(resp["message"].is_null());
+    // 未知 action（合法加密）：回加密错误帧（errorCode 3 + success "false"）。
+    let r = client.transact("frobnicate", json!({}));
+    assert_eq!(r["action"], "frobnicate");
+    assert_eq!(r["errorCode"], "3");
+    assert_eq!(r["success"], "false");
 
     // clientID 不匹配（密文合法，仅 clientID 顶替为别的会话身份）。
     let nonce = random_nonce();
