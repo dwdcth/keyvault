@@ -1747,3 +1747,4 @@ AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子）	AES-256-GCM (NIS
 无法压缩	Cannot compact
 请先解锁保险库	Unlock the vault first
 压缩失败	Compaction failed
+关闭窗口（按设置最小化到托盘或退出）	Close window (minimize to tray or quit per setting)

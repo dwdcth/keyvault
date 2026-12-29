@@ -97,6 +97,8 @@ impl App for KeyVaultApp {
             self.touch_auto_lock();
         }
 
+        // 平台原生关闭窗口快捷键（macOS ⌘W / Windows & Linux Alt+F4），走 request_close。
+        crate::views::keyboard::handle_close_window_shortcut(ui);
         // Wave 7.5 Track C：服务代理模式激活时整窗接管（不进本地锁定 /
         // 壳层渲染流；「切换本地模式」deactivate 后自然回落本地锁定页）。
         if crate::views::daemon_vault::is_active() {

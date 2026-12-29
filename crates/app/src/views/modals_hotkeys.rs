@@ -6,7 +6,7 @@ use cpui::{Style, Ui};
 use crate::app::KeyVaultApp;
 use crate::i18n::tr;
 use crate::platform;
-use crate::views::keyboard::{key_hint, shift_key_hint};
+use crate::views::keyboard::{close_window_key_hint, key_hint, shift_key_hint};
 
 /// 快捷键速查弹窗（每帧无条件声明）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
@@ -38,6 +38,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         cheat_row(ui, &kh_r, tr("重新生成结果 / 重新安全体检"));
         cheat_row(ui, &sh_gen_c, tr("复制当前生成结果（生成器页）"));
         cheat_row(ui, &kh_l, tr("立即锁定保险库"));
+        cheat_row(ui, close_window_key_hint(), tr("关闭窗口（按设置最小化到托盘或退出）"));
         cheat_row(ui, &kh_help, tr("打开本快捷键速查"));
 
         ui.separator();

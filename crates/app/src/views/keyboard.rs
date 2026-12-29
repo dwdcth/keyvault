@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(target_os = "macos"))]
+use cpui::Key;
 use cpui::{Shortcut, Ui};
 
 use crate::app::{KeyVaultApp, Tab};
@@ -57,6 +59,38 @@ pub(crate) fn shift_key_hint(key: &str) -> String {
         format!("⌘⇧{key}")
     } else {
         format!("Ctrl+Shift+{key}")
+    }
+}
+
+/// 平台原生关闭窗口快捷键（macOS 为 `⌘W`，Windows/Linux 为 `Alt+F4`）。
+pub(crate) fn close_window_shortcut() -> Shortcut {
+    #[cfg(target_os = "macos")]
+    {
+        Shortcut::command('w')
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Shortcut::new(Key::F4).alt()
+    }
+}
+
+/// 平台感知的关闭窗口快捷键展示文案。
+pub(crate) fn close_window_key_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘W"
+    } else {
+        "Alt+F4"
+    }
+}
+
+/// 处理平台原生关闭窗口快捷键（统一走 `ui.request_close()`，完整触发
+/// `App::close_requested` → 最小化到托盘 / macOS 隐藏 Dock / `lock_on_close`）。
+pub(crate) fn handle_close_window_shortcut(ui: &mut Ui<'_>) -> bool {
+    if ui.shortcut_pressed(close_window_shortcut()) {
+        ui.request_close();
+        true
+    } else {
+        false
     }
 }
 
@@ -287,6 +321,48 @@ mod tests {
             assert_eq!(hint, "Ctrl+K");
             assert_eq!(shint, "Ctrl+Shift+C");
         }
+    }
+
+    #[test]
+    fn close_window_shortcut_requests_close_per_platform() {
+        struct CloseApp(bool);
+        impl cpui::App for CloseApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0 |= handle_close_window_shortcut(ui);
+            }
+        }
+
+        let sc = close_window_shortcut();
+        if cfg!(target_os = "macos") {
+            assert_eq!(sc, Shortcut::command('w'));
+            assert_eq!(close_window_key_hint(), "⌘W");
+        } else {
+            assert_eq!(sc, Shortcut::new(Key::F4).alt());
+            assert_eq!(close_window_key_hint(), "Alt+F4");
+        }
+
+        let mut target = cpui::Offscreen::new(320.0, 120.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut app = CloseApp(false);
+
+        ctx.input.push_shortcut(sc);
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(app.0);
+        assert!(out.request_close, "必须经 request_close 触发 close_requested");
+        assert!(!out.close_window, "不得绕过 close_requested 直接 close_window");
+
+        // 非目标快捷键（非 macOS 下含 Ctrl+W，全平台含 Cmd/Ctrl+K）不得触发关闭。
+        let unrelated = if cfg!(target_os = "macos") {
+            Shortcut::command('k')
+        } else {
+            Shortcut::command('w')
+        };
+        app.0 = false;
+        ctx.input.push_shortcut(unrelated);
+        let out2 = ctx.frame(&mut target, &mut app);
+        assert!(!app.0);
+        assert!(!out2.request_close);
+        assert!(!out2.close_window);
     }
 
     /// 自动扫描 views/ 下所有 `ui.dialog(...)` / `ui.sheet(...)` 键名（含常量引用），

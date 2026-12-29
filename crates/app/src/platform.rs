@@ -97,7 +97,7 @@ pub fn shortcut_display(raw: &str) -> String {
         .join("+")
 }
 
-/// 构建托盘图标：64×64 中式横梁铜锁（墨玉底 + 古金拱梁 + 横锁身 + 丁字竖孔），
+/// 构建托盘图标：64×64 中式横梁铜锁（青瓷天青底 + 古金拱梁 + 横锁身 + 丁字竖孔），
 /// 纯 Rust 像素 SDF 光栅化（带抗锯齿，零外部依赖）。
 pub fn tray_icon() -> Option<Bitmap> {
     const SIZE: u32 = 64;
@@ -125,28 +125,28 @@ pub fn tray_icon() -> Option<Bitmap> {
             let ny = (y as f32 + 0.5) / scale * 2.0 - 1.0;
             let mut px = [0.0_f32; 4];
 
-            // 1. 墨玉圆角方底 + 古金细边。
+            // 1. 青瓷天青圆角方底 + 浅青瓷细边（亮/暗菜单栏均清晰）。
             let outer = sd_round_box(nx, ny, 0.94, 0.94, 0.42);
             let outer_a = cov(outer);
             if outer_a > 0.0 {
                 let diag = ((nx + ny + 2.0) * 0.25).clamp(0.0, 1.0);
-                // 外缘古金镶边。
+                // 外缘温润青瓷描边。
                 blend(
                     &mut px,
-                    lerp(0.91, 0.49, diag),
-                    lerp(0.78, 0.34, diag),
-                    lerp(0.48, 0.13, diag),
-                    outer_a * 0.85,
+                    lerp(0.82, 0.44, diag),
+                    lerp(0.93, 0.74, diag),
+                    lerp(0.90, 0.69, diag),
+                    outer_a * 0.92,
                 );
-                // 内层深墨玉底。
+                // 内层宋代青瓷天青渐变底（#ECFCF9 → #87DBD0）。
                 let inner = sd_round_box(nx, ny, 0.88, 0.88, 0.37);
                 let inner_a = cov(inner);
                 if inner_a > 0.0 {
                     blend(
                         &mut px,
-                        lerp(0.11, 0.04, diag),
-                        lerp(0.23, 0.09, diag),
-                        lerp(0.22, 0.10, diag),
+                        lerp(0.925, 0.529, diag),
+                        lerp(0.988, 0.859, diag),
+                        lerp(0.976, 0.816, diag),
                         inner_a,
                     );
                 }
@@ -183,7 +183,7 @@ pub fn tray_icon() -> Option<Bitmap> {
             let shadow = sd_round_box(nx - 0.02, ny - 0.33, 0.72, 0.335, 0.12);
             let sha = cov(shadow);
             if sha > 0.0 {
-                blend(&mut px, 0.01, 0.03, 0.04, sha * 0.52);
+                blend(&mut px, 0.08, 0.33, 0.31, sha * 0.32);
             }
             let body_out = sd_round_box(nx, ny - 0.27, 0.745, 0.36, 0.13);
             let boa = cov(body_out);
