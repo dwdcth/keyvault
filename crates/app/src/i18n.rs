@@ -65,7 +65,6 @@ pub fn tr(key: &'static str) -> &'static str {
 }
 
 /// 动态键翻译查找（适用于运行时拼接或非 `'static` 键）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn tr_dyn(key: &str) -> Cow<'_, str> {
     if is_en()
         && let Some(&en) = dict_en().get(key)
@@ -205,5 +204,40 @@ mod tests {
         set_lang("en");
         assert_eq!(lang(), "en-US");
         set_lang("zh-CN");
+    }
+
+    #[test]
+    fn dynamic_kind_and_main_field_labels_exist_in_tsv() {
+        use keyvault_core::model::ItemKindTag;
+        let map = dict_en();
+        let kind_tags = [
+            ItemKindTag::All,
+            ItemKindTag::Login,
+            ItemKindTag::Card,
+            ItemKindTag::Identity,
+            ItemKindTag::Note,
+            ItemKindTag::SshKey,
+            ItemKindTag::Env,
+            ItemKindTag::BankAccount,
+            ItemKindTag::DriversLicense,
+            ItemKindTag::Passport,
+            ItemKindTag::GpgKey,
+        ];
+        for tag in kind_tags {
+            assert!(
+                map.contains_key(tag.label()),
+                "ItemKindTag label 缺失于 i18n_en.tsv: {:?}",
+                tag.label()
+            );
+        }
+        for label in [
+            "密码", "卡号", "备注", "账号", "姓名", "邮箱", "公钥", "变量值", "驾照号", "护照号",
+            "指纹",
+        ] {
+            assert!(
+                map.contains_key(label),
+                "main_field label 缺失于 i18n_en.tsv: {label:?}"
+            );
+        }
     }
 }

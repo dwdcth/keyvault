@@ -187,6 +187,50 @@ pub fn delete(vault_path: &Path, meta: &AttachmentMeta) -> Result<(), CoreError>
     }
 }
 
+/// 尽力批量删除附件密文文件，返回成功（含幂等不存在）的条数。
+pub fn delete_many(vault_path: &Path, metas: &[AttachmentMeta]) -> usize {
+    let mut removed = 0usize;
+    for meta in metas {
+        if delete(vault_path, meta).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 清理附件目录中不再被任何条目引用的孤儿 UUID 密文文件。
+///
+/// 安全红线：仅删除文件名合法为 UUID 的常规文件，跳过 `.tmp` 与任何非 UUID 文件。
+pub fn prune_orphans(vault_path: &Path, vault: &Vault) -> Result<usize, CoreError> {
+    let dir = attachments_dir(vault_path);
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let live: std::collections::HashSet<&str> = vault
+        .items
+        .iter()
+        .flat_map(|item| item.attachments.iter().map(|att| att.id.as_str()))
+        .collect();
+    let mut removed = 0usize;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".tmp") || uuid::Uuid::parse_str(name_str).is_err() {
+            continue;
+        }
+        if !live.contains(name_str) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// 文本预览：≤256 KiB 且 UTF-8 合法 → `Some(text)`；否则 `None`。
 ///
 /// 超限或二进制不视为错误（`Ok(None)`）；密文缺失 / 解密失败仍按 [`read`]
@@ -416,5 +460,67 @@ mod tests {
         }
         assert!(decoy.is_file(), "目录外文件不得被删除");
         assert_eq!(std::fs::read(&decoy).expect("读诱饵"), b"decoy");
+    }
+
+    #[test]
+    fn delete_many_and_prune_orphans_preserve_live_and_non_uuid_files() {
+        let tmp = tempdir().expect("临时目录");
+        let vault_path = tmp.path().join("vault.kvlt");
+        let key = test_key();
+        let live_meta = upload(&vault_path, &key, "i1", "live.txt", "text/plain", b"live").unwrap();
+        let dead_meta = upload(&vault_path, &key, "i2", "dead.txt", "text/plain", b"dead").unwrap();
+        let orphan_meta = upload(&vault_path, &key, "i3", "orphan.txt", "text/plain", b"orp").unwrap();
+        let dir = attachments_dir(&vault_path);
+        let user_file = dir.join("README.txt");
+        let tmp_file = dir.join(format!("{}.tmp", Vault::new_uuid()));
+        std::fs::write(&user_file, b"keep").unwrap();
+        std::fs::write(&tmp_file, b"inflight").unwrap();
+
+        let bad_meta = AttachmentMeta {
+            id: "../escape".to_owned(),
+            name: "bad".to_owned(),
+            mime: "text/plain".to_owned(),
+            size_bytes: 1,
+        };
+        assert_eq!(delete_many(&vault_path, &[dead_meta.clone(), bad_meta]), 1);
+        assert!(!dir.join(&dead_meta.id).exists());
+        assert!(dir.join(&live_meta.id).is_file());
+        assert!(dir.join(&orphan_meta.id).is_file());
+
+        let mut vault = Vault::default();
+        let item = crate::model::VaultItem {
+            id: "i1".to_owned(),
+            account_id: "a1".to_owned(),
+            name: "item".to_owned(),
+            username: String::new(),
+            password: crate::model::SecretString::new(""),
+            urls: Vec::new(),
+            totp: None,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: Vec::new(),
+            attachments: vec![live_meta.clone()],
+            kind: crate::model::ItemKind::Note,
+            folder_id: None,
+            favorite: false,
+            deleted: false,
+            deleted_at: None,
+            expires_at: None,
+            password_changed_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            reprompt: false,
+            archived_at: None,
+            password_history: Vec::new(),
+            uri_match_modes: Default::default(),
+            custom_icon: None,
+        };
+        vault.items.push(item);
+
+        assert_eq!(prune_orphans(&vault_path, &vault).unwrap(), 1);
+        assert!(dir.join(&live_meta.id).is_file(), "被引用附件必须保留");
+        assert!(!dir.join(&orphan_meta.id).exists(), "孤儿 UUID 附件应被清理");
+        assert!(user_file.is_file(), "非 UUID 文件不得删除");
+        assert!(tmp_file.is_file(), ".tmp 文件不得删除");
     }
 }

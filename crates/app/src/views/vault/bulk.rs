@@ -484,6 +484,18 @@ pub fn action_bar(
     if purge_confirmed {
         let purge_ids: Vec<String> = selected.to_vec();
         let purge_plan = crate::views::accounts_sync::prepare_remote_purge(app, &purge_ids);
+        let removed_attachments: Vec<keyvault_core::model::AttachmentMeta> = app
+            .vault
+            .as_ref()
+            .map(|vault| {
+                vault
+                    .items
+                    .iter()
+                    .filter(|item| selected_set.contains(&item.id))
+                    .flat_map(|item| item.attachments.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         let purged = selected.len();
         if let Some(vault) = app.vault.as_mut() {
             vault.items.retain(|item| !selected_set.contains(&item.id));
@@ -500,10 +512,11 @@ pub fn action_bar(
             app,
             tr("已彻底删除"),
             if is_en() { format!("Permanently deleted {purged} items") } else { format!("{purged} 项已永久删除，无法恢复") },
-        )
-            && let Some(plan) = purge_plan
-        {
-            plan.dispatch();
+        ) {
+            app.cleanup_purged_attachments(&removed_attachments);
+            if let Some(plan) = purge_plan {
+                plan.dispatch();
+            }
         }
     }
 

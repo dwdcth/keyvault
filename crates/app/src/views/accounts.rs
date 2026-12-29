@@ -383,11 +383,16 @@ fn dispatch_delete(app: &mut KeyVaultApp, pending: Vec<String>) {
 /// 确认删除账户：连同名下条目一并移除，修剪同步映射与匹配的云端会话，
 /// 清理悬空选中并落盘（`render_delete_confirm` 的确认按钮调用）。
 pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
+    let mut removed_attachments = Vec::new();
     if let Some(vault) = app.vault.as_mut() {
         let removed: Vec<&keyvault_core::model::VaultItem> = vault
             .items
             .iter()
             .filter(|item| item.account_id == id)
+            .collect();
+        removed_attachments = removed
+            .iter()
+            .flat_map(|item| item.attachments.iter().cloned())
             .collect();
         // 修剪同步映射：被删条目的 cipher 映射一并移除（防悬空映射在下次
         // 同步 / 推送时复活幽灵条目）。
@@ -425,8 +430,9 @@ pub fn confirm_delete_account(app: &mut KeyVaultApp, id: &str) {
             app.vault_selected = None;
         }
     }
-    if let Err(e) = app.save_vault() {
-        app.toast_err(tr("保存失败"), e.to_string());
+    match app.save_vault() {
+        Ok(()) => app.cleanup_purged_attachments(&removed_attachments),
+        Err(e) => app.toast_err(tr("保存失败"), e.to_string()),
     }
     app.refresh_watchtower();
     app.toast_ok(tr("账户已删除"), tr("账户、条目与同步映射已一并移除"));

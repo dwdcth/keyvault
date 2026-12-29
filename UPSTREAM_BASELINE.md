@@ -1,51 +1,32 @@
-# UPSTREAM_BASELINE — 上游基准锚点与长期维护基线
+# UPSTREAM_BASELINE — 协议互操作基线与独立演进治理
 
-> **本文档定位：对标差距跟踪文档，不是复刻承诺。**
-> 它记录本仓功能对标的三大上游锚点（版本 / 对标面 / Clean-Room 纪律边界）、
-> 依赖升级（`cargo update` / `cargo audit`）的例行检查清单，以及新功能按小模块
-> 接入的标准流程。它**不**承诺逐项复刻上游、更不承诺 UI 层面的任何像素级对齐——
-> 「对标」的语义始终是：对齐上游**公开文档所描述的功能行为**，在本仓的安全模型
-> 与工程红线内独立实现。差距要不要追，唯一裁判是第 4 节的三条判据。
+> **当前定位：KeyVault 已完成早期功能追赶阶段，现已转入独立产品路线与自主更新节奏。**
+> 本文档明确区分两件事：
+> 1. **必须保持兼容的外部协议互操作基线**（Browser Bridge、Bitwarden API、KDBX4）；
+> 2. **已彻底脱钩的历史功能参考来源**（`AChep/keyguard-app`），不再做逐项功能追赶。
+>
+> 同时保留依赖升级检查清单、小模块架构红线与 v1 / v2 / v3 独立演进路线。
 
 ---
 
-## 1. 三大上游基准锚点
+## 1. 互操作基线与脱钩边界
 
-| # | 上游 | 锚点版本 | 对标面（公开文档描述的功能行为） | 本仓对应实现 |
-|---|---|---|---|---|
-| 1 | `AChep/keyguard-app` | **v3.15.0（2026-12-22）** | 桌面密码管理器全功能矩阵与交互范式：密码库 / 生成器 / Watchtower / Sends / 多账户 / URL 规则 / 批量操作 / 迁移导入 / 自动备份 / 常驻服务 / 局域网共享等。Wave 4 曾对照其公开文档站 `keyguard.dev/docs/` 侧边栏约 50 项文档目录做全量桌面功能审计 | Wave 0 → 5.6 全波次功能面 |
-| 2 | **KeePassXC-Browser 协议** | **2.7.0** | Native Messaging 扩展协议：4 字节小端长度头 JSON 帧 + Unix Domain Socket + NaCl `crypto_box` 会话加密；动作 `change-public-keys` / `get-databasehash` / `associate` / `test-associate` / `get-logins` / `get-totp` / `generate-password` / `set-login` / `lock-database` 及 passkeys 系列；nonce 小端加一响应规则 | `crates/browser-bridge`（协议常量 `PROTOCOL_VERSION = "2.7.0"`）+ `keyvault-browser-host` 二进制 |
-| 3 | **Bitwarden / Vaultwarden API** | 当前线上 REST API（服务滚动更新，无独立版本号，以接口实际行为为准） | `POST /api/accounts/prelogin`（KDF 类型与参数探测）、`POST /identity/connect/token`（登录 + 2FA 回调）、`GET /api/sync`（ciphers / folders / collections 解密合并）、ciphers 增删改（含软删除）、Sends 系列；`EncString` 加密形态 `0.`（AES-256-CBC）/ `2.`（AES-256-CBC + HMAC-SHA256）/ `4.`（RSA-2048-OAEP） | `crates/core/src/bitwarden/`（reqwest rustls + RustCrypto 独立实现） |
+### 1.1 协议互操作基线（冻结接口，保持兼容）
 
-### Clean-Room 纪律（每条锚点均适用；违反任何一条即为破坏净室边界）
+| 生态 / 协议 | 兼容锚点 | 本仓实现 | 边界与维护策略 |
+|---|---|---|---|
+| **KeePassXC-Browser 协议** | 协议线格式（自报 `2.7.10`）：4 字节小端长度头 JSON 帧、Unix Socket / Windows Named Pipe、NaCl `crypto_box` 会话加密、`nonce+1` 与防重放窗口、passkeys `publicKey`/`response` | `crates/browser-bridge` + `crates/browser-host` | 复用官方扩展（Chrome / Edge / Firefox），不自研扩展；保留 `HOST_NAME = org.keepassxc.keepassxc_browser` 以匹配官方扩展，安装前自动备份原版清单、卸载时自动恢复 |
+| **Bitwarden / Vaultwarden API** | 线上 REST API + `EncString`（`0.` AES-CBC / `2.` AES-CBC+HMAC / `4.` RSA-OAEP）+ `refresh_token` 续期 + Sends（含 Azure Blob 直传） | `crates/core/src/bitwarden/` | 作为**可选云后端**保留互操作；云端 cipher 附件与完整组织 Collection UI 明确标注为有限支持，不承诺全量追平官方桌面端 |
+| **KeePass `.kdbx4`** | KDBX 4（ChaCha20 / AES）、密钥文件、历史密码、附件、自定义图标、锚点三方合并 + WebDAV / S3 同步 | `crates/core/src/kdbx/` | 作为存量用户迁移与互通桥梁保留 |
 
-**对所有上游**：只对标公开文档（官方文档站 / 协议规范 / API 参考）描述的
-**功能行为**；绝不复制、翻译或派生任何上游源码、专有图标 / 布局资产、商标品牌；
-本仓一切实现均为 Rust + 成熟开源 crate 的独立表达。
+### 1.2 历史功能参考（已彻底脱钩）
 
-1. **对 `AChep/keyguard-app`**：上游 LICENSE 为 **All Rights Reserved**。
-   允许：读其公开功能文档，理解「它做了什么、怎么分类、怎么呈现」。
-   禁止：任何形式的源码 / 反编译 / 资源文件参考。功能取舍以本仓安全模型与
-   红线为准：上游不做的不盲追；上游明确排除、本仓同样排除的三类——
-   商业授权（Premium / License keys）、移动端专有（Android autofill / Wear OS）、
-   远端私有中继（Linked devices / Self-host a relay server）——继续排除。
-2. **对 KeePassXC-Browser 协议**：锚定**协议规范文档**（消息 JSON 形状 / 动作名 /
-   加密握手语义 / nonce 规则），不锚定 KeePassXC 本体或其浏览器扩展的
-   C++ / TypeScript 代码。帧编解码与协议状态机按公开规范用
-   `crypto_box 0.9` + `serde_json` 独立实现。
-3. **对 Bitwarden / Vaultwarden API**：锚定公开 REST API 文档与公开的
-   `EncString` 格式说明。HTTP 客户端用 `reqwest`（rustls 后端），加解密全部
-   RustCrypto（`aes` / `cbc` / `rsa` / `pbkdf2` / `hkdf` / `hmac` / `argon2`），
-   零参考任何官方 SDK 客户端实现。
+- **`AChep/keyguard-app`（v3.15.0，2026-12-22 历史锚点）**：仅作为早期净室设计的历史参考来源。KeyVault 的本地加密主库、多账户管理、Watchtower 14 项检查、生成器与邮箱中继、Sends、Auto-Type、双语 i18n、CLI/MCP、`keyvaultd` 守护与 LAN 共享已形成完整闭环，**不再继续跟踪或对齐上游功能清单**。
 
-### 锚点更新节奏
+### Clean-Room 纪律（长期不变量）
 
-上游发新版（keyguard-app 新 release / 协议版本提升 / API 变更公告）时：
-
-1. 先更新本表锚点（版本 + 日期）；
-2. 对照新版公开文档做一轮差距评估：哪些新功能值得跟进、哪些明确不做
-   （连同理由记入本表附注）；
-3. 值得跟进的进入下一波次规划（按第 3 节小模块流程接入），不承诺时间表。
+- 一切代码均为 Rust + 成熟开源 crate 的独立表达；
+- 仅依据公开协议规范与 API 文档实现互操作，绝不复制、翻译或派生任何 All Rights Reserved 上游源码、专有图标资源或商标品牌。
 
 ---
 
@@ -55,112 +36,56 @@
 
 | 触发 | 动作 |
 |---|---|
-| **例行每月一次**（建议月初） | `cargo update --dry-run` 审阅 + `cargo audit` 全量扫描 |
-| **关键上游发版**（`cpui` 0.4.x、`keepass`、`pgp`、`reqwest` / `rustls`、`axum` / `tokio`、`ssh-agent-lib` / `ssh-key`） | 立即评估是否值得升级（安全修复优先，纯功能版本缓评） |
-| **RUSTSEC 通报**（`Cargo.lock` 内任一 crate 有新公告） | 立即跑 `cargo audit` 定位，按严重度排期升级 |
+| **例行每月一次** | `cargo update --dry-run` 审阅 + `cargo audit` 全量扫描 |
+| **关键依赖发版**（`cpui` 0.4.x、`keepass`、`pgp`、`reqwest` / `rustls`、`axum` / `tokio`、`ssh-agent-lib` / `ssh-key`） | 评估安全修复与兼容性后小步升级 |
+| **RUSTSEC 通报** | 立即跑 `cargo audit` 定位并按严重度排期升级 |
 
 ### 2.2 执行流程（全绿才收）
 
 ```text
-① 干净树起步    git status 确认无未提交改动——这是「随时可弃改动」的前提
-② 干跑审阅      cargo update --dry-run 逐条审阅 diff：
-                  - workspace.dependencies 钉版本的兼容升级（版本串为 caret
-                    语义，如 "1.0.230" 允许同 major 内小版本升）
-                  - 传递依赖的新增 / 移除 / feature 变化
-                  重点盯四个面：TLS（reqwest / rustls / ring）、OpenPGP（pgp）、
-                  kdbx 兼容（keepass）、UI 框架（cpui 0.4.x）
-③ 小步升级      cargo update -p <crate> 定点升级，一次一组相关依赖
-                  （如 RustCrypto 全家一起动）；禁止 cargo update 全量盲升
-④ 全量门禁      与 CI gate job（.github/workflows/ci.yml）同源，一项不过即停：
-                  a) 行数门禁：每个 .rs 文件（含测试）≤ 800 行
-                  b) cargo test --workspace
-                  c) cargo clippy --workspace --all-targets -- -D warnings
-                  d) cargo build --release --workspace
-                  e) ldd 审计 4 二进制（禁 webkit2gtk / libgtk / libssl /
-                     gpgme / libdbus- / libusb-）
-                  ——升级最容易「悄悄」引入 native-tls / C 绑定（某依赖默认
-                  特性漂移），ldd 是最后防线，跳过不得
-⑤ 离屏 PNG 抽查 visual_tests 导出 target/visual-review/ 全套 PNG，肉眼复核
-                  明 / 暗主题关键页（密码库 / 设置 / 弹窗）无截断、无重叠、无发灰
-⑥ 通过才收      ④⑤ 全绿 → 改动纳入波次交付；任一步失败 → 弃改动（见 2.3）
+① 干净树起步    git status 确认无未提交改动
+② 干跑审阅      cargo update --dry-run 重点检查 TLS（reqwest/rustls/ring）、
+                  OpenPGP（pgp）、kdbx（keepass）与 UI 框架（cpui 0.4.x）
+③ 小步升级      cargo update -p <crate> 定点升级，禁止无审阅全量盲升
+④ 全量门禁      固定工具链 RUSTUP_TOOLCHAIN=1.101.0（与 rust-toolchain.toml 一致）：
+                  a) 行数门禁：crates/**/*.rs 单文件 ≤ 800 行（含测试）
+                  b) cargo clippy --workspace --all-targets -- -D warnings
+                  c) cargo test --workspace（views::modals_twofa::tests 单线程运行防并发抖动）
+                  d) 非宿主平台交叉编译检查（如 aarch64-apple-darwin / x86_64-pc-windows-gnu）
+                  e) Release 构建 + Linux ldd（禁 webkit2gtk/gtk/libssl/gpgme/libdbus-/libusb-）
+                     或 macOS audit_binary.py（LC_CODE_SIGNATURE、零重复/泄漏 dylib）
+⑤ 视觉抽查      离屏 PNG（target/visual-review/）确认中英双语、明/暗主题无裁切异常
+⑥ 通过才收      任一步失败则 git checkout -- Cargo.toml Cargo.lock 回滚
 ```
 
-### 2.3 回滚策略
-
-- 根 `Cargo.toml` 的 `workspace.dependencies` **全部钉到具体版本号**
-  （不用 `"1"` / `"1.x"` 宽范围），传递依赖由 `Cargo.lock` 锁定；
-- 升级改动**只落在 `Cargo.toml` 版本串与 `Cargo.lock` 两个文件**：
-  `git checkout -- Cargo.toml Cargo.lock`（或 `git restore`）一步弃掉；
-- 工作树干净 = 每一刻都站在上一次全绿的构建锚点上；
-- 升级中途发现破坏面过大（keepass 行为兼容变化、cpui 渲染回归等）：
-  先弃改动恢复全绿，再单独开波次评估迁移路径，不在升级改动里顺手修。
+> **CI 策略说明**：为控制 Actions 额度，[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 当前按用户策略配置为**仅推送 Git tag 时触发**（`gate` 与 `audit`）。日常开发提交前务必在本地执行上述第 ④ 步。
 
 ---
 
-## 3. 新功能「小模块接入流程」
+## 3. 新功能小模块接入规范
 
-**总红线**（不因新功能松动）：
+**长期红线**：
+- 单个 `.rs` 文件 ≤ 800 行（含测试文件）；
+- 禁引入 `webkit2gtk` / `gtk` / `wry` / `tao` / `dioxus` / `rfd` / `notify-rust`；
+- 禁手写密码学 / OpenPGP / SSH Agent 帧；
+- 根 `Cargo.toml` 的 `workspace.dependencies` 统一钉精确版本号。
 
-- 单个 `.rs` 文件 ≤ 800 行（**含测试文件**）；
-- 禁把 `app.rs` / `modals.rs` 等既有大文件撑爆——新逻辑一律独立小文件；
-- 依赖红线：禁 `webkit2gtk` / `gtk` / `wry` / `tao` / `dioxus` / `rfd` /
-  `notify-rust`；禁手写密码学 / 协议栈 / OpenPGP / SSH Agent 帧——一律复用
-  成熟 crate；
-- 新增依赖：先在根 `Cargo.toml` `workspace.dependencies` 钉精确版本并附注释
-  （用途 / 镜像核实 / 对 ldd 依赖面的影响），再接入。
-
-### 3.1 UI 层（`crates/app`）——三步挂载模式
-
-1. **独立视图文件**：新功能写进 `crates/app/src/views/<feature>.rs`
-   （密码库页子模块则 `views/vault/<feature>.rs`），单文件 ≤ 800 行；
-   弹窗类 → 独立 `modals_<feature>.rs`，不进 `modals.rs`；
-2. **`views/mod.rs` 注册**：`pub mod <feature>;`；
-3. **页面挂载**：设置页类功能在 `views/settings.rs` 挂
-   `super::<feature>::render(app, ui);`（`settings_dev` / `settings_security` /
-   `settings_service` 即现有模式）；其他功能在对应页面 / `app_run.rs` 事件路由挂载。
-
-**实例**：
-
-- Wave 5 `crates/app/src/views/settings_service.rs`：keyvaultd 服务模式切换 +
-  LAN 共享卡片（开关 / 网卡端口 / TLS 指纹 / 一次性配对码 / 已配对设备撤销），
-  经 `views/mod.rs` 注册、`settings.rs` 挂载；
-- Wave 5.6 `crates/app/src/views/settings_rules.rs`：Blocked URIs / URL
-  Overrides / 自动备份策略的可视化管理，同一模式接入。
-
-### 3.2 core 层（`crates/core`）——独立模块 + lib.rs 导出
-
-1. 新建 `crates/core/src/<feature>.rs`（大功能可子目录拆分，如
-   `bitwarden/` / `importers/`）；
-2. `core/src/lib.rs` 模块清单处 `pub mod <feature>;`；
-3. 模块头部 `//!` 冻结契约注释（公共签名 + 行为约定，供并行子代理对齐）。
-
-**实例**：Wave 4 的 `url_match.rs` / `placeholders.rs` / `email_relay.rs` /
-`search_query.rs` / `importers/`；Wave 3 的 `attachments.rs` / `passkeys.rs` /
-`yubikey.rs`。
-
-### 3.3 服务 / 协议类 —— 独立 crate
-
-浏览器桥接 / SSH Agent / OpenPGP / LAN 服务 / 常驻守护均为独立 crate 的既有
-模式：**库目标（零 UI 依赖、纯逻辑可单测）+ bin 入口分离**（如 `daemon` crate
-的 `lib.rs` + `src/bin/keyvaultd.rs`）。新常驻服务类功能照此新建 crate，并入根
-`Cargo.toml` workspace members。
-
-### 3.4 开发节奏（既有波次节奏，保持不变）
-
-1. **主代理先冻结契约**：根 `Cargo.toml`（依赖钉版本）+ 公共 trait / 类型签名 +
-   `lib.rs` `//!` 冻结契约注释（各波详细分工矩阵见 `docs/specs/FULL_PARITY_SPEC.md`）；
-2. **并行子代理**：每波 2–3 个子代理开发**互不重叠**的文件集（文件所有权表
-   防冲突），单文件 ≤ 800 行红线内；
-3. **主代理收口**：统一接线（`mod.rs` 注册 / `settings.rs` 挂载 / 事件路由）；
-4. **全量门禁**：第 2.2 节 ④ 的五项 + 离屏 PNG 复核，全绿才算波次完成。
+1. **UI 层（`crates/app`）**：新功能独立 `views/<feature>.rs` 或 `views/modals_<feature>.rs`，在 `views/mod.rs` 注册并挂载至对应页面（避免膨胀 `app.rs` / `modals.rs`）。
+2. **Core 层（`crates/core`）**：独立 `src/<feature>.rs`（或子目录），在 `lib.rs` 导出并写明模块契约注释。
+3. **服务 / 协议层**：采用「库目标 + 薄二进制入口」独立 crate 模式（参照 `browser-bridge` / `browser-host` / `daemon`）。
+4. **历史波次规格文档**：早期实现阶段的波次设计文档已归档至 [`docs/specs/archive/`](docs/specs/archive/)；当前保留活跃协议与移植文档 [`docs/specs/BROWSER_BRIDGE_SPEC.md`](docs/specs/BROWSER_BRIDGE_SPEC.md) 与 [`docs/specs/PORTING_SPEC.md`](docs/specs/PORTING_SPEC.md)。
 
 ---
 
-## 4. 定位重申
+## 4. 独立演进决策准则与路线图
 
-- 本文档 = 对标**差距跟踪**（锚点在哪、差多少、还追不追）+ **维护纪律**
-  （升级怎么升、新功能怎么接），**不是复刻承诺**；
-- 「对标」语义 = 上游公开文档描述的功能行为，在本仓安全模型与工程红线内的
-  独立实现；
-- 差距评估的唯一裁判 = **用户价值 + 安全模型契合 + 红线（小模块 / 成熟依赖）**，
-  而不是「上游有所以我们要有」。
+新功能与改动是否立项，**不再参考“上游有没有”**，仅按三条准则裁决：
+1. **真实用户价值**：是否显著提升跨平台日常密码管理效率与可靠性；
+2. **安全模型契合**：是否严格符合零明文落盘、最小权限、`0600` 隔离与端到端加密边界；
+3. **工程可维护性**：是否能保持单文件 ≤ 800 行、纯 Rust 轻量依赖与跨平台可编译。
+
+### 独立版本路线（v1 → v3）
+
+- **v1（独立首版 / 脱离收口）**：Folder 远端同步 CAS 防并发覆盖、彻底删除清理附件与孤儿回收、Quick Search i18n 闭环、KeePassXC 原生清单备份/恢复共存、文档去追赶化完成。
+- **v2（互操作加固与长期演进保障）**：实测并按需补齐 `change-inner-encryption-key` 与 `database-locked` 推送；Bitwarden 附件只读下载与 `PUT` 未知子对象透传；`.kvlt` 内层 JSON schema 小版本化与未知字段保底；收窄 `cpui` 调用封装层。
+- **v3（产品化与发行体系）**：tag 驱动三平台交叉构建与 Release 上传、macOS 签名/公证与 Windows 代码签名、应用内更新引导下载、字号/UI 缩放、SSH Agent 扩展 RSA/ECDSA 签名、LAN 证书指纹固定（TOFU）。

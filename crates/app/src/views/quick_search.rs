@@ -187,7 +187,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 验证通过（弹窗宽限生效）后本地逐字复制挂起值并收起面板；跨锁定
     // 纪元 / 条目消失时槽位在 helper 内丢弃。
     if let Some((value, label)) = take_deferred_if_verified(app) {
-        app.copy_secret(&value, &label);
+        let label_tr = crate::i18n::tr_dyn(&label);
+        app.copy_secret(&value, &label_tr);
         if ui.is_dialog_open("quick_search") {
             ui.close_dialog("quick_search");
         }

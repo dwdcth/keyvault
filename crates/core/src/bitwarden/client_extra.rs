@@ -750,9 +750,8 @@ impl BitwardenClient {
 
     /// 永久删除条目（清出回收站）：`DELETE /api/ciphers/{id}`。
     ///
-    /// 注：既有 [`BitwardenClient::trash_cipher`] 使用同一 HTTP 端点（本仓库
-    /// mock 与 Vaultwarden 的 DELETE 均为删除语义）；本方法为 Track B /
-    /// 主控提供的显式命名入口，语义上强调**不可恢复**。
+    /// 注：软删除（移入回收站）见 [`BitwardenClient::trash_cipher`]，使用
+    /// `PUT /api/ciphers/{id}/delete`；本方法发送不可恢复的硬删除 `DELETE`。
     pub fn purge_cipher(&self, cipher_id: &str) -> Result<(), CoreError> {
         let token = self.require_token()?;
         let response = self

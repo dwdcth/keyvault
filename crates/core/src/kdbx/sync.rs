@@ -1,24 +1,15 @@
-//! KDBX 同步闭环（Wave 10 Track D，P1-23）。
+//! KDBX 同步闭环（锚点三方合并 + 本地/远端同步）。
 //!
-//! 「本地为准回写 + 外部变更先拉取」的账户级同步：
+//! 基于 `kv:id` 锚点与 `last_synced_at` 基线时间戳执行账户级同步：
 //!
-//! 1. **外部变更检测**：每次同步把 `.kdbx` 的 `mtime + size` 快照存进
-//!    sidecar（默认 `<库文件名>.kvsync.json`，如 `vault.kdbx` →
-//!    `vault.kvsync.json`；全部字段 `#[serde(default)]`，旧 / 陌生 sidecar
-//!    安全兼容）。本次快照与上次不符（或无 sidecar）即视为外部变更；
-//! 2. **拉取**（仅外部变更时）：打开库，把**无 `kv:id` 锚点**的条目导入为
-//!    本地新条目（锚点是回写时打的本地条目 ID；无锚 = 本地从未写过 =
-//!    外来条目）。旧版「仅导入未回写」路径导入的条目无锚，用
-//!    （名称, 用户名, 主 URL）三元组去重防止重复拉取；
-//! 3. **回写**：无论是否有外部变更都执行 [`super::export`] 的锚点 diff
-//!    回写——本地条目（含刚拉取的）覆盖远端、新条目入库打锚，
-//!    已删条目进回收站（详见 `export` 模块文档）；
-//! 4. **快照更新**：回写完成后重新快照存 sidecar（我们自己的写入不计为
-//!    下次的外部变更）。
-//!
-//! sidecar 写失败（如目录只读）不使同步失败：`KdbxSyncOutcome::state_saved`
-//! 标记为 `false`，下次同步会重新检测到「变更」并重走拉取（幂等，锚点
-//! 去重保证不重复）。
+//! 1. **外部变更检测**：每次同步把 `.kdbx` 的 `mtime + size` 快照、上次同步基线
+//!    `last_synced_at`（以及 WebDAV/S3 远端 `remote_etag` / `remote_sha256`）存进
+//!    sidecar（默认 `<库文件名>.kvsync.json`；全字段 `#[serde(default)]` 兼容旧版）。
+//! 2. **拉取与三方合并**（外部变更时）：打开库，将无 `kv:id` 锚点的外来条目拉取为新条目；
+//!    对带锚点条目比较双方修改时间与 `last_synced_at`，仅远端改动则单方回拉，双方均改动
+//!    则产出 [`KdbxConflict`] 交给 UI/调用方裁决，不静默覆盖。
+//! 3. **回写与更新快照**：按锚点 diff 写回（含历史密码、附件与自定义图标），完成后更新
+//!    sidecar（写失败时 `KdbxSyncOutcome::state_saved = false`，下次重跑幂等无害）。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

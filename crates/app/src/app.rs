@@ -674,16 +674,39 @@ impl KeyVaultApp {
         Ok(())
     }
 
+    /// 当前激活保险库路径（优先已打开的 `vault_file.path`，回退 `vault_path`）。
+    pub fn active_vault_path(&self) -> &std::path::Path {
+        self.vault_file
+            .as_ref()
+            .map(|f| f.path.as_path())
+            .unwrap_or(self.vault_path.as_path())
+    }
+
+    /// 彻底删除落盘后尽力清理对应加密附件及任何孤儿 UUID 附件密文。
+    pub fn cleanup_purged_attachments(&self, metas: &[keyvault_core::model::AttachmentMeta]) {
+        let vp = self.active_vault_path();
+        if !metas.is_empty() {
+            let _ = keyvault_core::attachments::delete_many(vp, metas);
+        }
+        if let Some(vault) = self.vault.as_ref() {
+            let _ = keyvault_core::attachments::prune_orphans(vp, vault);
+        }
+    }
+
     /// 删除条目（已删除 → 彻底删除；否则移入回收站）。
     pub fn delete_item(&mut self, id: &str) -> Result<(), CoreError> {
-        let (exists, purge) = {
+        let (exists, purge, removed_attachments) = {
             let vault = self
                 .vault
                 .as_ref()
                 .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
             match vault.item(id) {
-                Some(item) => (true, item.deleted),
-                None => (false, false),
+                Some(item) => (
+                    true,
+                    item.deleted,
+                    if item.deleted { item.attachments.clone() } else { Vec::new() },
+                ),
+                None => (false, false, Vec::new()),
             }
         };
         let remote_plan = if exists {
@@ -711,10 +734,43 @@ impl KeyVaultApp {
             self.vault_selected = None;
         }
         self.save_vault()?;
+        if purge {
+            self.cleanup_purged_attachments(&removed_attachments);
+        }
         if let Some(plan) = remote_plan {
             plan.dispatch();
         }
         self.refresh_watchtower();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_item_keeps_attachment_in_trash_and_cleans_on_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let vp = dir.path().join("vault.kvlt");
+        let kdf = keyvault_core::crypto::KdfParams { m_kib: 8 * 1024, t_cost: 1, p_cost: 1 };
+        let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+        let id = app.vault.as_ref().unwrap().items[0].id.clone();
+        let vault_init = app.vault.clone().unwrap();
+        let vf = keyvault_core::store::create_with_options(
+            &vp, "pw", &vault_init, keyvault_core::crypto::VaultCipher::XChaCha20Poly1305, kdf,
+        ).unwrap();
+        let key = keyvault_core::crypto::MasterKey::derive("pw", &vf.salt, &vf.kdf).unwrap();
+        let meta = keyvault_core::attachments::upload(&vp, key.as_array(), &id, "s.txt", "text/plain", b"sec").unwrap();
+        let blob = keyvault_core::attachments::attachments_dir(&vp).join(&meta.id);
+        assert!(blob.is_file());
+        app.vault.as_mut().unwrap().item_mut(&id).unwrap().attachments.push(meta);
+        app.vault_path = vp.clone();
+        app.vault_file = Some(vf);
+        app.cached_master_key = Some(key);
+        app.delete_item(&id).unwrap();
+        assert!(blob.is_file(), "软删除进回收站不得删除附件");
+        app.delete_item(&id).unwrap();
+        assert!(!blob.exists(), "彻底删除落盘后必须清理附件密文");
     }
 }

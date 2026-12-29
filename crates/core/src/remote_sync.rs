@@ -189,6 +189,18 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault.kvlt".to_owned());
+    path.with_file_name(format!(".{name}.{}.tmp", Vault::new_uuid()))
+}
+
+fn cas_conflict_err() -> CoreError {
+    CoreError::Other("远端同步文件已被其他设备更新（CAS 冲突），请重新同步合并".into())
+}
+
 struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -380,6 +392,81 @@ pub fn folder_put(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// 带 CAS 校验的同步文件夹原子写入（防多端云盘目录并发静默覆盖）。
+///
+/// - `expected_sha == None`（首次创建）：优先以 `hard_link` 原子独占创建；目标已存在即返回 CAS 冲突。
+///   文件系统不支持硬链接（`Unsupported` / `PermissionDenied`）时退化为 `exists` 检查 + `rename`。
+/// - `expected_sha == Some(sha)`（更新已有）：写入临时文件前与 `rename` 前两次比对远端 SHA-256，
+///   任一时刻缺失或不匹配均删除临时文件并返回 CAS 冲突。
+pub fn folder_put_cas(
+    path: &Path,
+    bytes: &[u8],
+    expected_sha: Option<&str>,
+) -> Result<Option<String>, CoreError> {
+    let check_expected = |want: &str| -> Result<(), CoreError> {
+        match folder_get(path)? {
+            Some(cur) if sha256_hex(&cur) == want => Ok(()),
+            _ => Err(cas_conflict_err()),
+        }
+    };
+    if let Some(want) = expected_sha {
+        check_expected(want)?;
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = unique_tmp_path(path);
+    if let Err(err) = write_file_0600(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    match expected_sha {
+        None => match fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                Ok(Some(sha256_hex(bytes)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Err(cas_conflict_err())
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                if path.exists() {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(cas_conflict_err());
+                }
+                if let Err(err) = fs::rename(&tmp, path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(CoreError::Io(err));
+                }
+                Ok(Some(sha256_hex(bytes)))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(CoreError::Io(e))
+            }
+        },
+        Some(want) => {
+            if let Err(err) = check_expected(want) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            if let Err(err) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(CoreError::Io(err));
+            }
+            Ok(Some(sha256_hex(bytes)))
+        }
+    }
+}
+
 // ===== 3-way 条目级合并 =====
 
 fn overwrite_item_fields(local: &mut VaultItem, remote: &VaultItem) {
@@ -555,7 +642,10 @@ impl Transport {
         match self {
             Self::WebDav(c, u) => webdav_get(c, u, cfg),
             Self::S3(c, u) => s3::s3_get(c, u, cfg),
-            Self::Folder(p) => Ok(folder_get(p)?.map(|b| (b, None))),
+            Self::Folder(p) => Ok(folder_get(p)?.map(|b| {
+                let etag = sha256_hex(&b);
+                (b, Some(etag))
+            })),
         }
     }
 
@@ -563,7 +653,7 @@ impl Transport {
         match self {
             Self::WebDav(c, u) => webdav_put(c, u, cfg, bytes, if_match),
             Self::S3(c, u) => s3::s3_put(c, u, cfg, bytes, if_match),
-            Self::Folder(p) => { folder_put(p, bytes)?; Ok(None) }
+            Self::Folder(p) => folder_put_cas(p, bytes, if_match),
         }
     }
 }

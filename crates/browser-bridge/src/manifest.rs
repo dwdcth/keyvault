@@ -143,22 +143,60 @@ pub fn windows_registry_key(kind: BrowserKind) -> &'static str {
     }
 }
 
-/// Windows 清单文件路径：`{local_app_data}\KeyVault\native-messaging\{kind_slug}.json`
-///（`kind_slug`：chrome / chromium / edge / brave / firefox；Wave 6；
-/// 注册表默认值指向该文件）。
-pub fn windows_manifest_path(kind: BrowserKind, local_app_data: &Path) -> PathBuf {
-    let slug = match kind {
+/// Windows 浏览器短名（清单元数据与注册表备份文件共用）。
+fn windows_slug(kind: BrowserKind) -> &'static str {
+    match kind {
         BrowserKind::Chrome => "chrome",
         BrowserKind::Chromium => "chromium",
         BrowserKind::Edge => "edge",
         BrowserKind::Brave => "brave",
         BrowserKind::Firefox => "firefox",
         BrowserKind::Vivaldi => "vivaldi",
-    };
+    }
+}
+
+/// Windows 清单文件路径：`{local_app_data}\KeyVault\native-messaging\{kind_slug}.json`
+///（`kind_slug`：chrome / chromium / edge / brave / firefox / vivaldi；Wave 6；
+/// 注册表默认值指向该文件）。
+pub fn windows_manifest_path(kind: BrowserKind, local_app_data: &Path) -> PathBuf {
     local_app_data
         .join("KeyVault")
         .join("native-messaging")
-        .join(format!("{slug}.json"))
+        .join(format!("{}.json", windows_slug(kind)))
+}
+
+/// 备份既有 KeePassXC 原生清单的路径（避免安装覆盖或卸载误删官方桥接）。
+///
+/// - Unix：同目录 `<manifest_path>.keyvault-backup`（非 `.json` 后缀，浏览器自动忽略）；
+/// - Windows：`{local_app_data}\KeyVault\native-messaging\{slug}.reg-backup.txt`（存旧注册表路径）。
+pub fn manifest_backup_path(kind: BrowserKind, home_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        home_dir
+            .join("KeyVault")
+            .join("native-messaging")
+            .join(format!("{}.reg-backup.txt", windows_slug(kind)))
+    }
+    #[cfg(not(windows))]
+    {
+        let p = manifest_path(kind, home_dir);
+        let mut name = p.file_name().unwrap_or_default().to_os_string();
+        name.push(".keyvault-backup");
+        p.with_file_name(name)
+    }
+}
+
+fn is_keyvault_manifest_content(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|v| v.get("description")?.as_str().map(|d| d == DESCRIPTION))
+        .unwrap_or(false)
+}
+
+fn is_keyvault_manifest_file(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|c| is_keyvault_manifest_content(&c))
 }
 
 /// 剥离 Windows `\\?\` verbatim 前缀（`fs::canonicalize` 会加上它；
@@ -200,20 +238,33 @@ fn serialize_pretty<T: Serialize>(manifest: &T) -> String {
     serde_json::to_string_pretty(manifest).unwrap_or_default()
 }
 
-/// 安装清单（幂等：父目录自动创建、已存在则**覆盖**写），返回清单路径。
+/// 安装清单（幂等：父目录自动创建、覆盖写），返回清单路径。
+///
+/// 共存保护：由于官方 `keepassxc-browser` 扩展固定连接 `org.keepassxc.keepassxc_browser`，
+/// 安装前若检测到既有**非 KeyVault**清单（如原版 KeePassXC），先保存至
+/// [`manifest_backup_path`]，重复安装不会冲掉备份；卸载时自动恢复。
 ///
 /// Windows 额外写注册表：`HKCU\{windows_registry_key}` 默认值 =
-/// 清单 JSON 绝对路径（`winreg`，HKCU 无需管理员）。
+/// 清单 JSON 绝对路径（`winreg`，HKCU 无需管理员），并备份原有注册表值。
 pub fn install_manifest(
     kind: BrowserKind,
     home_dir: &Path,
     exe_path: &str,
 ) -> Result<PathBuf, BridgeError> {
     let path = manifest_path(kind, home_dir);
+    let backup = manifest_backup_path(kind, home_dir);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if path.is_file() && !is_keyvault_manifest_file(&path) && !backup.exists() {
+            fs::copy(&path, &backup)?;
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o644))?;
+        }
     }
     fs::write(&path, manifest_json(kind, exe_path).as_bytes())?;
     #[cfg(unix)]
@@ -224,53 +275,105 @@ pub fn install_manifest(
     #[cfg(windows)]
     {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-        // 默认值 = 清单 JSON 绝对路径（canonicalize 统一分隔符，再剥离
-        // `\\?\` verbatim 前缀——浏览器可能不识别 verbatim 路径）。
         let abs = fs::canonicalize(&path).unwrap_or_else(|_| path.to_path_buf());
         let reg_val = strip_verbatim_prefix(abs.to_string_lossy().into_owned());
+        let norm = |s: &str| strip_verbatim_prefix(s.to_lowercase());
+        if let Ok(existing_key) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey(windows_registry_key(kind))
+            && let Ok(prev) = existing_key.get_value::<String, _>("")
+            && norm(&prev) != norm(&reg_val)
+            && !backup.exists()
+        {
+            if let Some(parent) = backup.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&backup, prev.as_bytes())?;
+        }
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(windows_registry_key(kind))?;
         key.set_value("", &reg_val)?;
     }
     Ok(path)
 }
 
-/// 卸载清单：返回是否删除了内容（不存在 → `Ok(false)`；
-/// `Err` 仅在真实 IO 错误时）。Windows 同时删除 JSON 文件与
-/// `HKCU` 对应子键（`NotFound` 均视为未删除）。
+/// 卸载清单：返回是否删除或恢复了内容（不存在 → `Ok(false)`）。
+///
+/// 共存保护：
+/// - Unix 若目标文件已由其他程序（如 KeePassXC）接管，则不删原文件，仅清理陈旧备份并返回 `Ok(false)`；
+///   若存在 [`manifest_backup_path`]，删除我方清单后自动还原原版清单并返回 `Ok(true)`。
+/// - Windows 仅在注册表指向我方清单或存在备份时修改 `HKCU`，存在备份时还原旧默认值。
 pub fn uninstall_manifest(kind: BrowserKind, home_dir: &Path) -> Result<bool, BridgeError> {
     let path = manifest_path(kind, home_dir);
-    let file_removed = match fs::remove_file(&path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
-    // Windows：另删 `HKCU` 子键（`NotFound` 视为未删除）；
-    // Unix 无注册表概念 → 恒 false（`file_removed || false` 语义不变）。
-    let reg_removed = {
-        #[cfg(windows)]
-        {
-            use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let backup = manifest_backup_path(kind, home_dir);
+    #[cfg(not(windows))]
+    {
+        if path.is_file() && !is_keyvault_manifest_file(&path) {
+            if backup.exists() {
+                let _ = fs::remove_file(&backup);
+            }
+            return Ok(false);
+        }
+        let file_removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let restored = if backup.is_file() {
+            fs::rename(&backup, &path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            }
+            true
+        } else {
+            false
+        };
+        Ok(file_removed || restored)
+    }
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let norm = |s: String| strip_verbatim_prefix(s.to_lowercase());
+        let want = fs::canonicalize(&path)
+            .ok()
+            .map(|c| norm(c.to_string_lossy().into_owned()));
+        let current_reg = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(windows_registry_key(kind))
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("").ok());
+        let points_to_ours = want.is_some() && current_reg.as_ref().map(|r| norm(r.clone())) == want;
+
+        let file_removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let reg_changed = if backup.is_file() {
+            let prev = fs::read_to_string(&backup)?;
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(windows_registry_key(kind))?;
+            key.set_value("", &prev)?;
+            let _ = fs::remove_file(&backup);
+            true
+        } else if points_to_ours {
             match RegKey::predef(HKEY_CURRENT_USER).delete_subkey(windows_registry_key(kind)) {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(e.into()),
             }
-        }
-        #[cfg(not(windows))]
-        {
+        } else {
             false
-        }
-    };
-    Ok(file_removed || reg_removed)
+        };
+        Ok(file_removed || reg_changed)
+    }
 }
 
-/// 清单是否已安装（Wave 6）：Unix 查清单文件存在；Windows 查文件存在
-/// **且** `HKCU` 注册表默认值指向同一文件（二者一致才算安装）。
+/// 清单是否已安装（Wave 6）：Unix 校验清单存在且确属 KeyVault（忽略原版 KeePassXC 清单）；
+/// Windows 查文件存在**且** `HKCU` 注册表默认值指向同一文件。
 pub fn is_manifest_installed(kind: BrowserKind, home_dir: &Path) -> bool {
     let path = manifest_path(kind, home_dir);
     #[cfg(not(windows))]
     {
-        path.is_file()
+        is_keyvault_manifest_file(&path)
     }
     #[cfg(windows)]
     {
@@ -502,5 +605,48 @@ mod tests {
         }
         uninstall_manifest(kind, dir.path()).unwrap();
         assert!(!is_manifest_installed(kind, dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_backs_up_existing_keepassxc_manifest_and_uninstall_restores() {
+        let dir = TempDir::new().unwrap();
+        let kind = BrowserKind::Chrome;
+        let path = manifest_path(kind, dir.path());
+        let backup = manifest_backup_path(kind, dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"name":"org.keepassxc.keepassxc_browser","description":"KeePassXC integration","path":"/usr/bin/keepassxc-proxy","type":"stdio","allowed_origins":["chrome-extension://oboonakemofpalcgghocfoadofidjkkk/"]}"#;
+        fs::write(&path, original).unwrap();
+        assert!(!is_manifest_installed(kind, dir.path()));
+
+        install_manifest(kind, dir.path(), "/opt/keyvault-browser-host").unwrap();
+        assert!(is_manifest_installed(kind, dir.path()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+
+        // 二次幂等安装不得冲掉原版备份。
+        install_manifest(kind, dir.path(), "/opt/keyvault-browser-host-v2").unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+
+        assert!(uninstall_manifest(kind, dir.path()).unwrap());
+        assert!(!backup.exists(), "恢复后应移除备份文件");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!is_manifest_installed(kind, dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_does_not_delete_externally_replaced_manifest() {
+        let dir = TempDir::new().unwrap();
+        let kind = BrowserKind::Firefox;
+        let path = manifest_path(kind, dir.path());
+        let backup = manifest_backup_path(kind, dir.path());
+        install_manifest(kind, dir.path(), "/opt/keyvault-browser-host").unwrap();
+        let other = r#"{"name":"org.keepassxc.keepassxc_browser","description":"Official KeePassXC","path":"/usr/bin/keepassxc-proxy"}"#;
+        fs::write(&path, other).unwrap();
+        fs::write(&backup, "stale-backup").unwrap();
+
+        assert!(!uninstall_manifest(kind, dir.path()).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), other);
+        assert!(!backup.exists(), "陈旧备份应被清理");
     }
 }

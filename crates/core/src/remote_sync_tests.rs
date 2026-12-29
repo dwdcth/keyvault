@@ -445,3 +445,62 @@ fn s3_loopback_sync_headers_and_412_conflict() {
     server.state.lock().unwrap().force_401 = true;
     assert!(!test_connection(&cfg).unwrap_err().to_string().contains(sk));
 }
+
+#[test]
+fn folder_put_cas_rejects_initial_upload_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("remote.kvlt");
+    fs::write(&target, b"existing-from-device-a").unwrap();
+    let err = folder_put_cas(&target, b"race-from-device-b", None).unwrap_err();
+    assert!(err.to_string().contains("CAS"), "实际错误: {err}");
+    assert_eq!(fs::read(&target).unwrap(), b"existing-from-device-a");
+}
+
+#[test]
+fn folder_put_cas_rejects_stale_etag_and_preserves_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("remote.kvlt");
+    let v1 = b"version-1";
+    let v2 = b"version-2-from-device-a";
+    let sha1 = folder_put_cas(&target, v1, None).unwrap().unwrap();
+    assert_eq!(sha1, sha256_hex(v1));
+    // 设备 A 在设备 B GET 之后更新了远端文件。
+    let sha2 = folder_put_cas(&target, v2, Some(&sha1)).unwrap().unwrap();
+    assert_eq!(sha2, sha256_hex(v2));
+    // 设备 B 持过期 sha1 覆盖写必须被拒，远端保留 v2。
+    let err = folder_put_cas(&target, b"stale-from-device-b", Some(&sha1)).unwrap_err();
+    assert!(err.to_string().contains("CAS"), "实际错误: {err}");
+    assert_eq!(fs::read(&target).unwrap(), v2);
+}
+
+#[test]
+fn folder_put_cas_succeeds_with_matching_etag_and_run_remote_sync_tracks_sha() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("local.kvlt");
+    let remote_path = dir.path().join("sync").join("vault.kvlt");
+    let pw = "folder-cas-pw";
+    store::create_with_options(
+        &local_path,
+        pw,
+        &make_vault(vec![make_item("1", "Notes", "secret")]),
+        VaultCipher::XChaCha20Poly1305,
+        FAST_KDF,
+    )
+    .unwrap();
+    let cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::Folder,
+        endpoint: remote_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let r1 = run_remote_sync(&local_path, pw, &cfg).expect("首次文件夹上传");
+    assert_eq!(r1.direction, SyncDirection::Uploaded);
+    let expected_sha = sha256_hex(&fs::read(&remote_path).unwrap());
+    assert_eq!(r1.updated_config.last_etag.as_deref(), Some(expected_sha.as_str()));
+
+    let updated = b"version-2-cas-ok";
+    let new_sha = folder_put_cas(&remote_path, updated, Some(&expected_sha))
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_sha, sha256_hex(updated));
+    assert_eq!(fs::read(&remote_path).unwrap(), updated);
+}
