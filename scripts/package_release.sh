@@ -93,6 +93,10 @@ package_linux() {
 [Desktop Entry]
 Type=Application
 Name=KeyVault
+Name[zh_CN]=玄钥
+Name[zh]=玄钥
+Comment=Local encrypted password vault
+Comment[zh_CN]=本地加密密码保险库
 Exec=keyvault-app
 Icon=keyvault
 Terminal=false
@@ -100,7 +104,7 @@ Categories=Utility;Security;
 StartupWMClass=keyvault
 EOF
   cat > "$pkg_dir/README-Linux.txt" <<EOF
-KeyVault ${REF_TAG} (Linux x86_64, GLIBC >= ${MAX_GLIBC})
+玄钥 KeyVault ${REF_TAG} (Linux x86_64, GLIBC >= ${MAX_GLIBC})
 
 包含 4 个可执行文件：
   - keyvault-app          桌面主程序（纯 CPU 渲染，零 WebKitGTK / GTK / OpenSSL）
@@ -143,7 +147,7 @@ package_windows() {
   echo "OK [windows]: keyvault-app.exe contains .rsrc icon section"
 
   cat > "$pkg_dir/README-Windows.txt" <<EOF
-KeyVault ${REF_TAG} (Windows x86_64)
+玄钥 KeyVault ${REF_TAG} (Windows x86_64)
 
 解压后直接运行 keyvault-app.exe 即可（零额外 MinGW / MSVC 运行时 DLL 依赖）。
 包含 4 个可执行文件：
@@ -182,7 +186,8 @@ package_macos() {
   local macos_dir="$app_dir/Contents/MacOS"
   local res_dir="$app_dir/Contents/Resources"
   local icon_src="$REPO_ROOT/assets/icons/AppIcon.icns"
-  mkdir -p "$macos_dir" "$res_dir"
+  mkdir -p "$macos_dir" "$res_dir" \
+    "$res_dir/zh-Hans.lproj" "$res_dir/zh_CN.lproj" "$res_dir/en.lproj"
 
   echo "=== [${TARGET_ID}] Mach-O 便携性审计 ==="
   for bin in "${BINS[@]}"; do
@@ -202,6 +207,7 @@ package_macos() {
     exit 1
   fi
   cp "$icon_src" "$res_dir/AppIcon.icns"
+  printf 'APPL????' > "$app_dir/Contents/PkgInfo"
 
   cat > "$app_dir/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -212,6 +218,14 @@ package_macos() {
     <string>KeyVault</string>
     <key>CFBundleDisplayName</key>
     <string>KeyVault</string>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh_CN</string>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleIdentifier</key>
     <string>io.github.dwdcth.keyvault</string>
     <key>CFBundleVersion</key>
@@ -229,15 +243,26 @@ package_macos() {
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSFaceIDUsageDescription</key>
-    <string>KeyVault 使用生物识别（Touch ID）安全解锁本地密码库。</string>
+    <string>玄钥（KeyVault）使用生物识别（Touch ID）安全解锁本地密码库。</string>
 </dict>
 </plist>
 EOF
 
-  cat > "$pkg_dir/README-macOS.txt" <<EOF
-KeyVault ${REF_TAG} (macOS ${mac_arch})
+  for lproj in zh-Hans.lproj zh_CN.lproj; do
+    cat > "$res_dir/$lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "玄钥";
+"CFBundleName" = "玄钥";
+EOF
+  done
+  cat > "$res_dir/en.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "KeyVault";
+"CFBundleName" = "KeyVault";
+EOF
 
-1. 将 KeyVault.app 拖入「应用程序」目录；
+  cat > "$pkg_dir/README-macOS.txt" <<EOF
+玄钥 KeyVault ${REF_TAG} (macOS ${mac_arch})
+
+1. 将 KeyVault.app 拖入「应用程序」目录（中文系统下自动显示为「玄钥」）；
 2. 本包未做 Apple Developer 公证，首次启动如遇 Gatekeeper 提示可执行：
    xattr -dr com.apple.quarantine /Applications/KeyVault.app
 3. 全部 4 个可执行文件均位于 KeyVault.app/Contents/MacOS/：

@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-browser-bridge"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-browser-host"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "keyvault-browser-bridge",
  "tempfile",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "keyvault-browser-bridge",
@@ -3229,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3278,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-daemon"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "hex",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-gpg-tools"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "pgp",
  "rand",
@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-lan-server"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "axum",
  "chrono",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-ssh-agent"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "ssh-agent-lib",
