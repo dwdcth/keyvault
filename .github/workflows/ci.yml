@@ -79,8 +79,6 @@ jobs:
   build:
     name: build (${{ matrix.id }})
     runs-on: ubuntu-22.04
-    env:
-      CROSS_CACHE_DIR: ${{ runner.temp }}/rust-cross-cache
     strategy:
       fail-fast: false
       matrix:
@@ -134,13 +132,14 @@ jobs:
         id: macos-sdk-cache
         uses: actions/cache@v4
         with:
-          path: ${{ env.CROSS_CACHE_DIR }}/MacOSX${{ env.MACOSX_SDK_VER }}.sdk
+          path: ${{ runner.temp }}/rust-cross-cache/MacOSX${{ env.MACOSX_SDK_VER }}.sdk
           key: macos-sdk-${{ env.MACOSX_SDK_VER }}
 
       - name: 下载并校验 MacOSX ${{ env.MACOSX_SDK_VER }} SDK
         if: matrix.needs_sdk && steps.macos-sdk-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          CROSS_CACHE_DIR: ${{ runner.temp }}/rust-cross-cache
         run: |
           mkdir -p "${CROSS_CACHE_DIR}"
           tmp_dl="$(mktemp -d)"
@@ -171,6 +170,7 @@ jobs:
       - name: 交叉编译 4 个二进制 (${{ matrix.id }})
         env:
           CARGO_INCREMENTAL: "0"
+          CROSS_CACHE_DIR: ${{ runner.temp }}/rust-cross-cache
         run: |
           set -euo pipefail
           SDK="${CROSS_CACHE_DIR}/MacOSX${MACOSX_SDK_VER}.sdk"
@@ -265,5 +265,5 @@ jobs:
         with:
           tool: cargo-audit
 
-      - name: cargo audit（RUSTSEC 通告扫描）
-        run: cargo audit
+      - name: cargo-audit audit（RUSTSEC 通告扫描）
+        run: cargo-audit audit
