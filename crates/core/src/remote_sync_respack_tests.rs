@@ -142,26 +142,32 @@ fn key_convergence_when_remote_has_no_respack_reencrypts_and_decrypts_across_dev
 
 #[test]
 fn concurrent_write_during_sync_is_preserved_without_silent_overwrite() {
-    // P0-1：若本地 .kvres 在快照读取后被用户并发写入，install 必须拒绝覆盖并返回警告。
+    // P0-1 & 新 P2-1：active_pack=Some 与 None 两条安装路径均必须校验快照 SHA / session_gen。
     let dir = tempfile::tempdir().unwrap();
     let vp = dir.path().join("vault.kvlt");
-    let remote_vp = dir.path().join("sync/vault.kvlt");
     let mut v = make_vault(vec![make_item("i1", "Item")]);
     let (k, _) = v.ensure_resource_key();
     let pack = ResPack::open_or_create(&respack::respack_path(&vp), *k).unwrap();
     let att_old = attachments::upload_pack(&pack, 1024 * 1024, "old.txt", "text/plain", b"old").unwrap();
     v.items[0].attachments.push(att_old);
+    let snap = pack.snapshot_capped(MAX_REMOTE_RESPACK_BYTES).unwrap();
     let snap_sha = respack::sha256_file(pack.path()).unwrap();
-    let snap_epoch = pack.epoch();
     let new_att = attachments::upload_pack(&pack, 1024 * 1024, "new.txt", "text/plain", b"keep-me").unwrap();
-    let remote_bytes = fs::read(pack.path()).unwrap();
+    let live_bytes = fs::read(pack.path()).unwrap();
+    let session_gen = AtomicU64::new(7);
+
+    // 1. active_pack=Some：write_seq / SHA 不匹配拒绝覆盖。
     let err = install_local_respack(
         pack.path(),
         Some(&pack),
-        &remote_bytes,
+        &live_bytes,
         &k,
-        Some(snap_sha.as_str()),
-        snap_epoch,
+        InstallGuard {
+            expected_sha: Some(snap_sha.as_str()),
+            expected_epoch: snap.epoch,
+            expected_write_seq: snap.write_seq,
+            session_gen: Some((&session_gen, 7)),
+        },
     )
     .unwrap_err();
     assert!(matches!(err, CoreError::Conflict(_)));
@@ -169,14 +175,49 @@ fn concurrent_write_during_sync_is_preserved_without_silent_overwrite() {
         pack.get(&format!("{NS_ATTACHMENTS}{}", new_att.id)).unwrap().as_deref(),
         Some(b"keep-me".as_slice())
     );
-    let _ = remote_vp;
+
+    // 2. active_pack=None：磁盘 SHA 变更拒绝覆盖。
+    let err_disk = install_local_respack(
+        pack.path(),
+        None,
+        &live_bytes,
+        &k,
+        InstallGuard {
+            expected_sha: Some(snap_sha.as_str()),
+            expected_epoch: 0,
+            expected_write_seq: 0,
+            session_gen: Some((&session_gen, 7)),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err_disk, CoreError::Conflict(_)));
+
+    // 3. active_pack=None：session_gen 已变更即使 SHA 匹配也拒绝覆盖。
+    let fresh_sha = respack::sha256_file(pack.path()).unwrap();
+    session_gen.store(8, Ordering::Release);
+    let err_gen = install_local_respack(
+        pack.path(),
+        None,
+        &live_bytes,
+        &k,
+        InstallGuard {
+            expected_sha: Some(fresh_sha.as_str()),
+            expected_epoch: 0,
+            expected_write_seq: 0,
+            session_gen: Some((&session_gen, 7)),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err_gen, CoreError::Conflict(_)));
 }
 
 struct CasMockState {
     objects: BTreeMap<String, (Vec<u8>, u64)>,
     fail_put_412_once: bool,
+    return_501_on_if_none_match: bool,
     injected_on_412: Option<(String, Vec<u8>)>,
     res_puts: usize,
+    saw_if_none_match: bool,
 }
 
 struct CasMockServer {
@@ -188,13 +229,23 @@ struct CasMockServer {
 
 impl CasMockServer {
     fn start(fail_put_412_once: bool, injected: Option<(String, Vec<u8>)>) -> Self {
+        Self::start_opts(fail_put_412_once, false, injected)
+    }
+
+    fn start_opts(
+        fail_put_412_once: bool,
+        return_501_on_if_none_match: bool,
+        injected: Option<(String, Vec<u8>)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(CasMockState {
             objects: BTreeMap::new(),
             fail_put_412_once,
+            return_501_on_if_none_match,
             injected_on_412: injected,
             res_puts: 0,
+            saw_if_none_match: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (st, sp) = (Arc::clone(&state), Arc::clone(&stop));
@@ -202,7 +253,7 @@ impl CasMockServer {
             for inc in listener.incoming() {
                 if sp.load(Ordering::SeqCst) { break; }
                 let Ok(mut stream) = inc else { continue };
-                let Some((method, path, body)) = read_req(&mut stream) else { continue };
+                let Some((method, path, headers, body)) = read_req(&mut stream) else { continue };
                 let mut s = st.lock().unwrap();
                 let key = path.split('?').next().unwrap_or(&path).to_owned();
                 let cur = s.objects.get(&key).map(|(_, seq)| format!("\"v{seq}\""));
@@ -213,6 +264,18 @@ impl CasMockServer {
                         None => write_resp(&mut stream, "404 Not Found", None, b""),
                     },
                     "PUT" => {
+                        let has_inm = headers.get("if-none-match").map(String::as_str) == Some("*");
+                        if has_inm {
+                            s.saw_if_none_match = true;
+                            if s.return_501_on_if_none_match {
+                                write_resp(&mut stream, "501 Not Implemented", None, b"");
+                                continue;
+                            }
+                            if cur.is_some() {
+                                write_resp(&mut stream, "412 Precondition Failed", cur.as_deref(), b"");
+                                continue;
+                            }
+                        }
                         if key.ends_with(".kvres") {
                             s.res_puts += 1;
                             if s.fail_put_412_once {
@@ -247,7 +310,9 @@ impl Drop for CasMockServer {
     }
 }
 
-fn read_req(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+type MockHttpReq = (String, String, BTreeMap<String, String>, Vec<u8>);
+
+fn read_req(stream: &mut TcpStream) -> Option<MockHttpReq> {
     use std::io::Read as _;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
@@ -262,9 +327,13 @@ fn read_req(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let mut lines = head.lines();
     let req_line: Vec<_> = lines.next()?.split_whitespace().collect();
     if req_line.len() < 2 { return None; }
-    let len = lines
-        .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
-        .unwrap_or(0);
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let body_start = end + 4;
     while buf.len() < body_start + len {
         match stream.read(&mut chunk) {
@@ -272,7 +341,7 @@ fn read_req(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    Some((req_line[0].into(), req_line[1].into(), buf[body_start..buf.len().min(body_start + len)].to_vec()))
+    Some((req_line[0].into(), req_line[1].into(), headers, buf[body_start..buf.len().min(body_start + len)].to_vec()))
 }
 
 fn write_resp(stream: &mut TcpStream, status: &str, etag: Option<&str>, body: &[u8]) {
@@ -345,16 +414,88 @@ fn corrupt_remote_respack_warns_without_rolling_back_vault_and_heals_corrupt_loc
     assert_eq!(r1.direction, SyncDirection::Uploaded);
     assert!(r1.respack.warning.as_deref().is_some_and(|w| w.contains("解密失败")));
 
-    // 反向（P1-2a/P1-6）：本地 .kvres 损坏但远端是合法 final_key 包 → 自动降级从远端拉取自愈。
+    // 反向（P1-2a/P1-6/新 P2-5）：本地 .kvres 损坏但远端是合法 final_key 包 → 自动修复并明确返回告警。
     let valid_remote_bytes = fs::read(pack.path()).unwrap();
     fs::write(respack::respack_path(&remote_vp), &valid_remote_bytes).unwrap();
     let broken_local = dir.path().join("broken_local.kvlt");
     store::create_with_options(&broken_local, pw, &v, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
     fs::write(respack::respack_path(&broken_local), b"corrupt-local-kvres").unwrap();
     let r2 = run_remote_sync_with_respack(&broken_local, pw, &cfg, None).unwrap();
-    assert_eq!(r2.respack.warning, None);
+    assert!(
+        r2.respack.warning.as_deref().is_some_and(|w| w.contains("自动修复")),
+        "自愈丢弃不可解本地包必须提示用户: {:?}",
+        r2.respack.warning
+    );
     let healed = ResPack::open_or_create(&respack::respack_path(&broken_local), *k).unwrap();
     assert_eq!(healed.get(&format!("{NS_ATTACHMENTS}{}", att.id)).unwrap().as_deref(), Some(b"good".as_slice()));
+    let r3 = run_remote_sync_with_respack(&broken_local, pw, &r2.updated_config, Some(&healed)).unwrap();
+    assert_eq!(r3.respack.warning, None);
+    assert_eq!(r3.respack.state, ResPackSyncState::UpToDate);
+}
+
+#[test]
+fn first_upload_prunes_orphan_attachment_secret_and_create_only_if_none_match_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let vp = dir.path().join("vault.kvlt");
+    let remote_vp = dir.path().join("sync/vault.kvlt");
+    let other_path = dir.path().join("other.kvres");
+    let pw = "orphan-inm-pw";
+
+    // 新 P2-2：远端从未有包，但本地 .kvres 含有未引用孤儿附件密文 → 首传前必须裁剪且仅上传存活密文。
+    let mut v = make_vault(vec![make_item("i1", "Item")]);
+    let (k, _) = v.ensure_resource_key();
+    let pack = ResPack::open_or_create(&respack::respack_path(&vp), *k).unwrap();
+    let att_live = attachments::upload_pack(&pack, 1024 * 1024, "live.txt", "text/plain", b"live-secret").unwrap();
+    let att_orphan = attachments::upload_pack(&pack, 1024 * 1024, "gone.txt", "text/plain", b"orphan-secret").unwrap();
+    v.items[0].attachments.push(att_live.clone());
+    store::create_with_options(&vp, pw, &v, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+    let folder_cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::Folder,
+        endpoint: remote_vp.to_string_lossy().into_owned(),
+        sync_resources: true,
+        ..Default::default()
+    };
+    let r_prune = run_remote_sync_with_respack(&vp, pw, &folder_cfg, Some(&pack)).unwrap();
+    assert_eq!(r_prune.respack.state, ResPackSyncState::Merged);
+    assert_eq!(pack.get(&format!("{NS_ATTACHMENTS}{}", att_orphan.id)).unwrap(), None);
+    let remote_pack = ResPack::open_or_create(&respack::respack_path(&remote_vp), *k).unwrap();
+    assert_eq!(remote_pack.get(&format!("{NS_ATTACHMENTS}{}", att_orphan.id)).unwrap(), None);
+    assert_eq!(remote_pack.get(&format!("{NS_ATTACHMENTS}{}", att_live.id)).unwrap().as_deref(), Some(b"live-secret".as_slice()));
+
+    // 新 P2-3：首传 WebDAV 携带 If-None-Match: *，且服务端返回 501 时兼容回退无条件 PUT。
+    let server = CasMockServer::start_opts(false, true, None);
+    let dav_cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::WebDav,
+        endpoint: server.url("/dav/vault.kvlt"),
+        username: "u".into(),
+        password: Some(SecretString::new("p")),
+        sync_resources: true,
+        ..Default::default()
+    };
+    let rep_501 = run_remote_sync_with_respack(&vp, pw, &dav_cfg, Some(&pack)).unwrap();
+    assert_eq!(rep_501.direction, SyncDirection::Uploaded);
+    assert_eq!(rep_501.respack.state, ResPackSyncState::Uploaded);
+    assert!(server.state.lock().unwrap().saw_if_none_match, "首传必须发送 If-None-Match: *");
+
+    // 另一设备先创建 .kvres 时，If-None-Match: * 触发 412 后自动重拉合并。
+    let other_pack = ResPack::open_or_create(&other_path, *k).unwrap();
+    let att_other = attachments::upload_pack(&other_pack, 1024 * 1024, "r.txt", "text/plain", b"from-other").unwrap();
+    v.items[0].attachments.push(att_other.clone());
+    store::create_with_options(&vp, pw, &v, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+    let race_server = CasMockServer::start(true, Some(("/dav/vault.kvres".into(), fs::read(&other_path).unwrap())));
+    let race_cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::WebDav,
+        endpoint: race_server.url("/dav/vault.kvlt"),
+        username: "u".into(),
+        password: Some(SecretString::new("p")),
+        sync_resources: true,
+        ..Default::default()
+    };
+    let rep_race = run_remote_sync_with_respack(&vp, pw, &race_cfg, Some(&pack)).unwrap();
+    assert_eq!(rep_race.respack.warning, None);
+    assert!(race_server.state.lock().unwrap().saw_if_none_match);
+    assert_eq!(pack.get(&format!("{NS_ATTACHMENTS}{}", att_other.id)).unwrap().as_deref(), Some(b"from-other".as_slice()));
 }
 
 #[test]
@@ -400,6 +541,7 @@ fn local_missing_distinct_key_empty_prune_external_404_missing_key_and_ttl() {
             keep_unreferenced: false,
             allow_fast_path: false,
             active_pack: None,
+            session_gen: None,
         },
     );
     assert_eq!(r_b.warning, None);
@@ -425,6 +567,7 @@ fn local_missing_distinct_key_empty_prune_external_404_missing_key_and_ttl() {
             keep_unreferenced: false,
             allow_fast_path: true,
             active_pack: Some(&pack_b),
+            session_gen: None,
         },
     );
     assert_eq!(r_prune.warning, None);
@@ -447,6 +590,7 @@ fn local_missing_distinct_key_empty_prune_external_404_missing_key_and_ttl() {
             keep_unreferenced: false,
             allow_fast_path: true,
             active_pack: Some(&pack_b),
+            session_gen: None,
         },
     );
     assert_eq!(r_nokey.state, ResPackSyncState::Skipped);
@@ -468,6 +612,7 @@ fn local_missing_distinct_key_empty_prune_external_404_missing_key_and_ttl() {
             keep_unreferenced: false,
             allow_fast_path: true,
             active_pack: Some(&pack_b),
+            session_gen: None,
         },
     );
     assert_eq!(r_off.state, ResPackSyncState::Skipped);

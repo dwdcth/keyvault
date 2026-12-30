@@ -235,27 +235,48 @@ pub(crate) fn s3_get(client: &Client, url: &Url, cfg: &RemoteSyncConfig) -> Resu
     Ok(Some((bytes, etag)))
 }
 
-/// `PUT` 上传对象（支持 `If-Match`；`412` 报冲突；缺失 `ETag` 时 `HEAD` 补读）。
-pub(crate) fn s3_put(client: &Client, url: &Url, cfg: &RemoteSyncConfig, bytes: &[u8], if_match: Option<&str>) -> Result<Option<String>, CoreError> {
-    let (etag_raw, etag_val) = match if_match
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| header::HeaderValue::from_str(s).ok().map(|v| (s, v)))
-    {
-        Some((s, v)) => (Some(s), Some(v)),
-        None => (None, None),
-    };
-    let mut extra = vec![("content-type", "application/octet-stream")];
-    if let Some(raw) = etag_raw {
-        extra.push(("if-match", raw));
-    }
-    let resp = send_signed(client, Method::PUT, url, cfg, bytes, &extra, "S3 上传失败", |mut r| {
-        r = r.header(header::CONTENT_TYPE, "application/octet-stream");
-        if let Some(val) = etag_val {
-            r = r.header(header::IF_MATCH, val);
+/// `PUT` 上传对象（支持 `CreateOnly` `If-None-Match: *`、`501` 回退、`If-Match`；`412` 报冲突）。
+pub(crate) fn s3_put_cond(
+    client: &Client,
+    url: &Url,
+    cfg: &RemoteSyncConfig,
+    bytes: &[u8],
+    cond: super::PutPrecondition<'_>,
+) -> Result<Option<String>, CoreError> {
+    let send_once = |c: super::PutPrecondition<'_>| -> Result<Response, CoreError> {
+        let mut extra = vec![("content-type", "application/octet-stream")];
+        let mut etag_val = None;
+        let mut create_only = false;
+        match c {
+            super::PutPrecondition::CreateOnly => {
+                extra.push(("if-none-match", "*"));
+                create_only = true;
+            }
+            super::PutPrecondition::IfMatch(raw) => {
+                if let Some((s, v)) = Some(raw.trim())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| header::HeaderValue::from_str(s).ok().map(|v| (s, v)))
+                {
+                    extra.push(("if-match", s));
+                    etag_val = Some(v);
+                }
+            }
+            super::PutPrecondition::Unconditional => {}
         }
-        r.body(bytes.to_vec())
-    })?;
+        send_signed(client, Method::PUT, url, cfg, bytes, &extra, "S3 上传失败", |mut r| {
+            r = r.header(header::CONTENT_TYPE, "application/octet-stream");
+            if create_only {
+                r = r.header(header::IF_NONE_MATCH, "*");
+            } else if let Some(val) = etag_val {
+                r = r.header(header::IF_MATCH, val);
+            }
+            r.body(bytes.to_vec())
+        })
+    };
+    let mut resp = send_once(cond)?;
+    if cond == super::PutPrecondition::CreateOnly && resp.status() == StatusCode::NOT_IMPLEMENTED {
+        resp = send_once(super::PutPrecondition::Unconditional)?;
+    }
     if resp.status() == StatusCode::PRECONDITION_FAILED {
         return Err(CoreError::Conflict("远端 S3 对象已被其他设备更新（HTTP 412），请重新同步合并".into()));
     }
@@ -267,4 +288,17 @@ pub(crate) fn s3_put(client: &Client, url: &Url, cfg: &RemoteSyncConfig, bytes: 
         etag = head_etag;
     }
     Ok(etag)
+}
+
+/// `PUT` 上传对象（兼容旧签名）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn s3_put(
+    client: &Client,
+    url: &Url,
+    cfg: &RemoteSyncConfig,
+    bytes: &[u8],
+    if_match: Option<&str>,
+) -> Result<Option<String>, CoreError> {
+    let cond = if_match.map_or(super::PutPrecondition::Unconditional, super::PutPrecondition::IfMatch);
+    s3_put_cond(client, url, cfg, bytes, cond)
 }

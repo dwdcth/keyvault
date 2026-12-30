@@ -340,6 +340,9 @@ fn handle_mock_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockState>>) {
         },
         "PUT" if !st.parent_ready => write_http_resp(stream, "404 Not Found", None, b""),
         "PUT" => {
+            if headers.get("if-none-match").map(String::as_str) == Some("*") && cur.is_some() {
+                return write_http_resp(stream, "412 Precondition Failed", cur.as_deref(), b"");
+            }
             if let Some(exp) = headers.get("if-match") && cur.as_deref() != Some(exp.as_str()) {
                 return write_http_resp(stream, "412 Precondition Failed", cur.as_deref(), b"");
             }

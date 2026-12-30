@@ -14,7 +14,7 @@ use cpui::{FileDialog, IconName, Style, Tone, Ui};
 use keyvault_core::model::{RemoteSyncConfig, RemoteSyncKind, SecretString};
 use keyvault_core::remote_sync::respack_sync::ResPackSyncState;
 use keyvault_core::remote_sync::{
-    RemoteSyncReport, SyncDirection, run_remote_sync_with_respack, test_connection,
+    RemoteSyncReport, SyncDirection, run_remote_sync_guarded, test_connection,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -230,6 +230,12 @@ fn start_test(app: &mut KeyVaultApp, cfg: RemoteSyncConfig) {
     });
 }
 
+fn should_skip_auto_respack(epoch: u64) -> bool {
+    lock_tracker()
+        .as_ref()
+        .is_some_and(|t| t.epoch == epoch && t.consecutive_respack_warnings >= MAX_FAILURES)
+}
+
 fn start_sync(app: &mut KeyVaultApp, cfg: RemoteSyncConfig, is_auto: bool) {
     if cfg.kind == RemoteSyncKind::Disabled || cfg.endpoint.trim().is_empty() {
         if !is_auto { app.toast_err("无法同步", "请先选择同步方式并填写目标地址"); }
@@ -243,10 +249,20 @@ fn start_sync(app: &mut KeyVaultApp, cfg: RemoteSyncConfig, is_auto: bool) {
     if BUSY.swap(true, Ordering::AcqRel) { return; }
     let (generation, epoch, vault_path) = (LOCK_GEN.load(Ordering::Acquire), app.lock_epoch, app.vault_path.clone());
     let active_pack = crate::respack_store::for_vault(&vault_path);
+    let mut run_cfg = cfg;
+    if is_auto && should_skip_auto_respack(epoch) {
+        run_cfg.sync_resources = false;
+    }
     bus.spawn(move |bus| {
         let result = Box::new(
-            run_remote_sync_with_respack(&vault_path, pw.as_str(), &cfg, active_pack.as_deref())
-                .map_err(|e| e.to_string()),
+            run_remote_sync_guarded(
+                &vault_path,
+                pw.as_str(),
+                &run_cfg,
+                active_pack.as_deref(),
+                Some((&LOCK_GEN, generation)),
+            )
+            .map_err(|e| e.to_string()),
         );
         push_outcome(generation, &bus, Outcome::Sync { generation, epoch, is_auto, result });
     });
@@ -395,7 +411,7 @@ fn apply_sync_report(app: &mut KeyVaultApp, report: RemoteSyncReport, is_auto: b
         && (!is_auto || warn_count == 1 || warn_count == MAX_FAILURES)
     {
         let body = if is_auto && warn_count == MAX_FAILURES {
-            format!("连续告警 {MAX_FAILURES} 次（后续自动同步将静默退避）：{warn}")
+            format!("连续告警 {MAX_FAILURES} 次（自动同步将暂跳 .kvres，手动同步或重解锁后恢复）：{warn}")
         } else {
             warn
         };
@@ -498,7 +514,11 @@ pub fn render_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if let Some(vault) = app.vault.as_mut() {
             vault.sync_state.remote_sync = (cfg.kind != RemoteSyncKind::Disabled).then(|| cfg.clone());
         }
-        if let Some(tr) = lock_tracker().as_mut() { tr.consecutive_failures = 0; tr.last_attempt = None; }
+        if let Some(tr) = lock_tracker().as_mut() {
+            tr.consecutive_failures = 0;
+            tr.consecutive_respack_warnings = 0;
+            tr.last_attempt = None;
+        }
         if let Err(e) = app.save_vault() {
             app.toast_err("保存失败", e.to_string());
         } else if do_save {
@@ -646,7 +666,9 @@ mod tests {
             );
         }
         assert_eq!(app.toasts.len(), 2, "自动告警仅在第 1 次与熔断阈值次弹出: {:?}", app.toasts.len());
+        assert!(should_skip_auto_respack(app.lock_epoch), "连续告警达阈值后自动同步应暂跳 .kvres");
         clear_on_lock();
+        assert!(!should_skip_auto_respack(app.lock_epoch), "锁库清理后应恢复 .kvres 自动同步");
         crate::respack_store::clear_on_lock();
     }
 }

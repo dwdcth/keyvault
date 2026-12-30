@@ -23,12 +23,12 @@ mod format;
 pub mod migrate;
 
 pub use format::validate_vpath;
-pub(crate) use format::{rename_with_retry, sha256_file};
+pub(crate) use format::{rename_with_retry, sha256_file, sync_parent_dir, unique_tmp_path};
 pub use migrate::{MigrationReport, migrate_legacy_resources};
 
 use format::{
     FOOTER_LEN, HEADER_LEN, IndexEntry, derive_subkey, encode_header, open_private_rw_new,
-    read_index_at, scan_recovery_footer, unique_tmp_path, validate_header, write_index_and_footer,
+    read_index_at, scan_recovery_footer, validate_header, write_index_and_footer,
 };
 
 /// 网站图标虚拟目录前缀。
@@ -70,11 +70,19 @@ pub struct ResPackStats {
     pub dead_bytes: u64,
 }
 
+/// 一次同步读取到的 `.kvres` 快照及其并发守卫令牌。
+pub struct ResPackSnapshot {
+    pub bytes: Option<Vec<u8>>,
+    pub epoch: u64,
+    pub write_seq: u64,
+}
+
 struct ResPackInner {
     exists: bool,
     file_len: u64,
     index_offset: u64,
     dead_bytes: u64,
+    write_seq: u64,
     entries: BTreeMap<String, IndexEntry>,
     data_key: Zeroizing<[u8; crypto::KEY_LEN]>,
     index_key: Zeroizing<[u8; crypto::KEY_LEN]>,
@@ -98,6 +106,7 @@ impl ResPack {
             file_len: 0,
             index_offset: HEADER_LEN,
             dead_bytes: 0,
+            write_seq: 0,
             entries: BTreeMap::new(),
             data_key,
             index_key,
@@ -155,9 +164,18 @@ impl ResPack {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// 递增会话代际并返回新值。
+    /// 递增会话代际并返回新值（先获取 `inner` 锁串行化，根除 `epoch` 复验到 `rename` 的竞态窗口）。
     pub fn bump_epoch(&self) -> u64 {
+        let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    /// 当前单调写入序号（任意落盘变更在 `inner` 锁内递增）。
+    pub fn write_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_seq
     }
 
     /// 虚拟路径是否存在于索引中。
@@ -218,15 +236,17 @@ impl ResPack {
             .collect()
     }
 
-    /// 读取当前 `.kvres` 完整字节（超过 `max_bytes` 直接拒绝；不存在返回 `Ok(None)`）。
+    /// 读取当前 `.kvres` 快照与 `(epoch, write_seq)` 守卫令牌（超过 `max_bytes` 直接拒绝）。
     /// Unix 下在锁内打开文件描述符后即刻放锁再读盘，避免大文件同步阻塞 UI 线程。
-    pub fn read_file_bytes_capped(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, CoreError> {
+    pub fn snapshot_capped(&self, max_bytes: usize) -> Result<ResPackSnapshot, CoreError> {
         #[cfg(unix)]
         {
-            let (file, len) = {
+            let (file_opt, len, epoch, write_seq) = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let epoch = self.epoch.load(Ordering::Acquire);
+                let write_seq = inner.write_seq;
                 if !inner.exists {
-                    return Ok(None);
+                    return Ok(ResPackSnapshot { bytes: None, epoch, write_seq });
                 }
                 if inner.file_len > max_bytes as u64 {
                     return Err(CoreError::Format(format!(
@@ -234,22 +254,27 @@ impl ResPack {
                         max_bytes / (1024 * 1024)
                     )));
                 }
-                let file = match File::open(&self.path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                let file_opt = match File::open(&self.path) {
+                    Ok(f) => Some(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(CoreError::Io(e)),
                 };
-                (file, inner.file_len)
+                (file_opt, inner.file_len, epoch, write_seq)
+            };
+            let Some(file) = file_opt else {
+                return Ok(ResPackSnapshot { bytes: None, epoch, write_seq });
             };
             let mut buf = Vec::new();
             file.take(len).read_to_end(&mut buf)?;
-            Ok(Some(buf))
+            Ok(ResPackSnapshot { bytes: Some(buf), epoch, write_seq })
         }
         #[cfg(not(unix))]
         {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = self.epoch.load(Ordering::Acquire);
+            let write_seq = inner.write_seq;
             if !inner.exists {
-                return Ok(None);
+                return Ok(ResPackSnapshot { bytes: None, epoch, write_seq });
             }
             if inner.file_len > max_bytes as u64 {
                 return Err(CoreError::Format(format!(
@@ -257,12 +282,18 @@ impl ResPack {
                     max_bytes / (1024 * 1024)
                 )));
             }
-            match fs::read(&self.path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(CoreError::Io(e)),
-            }
+            let bytes = match fs::read(&self.path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+            Ok(ResPackSnapshot { bytes, epoch, write_seq })
         }
+    }
+
+    /// 读取当前 `.kvres` 完整字节（超过 `max_bytes` 直接拒绝；不存在返回 `Ok(None)`）。
+    pub fn read_file_bytes_capped(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, CoreError> {
+        self.snapshot_capped(max_bytes).map(|s| s.bytes)
     }
 
     /// 在锁语义一致下读取当前 `.kvres` 完整字节（不存在返回 `Ok(None)`）。
@@ -270,48 +301,49 @@ impl ResPack {
         self.read_file_bytes_capped(usize::MAX)
     }
 
-    /// 校验并原子热切换 `staged_path` 至本资源库（支持跨设备 `resource_key` 收敛）。
-    pub fn swap_from_staged(&self, staged_path: &Path, key: [u8; 32]) -> Result<(), CoreError> {
-        let verified = Self::open_or_create(staged_path, key)?;
-        let staged_inner = verified.inner.into_inner().unwrap_or_else(|e| e.into_inner());
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        rename_with_retry(staged_path, &self.path)?;
-        *inner = staged_inner;
-        Ok(())
-    }
-
-    /// 带代际与期望文件 SHA-256 守卫的原子热切换（防后台同步覆盖同步窗口内用户写入或旧会话）。
+    /// 带代际、写入序号与锁外 SHA-256 守卫的原子热切换（防后台同步覆盖用户写入或旧会话）。
+    ///
+    /// - 耗时校验（`staged_path` 解密验真 + 既有磁盘文件流式 SHA-256）全部在 `inner` 锁外执行；
+    /// - 锁内仅执行微秒级 `epoch` / `write_seq` / 文件长度复核与 `rename_with_retry`，
+    ///   配合 `bump_epoch` 同锁串行化，根除竞态窗口与大包读写阻塞。
     pub fn swap_from_staged_if_unchanged(
         &self,
         staged_path: &Path,
         key: [u8; 32],
         expected_sha: Option<&str>,
         expected_epoch: u64,
+        expected_write_seq: u64,
     ) -> Result<(), CoreError> {
         if self.epoch() != expected_epoch {
             return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
         }
         let verified = Self::open_or_create(staged_path, key)?;
         let staged_inner = verified.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let disk_sha = match sha256_file(&self.path) {
+            Ok(s) => Some(s),
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if disk_sha.as_deref() != expected_sha {
+            return Err(CoreError::Conflict(
+                "本地资源库在同步期间被修改，已保留本地写入，请再次同步".into(),
+            ));
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.epoch() != expected_epoch {
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
         }
-        let current_sha = if inner.exists || self.path.exists() {
-            match sha256_file(&self.path) {
-                Ok(s) => Some(s),
-                Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            }
+        if inner.write_seq != expected_write_seq {
+            return Err(CoreError::Conflict(
+                "本地资源库在同步期间被修改，已保留本地写入，请再次同步".into(),
+            ));
+        }
+        let len_changed = if inner.exists {
+            fs::metadata(&self.path).ok().map(|m| m.len()) != Some(inner.file_len)
         } else {
-            None
+            self.path.exists()
         };
-        if current_sha.as_deref() != expected_sha {
+        if len_changed {
             return Err(CoreError::Conflict(
                 "本地资源库在同步期间被修改，已保留本地写入，请再次同步".into(),
             ));
@@ -322,7 +354,9 @@ impl ResPack {
             fs::create_dir_all(parent)?;
         }
         rename_with_retry(staged_path, &self.path)?;
+        let next_seq = inner.write_seq.wrapping_add(1);
         *inner = staged_inner;
+        inner.write_seq = next_seq;
         Ok(())
     }
 
@@ -424,6 +458,7 @@ impl ResPack {
                     inner.file_len = file_len;
                     inner.dead_bytes = 0;
                     inner.entries = entries;
+                    inner.write_seq = inner.write_seq.wrapping_add(1);
                     return Ok(());
                 }
                 Err(e) => {
@@ -476,6 +511,7 @@ impl ResPack {
         inner.index_offset = new_index_offset;
         inner.file_len = new_len;
         inner.dead_bytes = inner.dead_bytes.saturating_add(added_dead);
+        inner.write_seq = inner.write_seq.wrapping_add(1);
         drop(file);
         if should_auto_compact(inner.dead_bytes, inner.file_len) {
             let _ = self.compact_locked(&mut inner);
@@ -558,6 +594,7 @@ impl ResPack {
                 inner.index_offset = prev_len;
                 inner.file_len = new_len;
                 inner.dead_bytes = new_dead;
+                inner.write_seq = inner.write_seq.wrapping_add(1);
                 drop(file);
                 if allow_auto_compact && should_auto_compact(inner.dead_bytes, inner.file_len) {
                     let _ = self.compact_locked(inner);
@@ -612,6 +649,7 @@ impl ResPack {
                 inner.file_len = file_len;
                 inner.dead_bytes = 0;
                 inner.exists = true;
+                inner.write_seq = inner.write_seq.wrapping_add(1);
                 Ok(())
             }
             Err(e) => {

@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use zeroize::Zeroizing;
@@ -29,11 +30,13 @@ use super::build_http_client;
 #[cfg(test)]
 use transport::{check_upload_size_cap, extract_propfind_etag, read_capped_bytes};
 
-use super::{TempFileGuard, folder_get, sha256_hex, write_file_0600};
+use super::{PutPrecondition, TempFileGuard, folder_get, sha256_hex, write_file_0600};
 
 const FAVICON_TTL_SECS: i64 = 14 * 24 * 60 * 60;
 const INSTALL_ERR_HINT: &str =
     "请关闭占用程序后重试；若持续密钥失配，可移除本地 .kvres 后重新同步拉取";
+const HEALED_LOCAL_WARN: &str =
+    "本地损坏或密钥不匹配的 .kvres 已用远端资源库自动修复；若本地曾有未同步附件请核对";
 
 /// `.kvres` 资源库同步结果状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +71,11 @@ pub(crate) struct ResPackSyncCtx<'a> {
     /// 为 `false` 时（主库 `.kvlt` 发生变更）跳过 0 字节快路径与同哈希短路，确保孤儿附件及时裁剪。
     pub allow_fast_path: bool,
     pub active_pack: Option<&'a ResPack>,
+    pub session_gen: Option<(&'a AtomicU64, u64)>,
+}
+
+fn is_session_stale(session_gen: Option<(&AtomicU64, u64)>) -> bool {
+    session_gen.is_some_and(|(gen_ref, expected)| gen_ref.load(Ordering::Acquire) != expected)
 }
 
 fn is_cas_conflict(err: &CoreError) -> bool {
@@ -82,25 +90,44 @@ fn sibling_temp_respack(local_res_path: &Path) -> PathBuf {
     local_res_path.with_file_name(format!(".{name}.{}.sync.tmp", Vault::new_uuid()))
 }
 
-fn read_local_respack(
+struct LocalSnapshot {
+    bytes: Option<Vec<u8>>,
+    epoch: u64,
+    write_seq: u64,
+}
+
+fn read_local_respack_snapshot(
     local_res_path: &Path,
     active_pack: Option<&ResPack>,
-) -> Result<Option<Vec<u8>>, CoreError> {
+) -> Result<LocalSnapshot, CoreError> {
     if let Some(pack) = active_pack {
-        pack.read_file_bytes_capped(MAX_REMOTE_RESPACK_BYTES)
+        let snap = pack.snapshot_capped(MAX_REMOTE_RESPACK_BYTES)?;
+        Ok(LocalSnapshot {
+            bytes: snap.bytes,
+            epoch: snap.epoch,
+            write_seq: snap.write_seq,
+        })
     } else {
-        match fs::metadata(local_res_path) {
+        let bytes = match fs::metadata(local_res_path) {
             Ok(meta) if meta.len() > MAX_REMOTE_RESPACK_BYTES as u64 => {
-                Err(CoreError::Format(format!(
+                return Err(CoreError::Format(format!(
                     "本地资源库 (.kvres) 超过 {} MiB 同步上限",
                     MAX_REMOTE_RESPACK_BYTES / (1024 * 1024)
-                )))
+                )));
             }
-            Ok(_) => folder_get(local_res_path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(CoreError::Io(e)),
-        }
+            Ok(_) => folder_get(local_res_path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+        Ok(LocalSnapshot { bytes, epoch: 0, write_seq: 0 })
     }
+}
+
+struct InstallGuard<'a> {
+    expected_sha: Option<&'a str>,
+    expected_epoch: u64,
+    expected_write_seq: u64,
+    session_gen: Option<(&'a AtomicU64, u64)>,
 }
 
 fn install_local_respack(
@@ -108,9 +135,11 @@ fn install_local_respack(
     active_pack: Option<&ResPack>,
     bytes: &[u8],
     key: &[u8; 32],
-    expected_sha: Option<&str>,
-    expected_epoch: u64,
+    guard: InstallGuard<'_>,
 ) -> Result<(), CoreError> {
+    if is_session_stale(guard.session_gen) {
+        return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
+    }
     let staged = TempFileGuard(sibling_temp_respack(local_res_path));
     if let Some(parent) = local_res_path.parent()
         && !parent.as_os_str().is_empty()
@@ -119,19 +148,58 @@ fn install_local_respack(
     }
     write_file_0600(&staged.0, bytes)?;
     if let Some(pack) = active_pack {
-        pack.swap_from_staged_if_unchanged(&staged.0, *key, expected_sha, expected_epoch)
-            .map_err(|e| match e {
-                CoreError::Conflict(_) => e,
-                other => CoreError::Other(format!(
-                    "本地资源库 (.kvres) 安装失败（{other}）；{INSTALL_ERR_HINT}"
-                )),
-            })
+        if is_session_stale(guard.session_gen) {
+            return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
+        }
+        pack.swap_from_staged_if_unchanged(
+            &staged.0,
+            *key,
+            guard.expected_sha,
+            guard.expected_epoch,
+            guard.expected_write_seq,
+        )
+        .map_err(|e| match e {
+            CoreError::Conflict(_) => e,
+            other => CoreError::Other(format!(
+                "本地资源库 (.kvres) 安装失败（{other}）；{INSTALL_ERR_HINT}"
+            )),
+        })
     } else {
         let _ = ResPack::open_or_create(&staged.0, *key)?;
+        let current_sha = match respack::sha256_file(local_res_path) {
+            Ok(s) => Some(s),
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if current_sha.as_deref() != guard.expected_sha {
+            return Err(CoreError::Conflict(
+                "本地资源库在同步期间被修改，已保留本地写入，请再次同步".into(),
+            ));
+        }
+        if is_session_stale(guard.session_gen) {
+            return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
+        }
         respack::rename_with_retry(&staged.0, local_res_path).map_err(|e| {
             CoreError::Other(format!("本地资源库 (.kvres) 安装失败（{e}）；{INSTALL_ERR_HINT}"))
         })
     }
+}
+
+fn has_unreferenced_secrets(
+    active_pack: Option<&ResPack>,
+    final_vault: &Vault,
+    keep_unreferenced: bool,
+) -> bool {
+    if keep_unreferenced {
+        return false;
+    }
+    let Some(pack) = active_pack else {
+        return false;
+    };
+    let referenced = collect_referenced_vpaths(final_vault);
+    pack.list_entries_meta()
+        .into_iter()
+        .any(|(vpath, _)| !vpath.starts_with(NS_FAVICONS) && !referenced.contains(&vpath))
 }
 
 fn collect_referenced_vpaths(vault: &Vault) -> HashSet<String> {
@@ -179,7 +247,7 @@ fn open_local_temp_resilient(
     final_key: &[u8; 32],
     remote_heals_local: bool,
     local_res_path: &Path,
-) -> Result<Option<(TempFileGuard, ResPack)>, CoreError> {
+) -> Result<(Option<(TempFileGuard, ResPack)>, bool), CoreError> {
     let guard = TempFileGuard(sibling_temp_respack(local_res_path));
     if let Some(parent) = local_res_path.parent()
         && !parent.as_os_str().is_empty()
@@ -189,15 +257,15 @@ fn open_local_temp_resilient(
     write_file_0600(&guard.0, local_bytes)?;
     let primary = local_key.unwrap_or(final_key);
     if let Ok(pack) = ResPack::open_or_create(&guard.0, *primary) {
-        return Ok(Some((guard, pack)));
+        return Ok((Some((guard, pack)), false));
     }
     if primary != final_key
         && let Ok(pack) = ResPack::open_or_create(&guard.0, *final_key)
     {
-        return Ok(Some((guard, pack)));
+        return Ok((Some((guard, pack)), false));
     }
     if remote_heals_local {
-        return Ok(None);
+        return Ok((None, !local_bytes.is_empty()));
     }
     Err(CoreError::Other(
         "本地资源库 (.kvres) 解密失败：资源密钥不匹配或文件损坏".into(),
@@ -209,6 +277,7 @@ struct MergeResPackOut {
     pulled: usize,
     pushed: usize,
     dropped: bool,
+    healed_discarded_local: bool,
 }
 
 fn merge_respacks(
@@ -225,10 +294,10 @@ fn merge_respacks(
         _ => None,
     };
     let remote_heals_local = remote_bytes.is_some() && remote_key == Some(final_key);
-    let lguard_opt = if let Some(lb) = local_bytes {
+    let (lguard_opt, healed_discarded_local) = if let Some(lb) = local_bytes {
         open_local_temp_resilient(lb, local_key, final_key, remote_heals_local, local_res_path)?
     } else {
-        None
+        (None, false)
     };
 
     let lmeta: BTreeMap<String, i64> = lguard_opt
@@ -292,8 +361,14 @@ fn merge_respacks(
         }
     }
 
-    if chosen.is_empty() && !dropped && lmeta.is_empty() && rmeta.is_empty() {
-        return Ok(MergeResPackOut { bytes: None, pulled: 0, pushed: 0, dropped: false });
+    if chosen.is_empty() && !dropped && !healed_discarded_local && lmeta.is_empty() && rmeta.is_empty() {
+        return Ok(MergeResPackOut {
+            bytes: None,
+            pulled: 0,
+            pushed: 0,
+            dropped: false,
+            healed_discarded_local: false,
+        });
     }
 
     let out_guard = TempFileGuard(sibling_temp_respack(local_res_path));
@@ -310,7 +385,13 @@ fn merge_respacks(
         out_pack.put_batch(&refs)?;
     }
     let merged_bytes = fs::read(&out_guard.0)?;
-    Ok(MergeResPackOut { bytes: Some(merged_bytes), pulled, pushed, dropped })
+    Ok(MergeResPackOut {
+        bytes: Some(merged_bytes),
+        pulled,
+        pushed,
+        dropped,
+        healed_discarded_local,
+    })
 }
 
 fn finish_respack_cfg(
@@ -379,8 +460,15 @@ fn sync_respack_inner(
 ) -> Result<ResPackSyncReport, CoreError> {
     let transport = ResPackTransport::from_config(cfg)?;
     let local_res_path = respack::respack_path(ctx.vault_path);
-    let snapshot_epoch = ctx.active_pack.map_or(0, ResPack::epoch);
-    let local_bytes = read_local_respack(&local_res_path, ctx.active_pack)?;
+    let snap = read_local_respack_snapshot(&local_res_path, ctx.active_pack)?;
+    let (local_bytes, snapshot_epoch, snapshot_write_seq) =
+        (snap.bytes, snap.epoch, snap.write_seq);
+    let guard_for = |expected_sha| InstallGuard {
+        expected_sha,
+        expected_epoch: snapshot_epoch,
+        expected_write_seq: snapshot_write_seq,
+        session_gen: ctx.session_gen,
+    };
     let local_sha = local_bytes.as_deref().map(sha256_hex);
     let lk_opt = ctx.local_key.as_deref();
     let rk_opt = ctx.remote_key.as_deref();
@@ -411,9 +499,11 @@ fn sync_respack_inner(
             return Ok(make_report(ResPackSyncState::UpToDate, 0, 0, Some(final_key.clone())));
         };
         let lsha = local_sha.unwrap_or_else(|| sha256_hex(&lb));
-        let need_rebuild = !keys_same || cfg.last_remote_respack_sha256.is_some();
+        let need_rebuild = !keys_same
+            || cfg.last_remote_respack_sha256.is_some()
+            || has_unreferenced_secrets(ctx.active_pack, ctx.final_vault, ctx.keep_unreferenced);
         if !need_rebuild {
-            let new_etag = match transport.put(cfg, &lb, None) {
+            let new_etag = match transport.put(cfg, &lb, PutPrecondition::CreateOnly) {
                 Ok(etag) => etag,
                 Err(e) if attempt == 0 && is_cas_conflict(&e) => {
                     return sync_respack_inner(cfg, updated_cfg, ctx, final_key, 1);
@@ -423,7 +513,7 @@ fn sync_respack_inner(
             finish_respack_cfg(updated_cfg, new_etag, lsha.clone(), lsha);
             return Ok(make_report(ResPackSyncState::Uploaded, 0, 0, Some(final_key.clone())));
         }
-        // 远端无 .kvres 时，若发生密钥收敛或曾有远端包（404 被外删），必须先重加密/裁剪安装本地再上传。
+        // 远端无 .kvres 时，若密钥收敛、曾有远端包（404）或存在未引用机密，必须先重加密/裁剪安装本地再上传。
         let rebuilt = merge_respacks(Some(&lb), lk_opt, None, None, fk_slice, ctx, &local_res_path)?;
         let Some(rebuilt_bytes) = rebuilt.bytes else {
             updated_cfg.last_respack_etag = None;
@@ -434,14 +524,14 @@ fn sync_respack_inner(
         let local_changed = !keys_same || rebuilt.dropped;
         let (upload_bytes, upload_sha, state) = if local_changed {
             install_local_respack(
-                &local_res_path, ctx.active_pack, &rebuilt_bytes, fk_slice, Some(lsha.as_str()), snapshot_epoch,
+                &local_res_path, ctx.active_pack, &rebuilt_bytes, fk_slice, guard_for(Some(lsha.as_str())),
             )?;
             let rsha = sha256_hex(&rebuilt_bytes);
             (rebuilt_bytes.as_slice(), rsha, ResPackSyncState::Merged)
         } else {
             (lb.as_slice(), lsha, ResPackSyncState::Uploaded)
         };
-        let new_etag = match transport.put(cfg, upload_bytes, None) {
+        let new_etag = match transport.put(cfg, upload_bytes, PutPrecondition::CreateOnly) {
             Ok(etag) => etag,
             Err(e) if attempt == 0 && is_cas_conflict(&e) => {
                 return sync_respack_inner(cfg, updated_cfg, ctx, final_key, 1);
@@ -454,11 +544,15 @@ fn sync_respack_inner(
 
     let remote_sha = sha256_hex(&remote_bytes);
     let remote_key = rk_opt.unwrap_or(fk_slice);
+    let put_cond = remote_etag
+        .as_deref()
+        .or(cfg.last_respack_etag.as_deref())
+        .map_or(PutPrecondition::Unconditional, PutPrecondition::IfMatch);
     let Some(lb) = local_bytes else {
         let (_guard, _) = decrypt_remote_temp(&remote_bytes, *remote_key, &local_res_path)?;
         if remote_key == fk_slice {
             install_local_respack(
-                &local_res_path, ctx.active_pack, &remote_bytes, fk_slice, None, snapshot_epoch,
+                &local_res_path, ctx.active_pack, &remote_bytes, fk_slice, guard_for(None),
             )?;
             finish_respack_cfg(updated_cfg, remote_etag, remote_sha.clone(), remote_sha);
             return Ok(make_report(ResPackSyncState::Downloaded, 0, 0, Some(final_key.clone())));
@@ -471,10 +565,9 @@ fn sync_respack_inner(
         };
         let msha = sha256_hex(&merged_bytes);
         install_local_respack(
-            &local_res_path, ctx.active_pack, &merged_bytes, fk_slice, None, snapshot_epoch,
+            &local_res_path, ctx.active_pack, &merged_bytes, fk_slice, guard_for(None),
         )?;
-        let if_match = remote_etag.as_deref().or(cfg.last_respack_etag.as_deref());
-        let new_etag = match transport.put(cfg, &merged_bytes, if_match) {
+        let new_etag = match transport.put(cfg, &merged_bytes, put_cond) {
             Ok(etag) => etag,
             Err(e) if attempt == 0 && is_cas_conflict(&e) => {
                 return sync_respack_inner(cfg, updated_cfg, ctx, final_key, 1);
@@ -496,8 +589,7 @@ fn sync_respack_inner(
     let remote_changed = cfg.last_remote_respack_sha256.as_deref() != Some(remote_sha.as_str());
 
     if ctx.allow_fast_path && keys_same && local_changed && !remote_changed {
-        let if_match = remote_etag.as_deref().or(cfg.last_respack_etag.as_deref());
-        let new_etag = match transport.put(cfg, &lb, if_match) {
+        let new_etag = match transport.put(cfg, &lb, put_cond) {
             Ok(etag) => etag,
             Err(e) if attempt == 0 && is_cas_conflict(&e) => {
                 return sync_respack_inner(cfg, updated_cfg, ctx, final_key, 1);
@@ -510,7 +602,7 @@ fn sync_respack_inner(
 
     if ctx.allow_fast_path && keys_same && !local_changed && remote_changed {
         install_local_respack(
-            &local_res_path, ctx.active_pack, &remote_bytes, fk_slice, Some(lsha.as_str()), snapshot_epoch,
+            &local_res_path, ctx.active_pack, &remote_bytes, fk_slice, guard_for(Some(lsha.as_str())),
         )?;
         finish_respack_cfg(updated_cfg, remote_etag, remote_sha.clone(), remote_sha);
         return Ok(make_report(ResPackSyncState::Downloaded, 0, 0, Some(final_key.clone())));
@@ -530,34 +622,52 @@ fn sync_respack_inner(
         return Ok(make_report(ResPackSyncState::UpToDate, 0, 0, Some(final_key.clone())));
     };
     let msha = sha256_hex(&merged_bytes);
-    if merged.pulled == 0 && merged.pushed == 0 && !merged.dropped && keys_same {
+    if merged.pulled == 0 && merged.pushed == 0 && !merged.dropped && keys_same && !merged.healed_discarded_local {
         if lsha != remote_sha {
             install_local_respack(
-                &local_res_path, ctx.active_pack, &remote_bytes, fk_slice, Some(lsha.as_str()), snapshot_epoch,
+                &local_res_path, ctx.active_pack, &remote_bytes, fk_slice, guard_for(Some(lsha.as_str())),
             )?;
         }
         finish_respack_cfg(updated_cfg, remote_etag, remote_sha.clone(), remote_sha);
         return Ok(make_report(ResPackSyncState::UpToDate, 0, 0, Some(final_key.clone())));
     }
     // 先校快照/代际安装本地，再 PUT 远端：即使 PUT 失败或进程崩溃，本地仍保持自洽。
-    install_local_respack(
-        &local_res_path, ctx.active_pack, &merged_bytes, fk_slice, Some(lsha.as_str()), snapshot_epoch,
-    )?;
-    let if_match = remote_etag.as_deref().or(cfg.last_respack_etag.as_deref());
-    let new_etag = match transport.put(cfg, &merged_bytes, if_match) {
-        Ok(etag) => etag,
-        Err(e) if attempt == 0 && is_cas_conflict(&e) => {
-            return sync_respack_inner(cfg, updated_cfg, ctx, final_key, 1);
-        }
-        Err(e) => return Err(e),
+    let heal_only = merged.healed_discarded_local && merged.pushed == 0 && !merged.dropped && keys_same;
+    let install_bytes = if heal_only && merged.pulled > 0 {
+        remote_bytes.as_slice()
+    } else {
+        merged_bytes.as_slice()
     };
-    finish_respack_cfg(updated_cfg, new_etag, msha.clone(), msha);
-    Ok(make_report(
+    install_local_respack(
+        &local_res_path, ctx.active_pack, install_bytes, fk_slice, guard_for(Some(lsha.as_str())),
+    )?;
+    let final_sha = if heal_only {
+        if merged.pulled > 0 { remote_sha.clone() } else { sha256_hex(install_bytes) }
+    } else {
+        msha.clone()
+    };
+    let new_etag = if heal_only && merged.pulled > 0 {
+        remote_etag
+    } else {
+        match transport.put(cfg, install_bytes, put_cond) {
+            Ok(etag) => etag,
+            Err(e) if attempt == 0 && is_cas_conflict(&e) => {
+                return sync_respack_inner(cfg, updated_cfg, ctx, final_key, 1);
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    finish_respack_cfg(updated_cfg, new_etag, final_sha.clone(), final_sha);
+    let mut rep = make_report(
         ResPackSyncState::Merged,
         merged.pulled,
         merged.pushed,
         Some(final_key.clone()),
-    ))
+    );
+    if merged.healed_discarded_local {
+        rep.warning = Some(HEALED_LOCAL_WARN.into());
+    }
+    Ok(rep)
 }
 
 #[cfg(test)]

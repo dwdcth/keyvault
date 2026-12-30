@@ -245,10 +245,16 @@ fn list_entries_meta_read_bytes_and_swap_from_staged_rekey() {
     drop(staged);
 
     // 错误密钥不得破坏现有活跃文件。
-    assert!(pack.swap_from_staged(&staged_path, k1).is_err());
+    let snap = pack.snapshot_capped(usize::MAX).unwrap();
+    let active_sha = sha256_file(&active_path).unwrap();
+    assert!(
+        pack.swap_from_staged_if_unchanged(&staged_path, k1, Some(&active_sha), snap.epoch, snap.write_seq)
+            .is_err()
+    );
     assert_eq!(pack.get("/attachments/a1").unwrap().as_deref(), Some(b"old-att".as_slice()));
 
-    pack.swap_from_staged(&staged_path, k2).unwrap();
+    pack.swap_from_staged_if_unchanged(&staged_path, k2, Some(&active_sha), snap.epoch, snap.write_seq)
+        .unwrap();
     assert!(!staged_path.exists());
     assert_eq!(pack.get("/attachments/a1").unwrap(), None);
     assert_eq!(pack.get("/attachments/a2").unwrap().as_deref(), Some(b"new-att".as_slice()));
@@ -264,19 +270,20 @@ fn swap_from_staged_if_unchanged_rejects_concurrent_write_and_epoch_change() {
 
     let pack = ResPack::open_or_create(&active_path, key).unwrap();
     pack.put_with_ts("/attachments/base", b"base", 100).unwrap();
+    let snap = pack.snapshot_capped(usize::MAX).unwrap();
     let snap_sha = sha256_file(&active_path).unwrap();
-    let snap_epoch = pack.epoch();
 
-    // 模拟同步期间用户在 UI 上传了新附件。
+    // 模拟同步期间用户在 UI 上传了新附件（write_seq 递增且磁盘 SHA 变更）。
     pack.put_with_ts("/attachments/live", b"user-write", 101).unwrap();
+    assert!(pack.write_seq() > snap.write_seq);
 
     let staged = ResPack::open_or_create(&staged_path, key).unwrap();
     staged.put_with_ts("/attachments/base", b"base", 100).unwrap();
     drop(staged);
 
-    // 期望 SHA 不匹配必须拒绝覆盖并保留并发写入。
+    // 期望 SHA / write_seq 不匹配必须拒绝覆盖并保留并发写入。
     let err = pack
-        .swap_from_staged_if_unchanged(&staged_path, key, Some(&snap_sha), snap_epoch)
+        .swap_from_staged_if_unchanged(&staged_path, key, Some(&snap_sha), snap.epoch, snap.write_seq)
         .unwrap_err();
     assert!(matches!(err, CoreError::Conflict(_)), "应返回 Conflict: {err:?}");
     assert_eq!(
@@ -284,11 +291,18 @@ fn swap_from_staged_if_unchanged_rejects_concurrent_write_and_epoch_change() {
         Some(b"user-write".as_slice())
     );
 
-    // 代际变更（锁库/重解锁）也必须拒绝覆盖。
+    // 即使传入最新磁盘 SHA，旧 write_seq 仍必须拒绝覆盖。
     let fresh_sha = sha256_file(&active_path).unwrap();
+    let err_seq = pack
+        .swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), snap.epoch, snap.write_seq)
+        .unwrap_err();
+    assert!(matches!(err_seq, CoreError::Conflict(_)), "旧 write_seq 应返回 Conflict: {err_seq:?}");
+
+    // 代际变更（bump_epoch 与 inner 锁串行化）也必须拒绝覆盖。
+    let fresh_seq = pack.write_seq();
     pack.bump_epoch();
     let err2 = pack
-        .swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), snap_epoch)
+        .swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), snap.epoch, fresh_seq)
         .unwrap_err();
     assert!(matches!(err2, CoreError::Conflict(_)), "代际变更应返回 Conflict: {err2:?}");
     assert_eq!(
@@ -296,11 +310,13 @@ fn swap_from_staged_if_unchanged_rejects_concurrent_write_and_epoch_change() {
         Some(b"user-write".as_slice())
     );
 
-    // 期望 SHA 与代际均匹配时正常热切换。
+    // 期望 SHA、write_seq 与代际均匹配时正常热切换并继续递增 write_seq。
     let staged2 = ResPack::open_or_create(&staged_path, key).unwrap();
     staged2.put_with_ts("/attachments/final", b"ok", 200).unwrap();
     drop(staged2);
-    pack.swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), pack.epoch())
+    let seq_before = pack.write_seq();
+    pack.swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), pack.epoch(), seq_before)
         .unwrap();
+    assert!(pack.write_seq() > seq_before);
     assert_eq!(pack.get("/attachments/final").unwrap().as_deref(), Some(b"ok".as_slice()));
 }

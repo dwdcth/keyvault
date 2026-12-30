@@ -14,6 +14,7 @@ use reqwest::{Method, StatusCode, header};
 use crate::bitwarden::ConflictPair;
 use crate::error::CoreError;
 use crate::model::{RemoteSyncConfig, RemoteSyncKind, SecretString, Vault};
+use crate::respack::unique_tmp_path;
 
 #[path = "remote_sync_merge.rs"]
 mod merge;
@@ -155,14 +156,6 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn unique_tmp_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "vault.kvlt".to_owned());
-    path.with_file_name(format!(".{name}.{}.tmp", Vault::new_uuid()))
-}
-
 fn cas_conflict_err() -> CoreError {
     CoreError::Conflict("远端同步文件已被其他设备更新（CAS 冲突），请重新同步合并".into())
 }
@@ -299,23 +292,56 @@ pub(crate) fn webdav_get(client: &Client, url: &url::Url, cfg: &RemoteSyncConfig
     Ok(Some((bytes, etag)))
 }
 
-fn send_webdav_put(client: &Client, url: &url::Url, cfg: &RemoteSyncConfig, bytes: &[u8], if_match: Option<&str>) -> Result<Response, CoreError> {
-    let mut req = apply_auth(client.put(url.as_str()), cfg)
-        .header(header::CONTENT_TYPE, "application/octet-stream");
-    if let Some(etag) = if_match.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(val) = header::HeaderValue::from_str(etag)
-    {
-        req = req.header(header::IF_MATCH, val);
-    }
-    req.body(bytes.to_vec()).send().map_err(|e| reqwest_err("WebDAV 上传失败", e, cfg))
+/// 远端 PUT 前置条件（区分首次创建独占写与更新 ETag CAS）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutPrecondition<'a> {
+    CreateOnly,
+    IfMatch(&'a str),
+    Unconditional,
 }
 
-/// 上传远端 WebDAV 文件（`404`/`409` 自动建父集合重试一次；`412` 报冲突）。
-pub(crate) fn webdav_put(client: &Client, url: &url::Url, cfg: &RemoteSyncConfig, bytes: &[u8], if_match: Option<&str>) -> Result<Option<String>, CoreError> {
-    let mut resp = send_webdav_put(client, url, cfg, bytes, if_match)?;
+fn send_webdav_put(
+    client: &Client,
+    url: &url::Url,
+    cfg: &RemoteSyncConfig,
+    bytes: &[u8],
+    cond: PutPrecondition<'_>,
+) -> Result<Response, CoreError> {
+    let mut req = apply_auth(client.put(url.as_str()), cfg)
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    match cond {
+        PutPrecondition::CreateOnly => {
+            req = req.header(header::IF_NONE_MATCH, "*");
+        }
+        PutPrecondition::IfMatch(raw) => {
+            if let Some(etag) = Some(raw.trim()).filter(|s| !s.is_empty())
+                && let Ok(val) = header::HeaderValue::from_str(etag)
+            {
+                req = req.header(header::IF_MATCH, val);
+            }
+        }
+        PutPrecondition::Unconditional => {}
+    }
+    req.body(bytes.to_vec())
+        .send()
+        .map_err(|e| reqwest_err("WebDAV 上传失败", e, cfg))
+}
+
+/// 上传远端 WebDAV 文件（支持 `CreateOnly` `If-None-Match: *`、`501` 兼容回退、`404`/`409` 自动建父集合；`412` 报冲突）。
+pub(crate) fn webdav_put_cond(
+    client: &Client,
+    url: &url::Url,
+    cfg: &RemoteSyncConfig,
+    bytes: &[u8],
+    cond: PutPrecondition<'_>,
+) -> Result<Option<String>, CoreError> {
+    let mut resp = send_webdav_put(client, url, cfg, bytes, cond)?;
     if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
         webdav_mkcol_parents(client, url, cfg)?;
-        resp = send_webdav_put(client, url, cfg, bytes, if_match)?;
+        resp = send_webdav_put(client, url, cfg, bytes, cond)?;
+    }
+    if cond == PutPrecondition::CreateOnly && resp.status() == StatusCode::NOT_IMPLEMENTED {
+        resp = send_webdav_put(client, url, cfg, bytes, PutPrecondition::Unconditional)?;
     }
     if resp.status() == StatusCode::PRECONDITION_FAILED {
         return Err(CoreError::Conflict("远端文件已被其他设备更新（HTTP 412），请重新同步合并".into()));
@@ -329,6 +355,18 @@ pub(crate) fn webdav_put(client: &Client, url: &url::Url, cfg: &RemoteSyncConfig
         etag = extract_etag(head_resp.headers());
     }
     Ok(etag)
+}
+
+/// 上传远端 WebDAV 文件（兼容旧签名）。
+pub(crate) fn webdav_put(
+    client: &Client,
+    url: &url::Url,
+    cfg: &RemoteSyncConfig,
+    bytes: &[u8],
+    if_match: Option<&str>,
+) -> Result<Option<String>, CoreError> {
+    let cond = if_match.map_or(PutPrecondition::Unconditional, PutPrecondition::IfMatch);
+    webdav_put_cond(client, url, cfg, bytes, cond)
 }
 
 /// 读取同步文件夹密文（不存在返回 `Ok(None)`）。
@@ -475,11 +513,23 @@ impl Transport {
         }
     }
 
-    fn put(&self, cfg: &RemoteSyncConfig, bytes: &[u8], if_match: Option<&str>) -> Result<Option<String>, CoreError> {
+    fn put(
+        &self,
+        cfg: &RemoteSyncConfig,
+        bytes: &[u8],
+        cond: PutPrecondition<'_>,
+    ) -> Result<Option<String>, CoreError> {
         match self {
-            Self::WebDav(c, u) => webdav_put(c, u, cfg, bytes, if_match),
-            Self::S3(c, u) => s3::s3_put(c, u, cfg, bytes, if_match),
-            Self::Folder(p) => folder_put_cas(p, bytes, if_match),
+            Self::WebDav(c, u) => webdav_put_cond(c, u, cfg, bytes, cond),
+            Self::S3(c, u) => s3::s3_put_cond(c, u, cfg, bytes, cond),
+            Self::Folder(p) => match cond {
+                PutPrecondition::CreateOnly => folder_put_cas(p, bytes, None),
+                PutPrecondition::IfMatch(s) => folder_put_cas(p, bytes, Some(s)),
+                PutPrecondition::Unconditional => {
+                    folder_put(p, bytes)?;
+                    Ok(Some(sha256_hex(bytes)))
+                }
+            },
         }
     }
 }
@@ -515,17 +565,29 @@ pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyn
     run_remote_sync_with_respack(vault_path, master_password, cfg, None)
 }
 
-/// 执行一次完整的远端加密同步（`.kvlt` 主库 + 旁侧 `.kvres` 加密资源库）。
+/// 执行一次完整的远端加密同步（`.kvlt` 主库 + 旁侧 `.kvres` 加密资源库，不含外部代际守卫）。
 pub fn run_remote_sync_with_respack(
     vault_path: &Path,
     master_password: &str,
     cfg: &RemoteSyncConfig,
     active_pack: Option<&crate::respack::ResPack>,
 ) -> Result<RemoteSyncReport, CoreError> {
+    run_remote_sync_guarded(vault_path, master_password, cfg, active_pack, None)
+}
+
+/// 执行一次完整的远端加密同步（含可选 UI 会话代际守卫，防止锁库重解锁后旧线程裸写 `.kvres`）。
+pub fn run_remote_sync_guarded(
+    vault_path: &Path,
+    master_password: &str,
+    cfg: &RemoteSyncConfig,
+    active_pack: Option<&crate::respack::ResPack>,
+    session_gen: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) -> Result<RemoteSyncReport, CoreError> {
     let done = |dir, counts, conflicts, merged, uploaded, mut upd_cfg, fv: &Vault, lk, rk, fk, keep| {
         let allow_fast_path = dir == SyncDirection::UpToDate;
         let rp = respack_sync::sync_respack(cfg, &mut upd_cfg, respack_sync::ResPackSyncCtx {
-            vault_path, final_vault: fv, local_key: lk, remote_key: rk, final_key: fk, keep_unreferenced: keep, allow_fast_path, active_pack,
+            vault_path, final_vault: fv, local_key: lk, remote_key: rk, final_key: fk,
+            keep_unreferenced: keep, allow_fast_path, active_pack, session_gen,
         });
         Ok(make_report(dir, counts, conflicts, merged, uploaded, upd_cfg, rp))
     };
@@ -537,7 +599,7 @@ pub fn run_remote_sync_with_respack(
 
     let Some((remote_bytes, remote_etag)) = transport.get(cfg)? else {
         let (_, lv) = open_and_unlock_bytes(&local_bytes, master_password)?;
-        let new_etag = transport.put(cfg, &local_bytes, None)?;
+        let new_etag = transport.put(cfg, &local_bytes, PutPrecondition::CreateOnly)?;
         finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&lv));
         let lk = lv.resource_key_bytes();
         return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &lv, lk.clone(), None, lk, false);
@@ -560,7 +622,11 @@ pub fn run_remote_sync_with_respack(
     let local_key = local_vault.resource_key_bytes();
 
     if local_changed && !remote_changed {
-        let new_etag = transport.put(cfg, &local_bytes, remote_etag.as_deref().or(cfg.last_etag.as_deref()))?;
+        let cond = remote_etag
+            .as_deref()
+            .or(cfg.last_etag.as_deref())
+            .map_or(PutPrecondition::Unconditional, PutPrecondition::IfMatch);
+        let new_etag = transport.put(cfg, &local_bytes, cond)?;
         finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&local_vault));
         return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &local_vault, local_key.clone(), local_key.clone(), local_key, false);
     }
@@ -601,7 +667,11 @@ pub fn run_remote_sync_with_respack(
 
     let merged_bytes = encrypt_vault_like(&local_file, &local_vault, master_password)?;
     let merged_sha = sha256_hex(&merged_bytes);
-    let new_etag = transport.put(cfg, &merged_bytes, remote_etag.as_deref().or(cfg.last_etag.as_deref()))?;
+    let cond = remote_etag
+        .as_deref()
+        .or(cfg.last_etag.as_deref())
+        .map_or(PutPrecondition::Unconditional, PutPrecondition::IfMatch);
+    let new_etag = transport.put(cfg, &merged_bytes, cond)?;
     finish_cfg(&mut updated_config, new_etag, merged_sha.clone(), merged_sha, now, base_snapshot);
     let dir = if remote_contributed { SyncDirection::Merged } else { SyncDirection::Uploaded };
     let lv_ref = local_vault.clone();

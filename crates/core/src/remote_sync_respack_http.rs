@@ -12,8 +12,8 @@ use crate::model::{RemoteSyncConfig, RemoteSyncKind};
 use crate::respack;
 
 use super::super::{
-    apply_auth, build_http_client, check_dav_status, extract_etag, folder_get, folder_put_cas,
-    reqwest_err, s3, sha256_hex, validate_http_url, webdav_put,
+    PutPrecondition, apply_auth, build_http_client, check_dav_status, extract_etag, folder_get,
+    folder_put, folder_put_cas, reqwest_err, s3, sha256_hex, validate_http_url, webdav_put_cond,
 };
 
 const RESPACK_HTTP_TIMEOUT_SECS: u64 = 120;
@@ -311,13 +311,20 @@ impl ResPackTransport {
         &self,
         cfg: &RemoteSyncConfig,
         bytes: &[u8],
-        if_match: Option<&str>,
+        cond: PutPrecondition<'_>,
     ) -> Result<Option<String>, CoreError> {
         check_upload_size_cap(bytes, MAX_REMOTE_RESPACK_BYTES)?;
         match self {
-            Self::WebDav(c, u) => webdav_put(c, u, cfg, bytes, if_match),
-            Self::S3(c, u) => s3::s3_put(c, u, cfg, bytes, if_match),
-            Self::Folder(p) => folder_put_cas(p, bytes, if_match),
+            Self::WebDav(c, u) => webdav_put_cond(c, u, cfg, bytes, cond),
+            Self::S3(c, u) => s3::s3_put_cond(c, u, cfg, bytes, cond),
+            Self::Folder(p) => match cond {
+                PutPrecondition::CreateOnly => folder_put_cas(p, bytes, None),
+                PutPrecondition::IfMatch(s) => folder_put_cas(p, bytes, Some(s)),
+                PutPrecondition::Unconditional => {
+                    folder_put(p, bytes)?;
+                    Ok(Some(sha256_hex(bytes)))
+                }
+            },
         }
     }
 }

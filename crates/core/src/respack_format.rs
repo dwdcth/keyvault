@@ -212,7 +212,7 @@ pub(super) fn open_private_rw_new(path: &Path) -> Result<File, CoreError> {
     Ok(file)
 }
 
-pub(super) fn unique_tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

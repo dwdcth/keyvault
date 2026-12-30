@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{self, KdfParams, VaultCipher, ARGON2_DEFAULT};
 use crate::error::CoreError;
 use crate::model::Vault;
+use crate::respack::sync_parent_dir;
 
 /// 文件魔数。
 pub const FILE_MAGIC: [u8; 4] = *b"KVLT";
@@ -630,18 +631,6 @@ fn sync_file_durable(file: &fs::File) -> std::io::Result<()> {
         }
     }
     file.sync_all()
-}
-
-/// 原子 rename 后同步父目录项（Unix 尽力而为；忽略不支持目录 fsync 的文件系统）。
-fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// 写后复核磁盘文件长度、魔数与版本号（拦截静默截断/损坏）。

@@ -120,13 +120,16 @@ pub fn activate_for_vault(
         crate::favicons::bump_epoch();
     }
 
-    let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = slot.replace(ActivePack {
-        vault_path: vault_path.to_path_buf(),
-        canonical_path: fs::canonicalize(vault_path).ok(),
-        lock_epoch,
-        pack,
-    }) {
+    let old = {
+        let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        slot.replace(ActivePack {
+            vault_path: vault_path.to_path_buf(),
+            canonical_path: fs::canonicalize(vault_path).ok(),
+            lock_epoch,
+            pack,
+        })
+    };
+    if let Some(old) = old {
         old.pack.bump_epoch();
     }
 }
@@ -141,32 +144,37 @@ pub fn sync_epoch(new_epoch: u64) {
 
 /// 远端同步拉取 `.kvres` 后确保活跃句柄已挂载并同步 `lock_epoch`（全新设备无旧句柄时自动打开）。
 pub fn reload_for_vault(vault_path: &Path, lock_epoch: u64, key: [u8; 32]) {
-    let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(active) = slot.as_mut()
-        && same_vault_path(active, vault_path)
-    {
-        active.lock_epoch = lock_epoch;
-        return;
-    }
-    let path = respack_path(vault_path);
-    if !path.is_file() {
-        return;
-    }
-    if let Ok(pack) = ResPack::open_or_create(&path, key)
-        && let Some(old) = slot.replace(ActivePack {
-            vault_path: vault_path.to_path_buf(),
-            canonical_path: fs::canonicalize(vault_path).ok(),
-            lock_epoch,
-            pack: Arc::new(pack),
-        })
-    {
+    let old = {
+        let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_mut()
+            && same_vault_path(active, vault_path)
+        {
+            active.lock_epoch = lock_epoch;
+            return;
+        }
+        let path = respack_path(vault_path);
+        if !path.is_file() {
+            return;
+        }
+        match ResPack::open_or_create(&path, key) {
+            Ok(pack) => slot.replace(ActivePack {
+                vault_path: vault_path.to_path_buf(),
+                canonical_path: fs::canonicalize(vault_path).ok(),
+                lock_epoch,
+                pack: Arc::new(pack),
+            }),
+            Err(_) => None,
+        }
+    };
+    if let Some(old) = old {
         old.pack.bump_epoch();
     }
 }
 
-/// 锁定时释放活跃资源库句柄并递增代际（拦截在途同步线程迟到的 `swap`）。
+/// 锁定时释放活跃资源库句柄并递增代际（先释放 `ACTIVE` 再拿 `ResPack` 内锁，杜绝锁嵌套）。
 pub fn clear_on_lock() {
-    if let Some(old) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let old = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(old) = old {
         old.pack.bump_epoch();
     }
 }
