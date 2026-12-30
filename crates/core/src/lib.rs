@@ -529,6 +529,7 @@
 //! ```
 
 pub mod attachments;
+pub mod autotype_meta;
 pub mod backup;
 pub mod bitwarden;
 pub mod config;
@@ -543,6 +544,7 @@ pub mod importers;
 pub mod kdbx;
 pub mod model;
 pub mod passkeys;
+pub mod pinyin;
 pub mod placeholders;
 pub mod pqc;
 pub mod remote_sync;

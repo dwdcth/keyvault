@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::to_vec;
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, VaultCipher, ARGON2_DEFAULT};
@@ -57,6 +58,8 @@ pub struct VaultFile {
     pub nonce: [u8; crypto::NONCE_LEN],
     /// 密文（`ct+tag`）。
     pub ciphertext: Vec<u8>,
+    /// 打开或最近一次校验保存时的完整磁盘文件 SHA-256（用于写前外部冲突检测）。
+    pub disk_sha256: [u8; 32],
 }
 
 /// 用主密码在 `path` 创建新的加密保险库文件（覆盖已有文件，不产生备份）。
@@ -87,11 +90,14 @@ pub fn create_with_options(
     let plaintext = Zeroizing::new(to_vec(vault)?);
     let ciphertext = crypto::ciphertext_with_cipher(cipher, &key, &nonce, &plaintext)?;
     let bytes = file_bytes_v2(cipher, &kdf, &salt, &nonce, &ciphertext);
+    let disk_sha256 = sha256_of(&bytes);
     write_tmp_synced(path, &bytes)?;
     if let Err(e) = fs::rename(tmp_path(path), path) {
         let _ = fs::remove_file(tmp_path(path));
         return Err(CoreError::Io(e));
     }
+    sync_parent_dir(path);
+    verify_written_file(path, bytes.len(), FILE_VERSION_V2)?;
     Ok(VaultFile {
         path: path.to_path_buf(),
         version: FILE_VERSION_V2,
@@ -100,6 +106,7 @@ pub fn create_with_options(
         kdf,
         nonce,
         ciphertext,
+        disk_sha256,
     })
 }
 
@@ -241,6 +248,7 @@ pub fn open(path: &Path) -> Result<VaultFile, CoreError> {
         )));
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("长度已保证 4"));
+    let disk_sha256 = sha256_of(&bytes);
     match version {
         FILE_VERSION => {
             let (header, ciphertext) = bytes.split_at(HEADER_LEN_V1);
@@ -259,6 +267,7 @@ pub fn open(path: &Path) -> Result<VaultFile, CoreError> {
                 kdf,
                 nonce,
                 ciphertext: ciphertext.to_vec(),
+                disk_sha256,
             })
         }
         FILE_VERSION_V2 => {
@@ -286,6 +295,7 @@ pub fn open(path: &Path) -> Result<VaultFile, CoreError> {
                 kdf,
                 nonce,
                 ciphertext: ciphertext.to_vec(),
+                disk_sha256,
             })
         }
         other => Err(CoreError::Format(format!(
@@ -407,6 +417,42 @@ impl VaultFile {
         write_tmp_synced(&self.path, &bytes)?;
         self.rotate_backups()?;
         fs::rename(tmp_path(&self.path), &self.path)?;
+        sync_parent_dir(&self.path);
+        verify_written_file(&self.path, bytes.len(), self.version)?;
+        Ok(())
+    }
+
+    /// 写前外部修改冲突检测 + 强刷盘（macOS `F_FULLFSYNC`）+ 写后头校验 + 更新 `disk_sha256`。
+    pub fn relock_with_key_verified(
+        &mut self,
+        vault: &Vault,
+        key: &crypto::MasterKey,
+    ) -> Result<(), CoreError> {
+        if self.disk_sha256 != [0u8; 32] && self.path.is_file() {
+            let current = fs::read(&self.path)?;
+            if sha256_of(&current) != self.disk_sha256 {
+                let conflict = conflict_backup_path(&self.path);
+                let _ = fs::write(&conflict, &current);
+                return Err(CoreError::Other(
+                    "检测到保险库文件已被外部修改（已自动备份外部副本），为防数据丢失已中止写入；请重新解锁后再保存"
+                        .to_owned(),
+                ));
+            }
+        }
+        let nonce = crypto::random_nonce_for(self.cipher);
+        let plaintext = Zeroizing::new(to_vec(vault)?);
+        let ciphertext = crypto::ciphertext_with_cipher(self.cipher, key.as_array(), &nonce, &plaintext)?;
+        let bytes = if self.version == FILE_VERSION {
+            file_bytes_v1(&self.kdf, &self.salt, &nonce, &ciphertext)
+        } else {
+            file_bytes_v2(self.cipher, &self.kdf, &self.salt, &nonce, &ciphertext)
+        };
+        write_tmp_synced(&self.path, &bytes)?;
+        self.rotate_backups()?;
+        fs::rename(tmp_path(&self.path), &self.path)?;
+        sync_parent_dir(&self.path);
+        verify_written_file(&self.path, bytes.len(), self.version)?;
+        self.disk_sha256 = sha256_of(&bytes);
         Ok(())
     }
 
@@ -428,9 +474,12 @@ impl VaultFile {
         let ciphertext =
             crypto::ciphertext_with_cipher(cipher, key.as_array(), &nonce, &plaintext)?;
         let bytes = file_bytes_v2(cipher, &kdf, &salt, &nonce, &ciphertext);
+        let disk_sha256 = sha256_of(&bytes);
         write_tmp_synced(&self.path, &bytes)?;
         self.rotate_backups()?;
         fs::rename(tmp_path(&self.path), &self.path)?;
+        sync_parent_dir(&self.path);
+        verify_written_file(&self.path, bytes.len(), FILE_VERSION_V2)?;
         Ok((
             VaultFile {
                 path: self.path.clone(),
@@ -440,6 +489,7 @@ impl VaultFile {
                 kdf,
                 nonce,
                 ciphertext,
+                disk_sha256,
             },
             key,
         ))
@@ -551,13 +601,84 @@ fn write_tmp_synced(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
             .truncate(true)
             .open(&tmp)?;
         std::io::Write::write_all(&mut file, bytes)?;
-        file.sync_all()
+        sync_file_durable(&file)
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(CoreError::Io(e));
     }
     Ok(())
+}
+
+/// 计算字节流 SHA-256 摘要。
+fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// 强刷盘：macOS 优先 `F_FULLFSYNC`（不支持时回退 `sync_all`），其余平台走 `sync_all`（Linux `fsync` / Windows `FlushFileBuffers`）。
+fn sync_file_durable(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: 传入有效文件描述符执行无指针参数的 F_FULLFSYNC。
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
+            return Err(err);
+        }
+    }
+    file.sync_all()
+}
+
+/// 原子 rename 后同步父目录项（Unix 尽力而为；忽略不支持目录 fsync 的文件系统）。
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// 写后复核磁盘文件长度、魔数与版本号（拦截静默截断/损坏）。
+fn verify_written_file(path: &Path, expected_len: usize, expected_version: u32) -> Result<(), CoreError> {
+    use std::io::Read as _;
+    let meta = fs::metadata(path)?;
+    if meta.len() as usize != expected_len {
+        return Err(CoreError::Format(format!(
+            "写入校验失败：期望 {expected_len} 字节，实际 {} 字节",
+            meta.len()
+        )));
+    }
+    let mut head = [0u8; 8];
+    let mut f = fs::File::open(path)?;
+    f.read_exact(&mut head)?;
+    if head[0..4] != FILE_MAGIC {
+        return Err(CoreError::Format("写入校验失败：文件魔数不匹配".to_owned()));
+    }
+    let ver = u32::from_le_bytes(head[4..8].try_into().expect("长度 4"));
+    if ver != expected_version {
+        return Err(CoreError::Format(format!(
+            "写入校验失败：期望版本 {expected_version}，实际 {ver}"
+        )));
+    }
+    Ok(())
+}
+
+/// 外部冲突备份路径：`<主文件>.conflict-<unix_secs>.kvlt.bak`。
+fn conflict_backup_path(path: &Path) -> PathBuf {
+    let ts = chrono::Utc::now().timestamp();
+    let mut name = match path.file_name() {
+        Some(name) => name.to_os_string(),
+        None => return path.with_extension(format!("conflict-{ts}.kvlt.bak")),
+    };
+    name.push(format!(".conflict-{ts}.kvlt.bak"));
+    path.with_file_name(name)
 }
 
 /// `<file>.tmp` 路径。

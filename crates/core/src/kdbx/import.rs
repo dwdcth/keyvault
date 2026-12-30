@@ -287,7 +287,7 @@ pub(crate) fn item_from_entry(
         ItemKind::Note
     };
 
-    VaultItem {
+    let mut item = VaultItem {
         id: Vault::new_uuid(),
         // 调用方（modals.rs create_account / kdbx::sync）导入后统一改写为本账户 ID。
         account_id: String::new(),
@@ -326,7 +326,25 @@ pub(crate) fn item_from_entry(
         password_history: password_history_of(entry, fallback_time),
         uri_match_modes: Default::default(),
         custom_icon: None,
+    };
+    if let Some(at) = entry.autotype.as_ref() {
+        crate::autotype_meta::set_enabled(&mut item, at.enabled);
+        if let Some(seq) = at.default_sequence.as_deref() {
+            crate::autotype_meta::set_sequence(&mut item, Some(seq));
+        }
+        let assocs: Vec<crate::autotype_meta::AutoTypeAssociation> = at
+            .associations
+            .iter()
+            .map(|a| crate::autotype_meta::AutoTypeAssociation {
+                window: a.window.clone(),
+                sequence: a.sequence.clone(),
+            })
+            .collect();
+        if !assocs.is_empty() {
+            crate::autotype_meta::set_associations(&mut item, &assocs);
+        }
     }
+    item
 }
 
 /// 常见 OTP 字段键（KeePassXC / KeePass2 生态约定，按序优先）。

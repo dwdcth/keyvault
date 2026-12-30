@@ -61,6 +61,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         cheat_row(ui, &sh_t, tr("复制动态验证码（TOTP）"));
         cheat_row(ui, &kh_o, tr("在默认浏览器中打开网址"));
         cheat_row(ui, &kh_d, tr("复制为新条目草稿"));
+        let kh_z = key_hint("Z");
+        let kh_rz = shift_key_hint("Z");
+        cheat_row(ui, &kh_z, tr("撤销最近一次条目操作"));
+        cheat_row(ui, &kh_rz, tr("重做已撤销的条目操作"));
         cheat_row(ui, "Delete", tr("移入回收站或确认彻底删除"));
         cheat_row(ui, "Esc", tr("清空搜索 / 清空多选 / 关闭详情"));
 

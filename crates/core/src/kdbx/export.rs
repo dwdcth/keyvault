@@ -308,6 +308,26 @@ fn apply_item_fields(entry: &mut Entry, item: &VaultItem) {
             entry.set_unprotected(field.label.as_str(), field.value.as_str());
         }
     }
+    // 回写 Auto-Type 启用状态、默认序列与窗口通配符关联规则（KDBX4 原生 `<AutoType>`）。
+    let at_enabled = crate::autotype_meta::is_enabled(item);
+    let at_seq = crate::autotype_meta::item_sequence(item);
+    let at_assocs = crate::autotype_meta::associations(item);
+    if !at_enabled || at_seq.is_some() || !at_assocs.is_empty() {
+        entry.autotype = Some(keepass::db::AutoType {
+            enabled: at_enabled,
+            default_sequence: at_seq,
+            data_transfer_obfuscation: keepass::db::DataTransferObfuscation::None,
+            associations: at_assocs
+                .into_iter()
+                .map(|a| keepass::db::AutoTypeAssociation {
+                    window: a.window,
+                    sequence: a.sequence,
+                })
+                .collect(),
+        });
+    } else {
+        entry.autotype = None;
+    }
     // 回写锚点（受保护字段，随条目往返可寻回）。
     entry.set_protected(ANCHOR_FIELD, item.id.as_str());
     // 时间：UTC → KeePass 的 NaiveDateTime（秒精度）。
@@ -324,7 +344,10 @@ fn apply_item_fields(entry: &mut Entry, item: &VaultItem) {
 
 /// KeePass 侧保留字段名（已映射到条目专有字段，自定义字段不得占用）。
 fn is_reserved_field(label: &str) -> bool {
-    fields::KNOWN_FIELDS.contains(&label) || label == fields::OTP || label == ANCHOR_FIELD
+    fields::KNOWN_FIELDS.contains(&label)
+        || label == fields::OTP
+        || label == ANCHOR_FIELD
+        || crate::autotype_meta::is_metadata_field(label)
 }
 
 /// 在目标组下新增一个条目并写入全部字段（目标组不存在时退回根组，条目不丢）。

@@ -83,6 +83,7 @@ fn example_config() -> AppConfig {
     lock_on_sleep: false,
     clipboard_keep_alive: true,
     auto_type_direct_match: true,
+    auto_type_always_confirm: true,
     }
 }
 

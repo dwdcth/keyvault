@@ -17,6 +17,7 @@ const ALL_MODAL_KEYS: &[&str] = &[
     "confirm_delete",
     "hotkey_help",
     "quick_search",
+    "autotype_confirm",
     "reprompt_verify",
     "browser_pair",
     "browser_passkey",
@@ -111,6 +112,7 @@ fn any_modal_pending_or_open(app: &KeyVaultApp, ui: &Ui<'_>) -> bool {
         || app.browser.pending_pairing.is_some()
         || app.browser.pending_passkey.is_some()
         || app.quick_search_trigger
+        || crate::autotype_confirm::is_pending()
         || any_modal_open(ui)
 }
 
@@ -204,6 +206,20 @@ pub(crate) fn handle_shell_shortcuts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             app.tab = tab;
             return;
         }
+    }
+}
+
+/// 密码库列表级撤销/重做（须在页内输入框之后调用，以免拦截文本框内撤销）。
+pub(crate) fn handle_undo_redo_shortcuts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    if app.locked || app.tab != Tab::Vault || any_modal_pending_or_open(app, ui) {
+        return;
+    }
+    if ui.shortcut_pressed(Shortcut::command('z').shift())
+        || ui.shortcut_pressed(Shortcut::command('y'))
+    {
+        crate::undo::perform_redo(app);
+    } else if ui.shortcut_pressed(Shortcut::command('z')) {
+        crate::undo::perform_undo(app);
     }
 }
 

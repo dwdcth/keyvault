@@ -96,7 +96,7 @@ impl KeyVaultApp {
         self.master_password = Some(data.master_password);
         self.locked = false;
         if let (Some(vault), Some(vf), Some(mk)) =
-            (self.vault.as_mut(), self.vault_file.as_ref(), self.cached_master_key.as_ref())
+            (self.vault.as_mut(), self.vault_file.as_mut(), self.cached_master_key.as_ref())
         {
             crate::respack_store::activate_for_vault(
                 &self.vault_path,
@@ -104,9 +104,10 @@ impl KeyVaultApp {
                 vault,
                 &master_arr,
                 true,
-                |v| vf.relock_with_key(v, mk),
+                |v| vf.relock_with_key_verified(v, mk),
             );
         }
+        self.undo.clear();
         let vp = self.vault_path.clone();
         self.cfg.record_recent_vault(&vp);
         self.save_cfg();
@@ -138,7 +139,7 @@ impl KeyVaultApp {
                 &mut vault,
                 mk.as_array(),
                 true,
-                |v| file.relock_with_key(v, mk),
+                |v| file.relock_with_key_verified(v, mk),
             );
         }
         self.cached_master_key = derived;
@@ -146,6 +147,7 @@ impl KeyVaultApp {
         self.vault_file = Some(file);
         self.vault = Some(vault);
         self.vault_rev += 1;
+        self.undo.clear();
         self.master_password = Some(SecretString::new(password));
         self.locked = false;
         self.first_run = false;
@@ -170,7 +172,7 @@ impl KeyVaultApp {
                     &mut vault,
                     mk.as_array(),
                     true,
-                    |v| file.relock_with_key(v, mk),
+                    |v| file.relock_with_key_verified(v, mk),
                 );
             }
             self.cached_master_key = derived;
@@ -178,6 +180,7 @@ impl KeyVaultApp {
             self.vault_file = Some(file);
             self.vault = Some(vault);
             self.vault_rev += 1;
+            self.undo.clear();
             self.master_password = Some(SecretString::new(password));
             self.locked = false;
             self.first_run = false;
@@ -196,10 +199,10 @@ impl KeyVaultApp {
             .ok_or_else(|| CoreError::other("保险库未解锁"))?;
         let file = self
             .vault_file
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| CoreError::other("保险库文件句柄不可用"))?;
         if let Some(key) = self.cached_master_key.as_ref() {
-            file.relock_with_key(vault, key)?;
+            file.relock_with_key_verified(vault, key)?;
         } else {
             let password = self
                 .master_password
@@ -207,7 +210,7 @@ impl KeyVaultApp {
                 .map(SecretString::as_str)
                 .ok_or_else(|| CoreError::other("主密码不可用"))?;
             let key = keyvault_core::crypto::MasterKey::derive(password, &file.salt, &file.kdf)?;
-            file.relock_with_key(vault, &key)?;
+            file.relock_with_key_verified(vault, &key)?;
         }
         self.toast_ok("已保存", "保险库已加密写入并轮换备份");
         Ok(())
@@ -287,5 +290,130 @@ impl KeyVaultApp {
             let report = watchtower::scan_with(&items, &opts, &extras);
             bus.send(AppMsg::WatchtowerDone { epoch, report });
         });
+    }
+
+    /// 提交编辑草稿（更新走 [`crate::edit::EditDraft::merge_into`] 合并语义，保留草稿外字段）。
+    pub fn commit_edit(&mut self) -> Result<(), CoreError> {
+        let editing_id = self.edit_draft.editing_id.clone();
+        let before_selected = self.vault_selected.clone();
+        let now = chrono::Utc::now();
+        let vault = self
+            .vault
+            .as_mut()
+            .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
+        let (undo_label, undo_id, undo_before, undo_after) = match editing_id {
+            Some(id) => {
+                let before = vault.item(&id).cloned();
+                if let Some(item) = vault.item_mut(&id) {
+                    crate::edit::EditDraft::merge_into(&self.edit_draft, item, now);
+                    item.updated_at = now;
+                }
+                keyvault_core::bitwarden::sync::mark_dirty(vault, &id);
+                let after = vault.item(&id).cloned();
+                ("编辑条目", id, before, after)
+            }
+            None => {
+                let account_id = self.edit_draft.account_id.clone();
+                let new_id = keyvault_core::model::Vault::new_uuid();
+                let item = self.edit_draft.to_item(&account_id, &new_id, now);
+                vault.items.push(item.clone());
+                ("新建条目", new_id, None, Some(item))
+            }
+        };
+        self.modal_edit_open = false;
+        self.save_vault()?;
+        self.undo.record_item_change(
+            undo_label,
+            undo_id,
+            undo_before,
+            undo_after,
+            before_selected,
+            self.vault_selected.clone(),
+        );
+        self.refresh_watchtower();
+        Ok(())
+    }
+
+    /// 当前激活保险库路径（优先已打开的 `vault_file.path`，回退 `vault_path`）。
+    pub fn active_vault_path(&self) -> &std::path::Path {
+        self.vault_file
+            .as_ref()
+            .map(|f| f.path.as_path())
+            .unwrap_or(self.vault_path.as_path())
+    }
+
+    /// 彻底删除落盘后尽力清理对应加密附件及任何孤儿 UUID 附件密文（同时覆盖 `.kvres` 与旧目录）。
+    pub fn cleanup_purged_attachments(&self, metas: &[keyvault_core::model::AttachmentMeta]) {
+        crate::respack_store::cleanup_purged_attachments(
+            self.active_vault_path(),
+            self.vault.as_ref(),
+            metas,
+        );
+    }
+
+    /// 删除条目（已删除 → 彻底删除；否则移入回收站）。
+    pub fn delete_item(&mut self, id: &str) -> Result<(), CoreError> {
+        let before_selected = self.vault_selected.clone();
+        let (exists, purge, removed_attachments, before_item) = {
+            let vault = self
+                .vault
+                .as_ref()
+                .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
+            match vault.item(id) {
+                Some(item) => (
+                    true,
+                    item.deleted,
+                    if item.deleted { item.attachments.clone() } else { Vec::new() },
+                    Some(item.clone()),
+                ),
+                None => (false, false, Vec::new(), None),
+            }
+        };
+        let remote_plan = if exists {
+            let ids = [id.to_owned()];
+            if purge {
+                crate::views::accounts_sync::prepare_remote_purge(self, &ids)
+            } else {
+                crate::views::accounts_sync::prepare_remote_trash(self, &ids)
+            }
+        } else {
+            None
+        };
+        let vault = self
+            .vault
+            .as_mut()
+            .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
+        let mut after_item = None;
+        if purge {
+            vault.items.retain(|item| item.id != id);
+        } else if vault.item(id).is_some() {
+            if let Some(item) = vault.item_mut(id) {
+                let now = chrono::Utc::now();
+                (item.deleted, item.deleted_at, item.updated_at) = (true, Some(now), now);
+            }
+            keyvault_core::bitwarden::sync::mark_dirty(vault, id);
+            after_item = vault.item(id).cloned();
+        }
+        if self.vault_selected.as_deref() == Some(id) {
+            self.vault_selected = None;
+        }
+        self.save_vault()?;
+        if purge {
+            self.cleanup_purged_attachments(&removed_attachments);
+        } else if before_item.is_some() {
+            self.undo.record_item_change(
+                "移入回收站",
+                id.to_owned(),
+                before_item,
+                after_item,
+                before_selected,
+                self.vault_selected.clone(),
+            );
+        }
+        if let Some(plan) = remote_plan {
+            plan.dispatch();
+        }
+        self.refresh_watchtower();
+        Ok(())
     }
 }

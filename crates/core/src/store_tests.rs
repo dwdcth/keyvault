@@ -525,3 +525,31 @@ fn drop_ciphertext_frees_capacity_and_reloads_transparently() {
     let drift = file.unlock_with_key(&key).expect_err("盐漂移应报错");
     assert!(drift.to_string().contains("外部修改"), "实际: {drift}");
 }
+
+#[test]
+fn relock_with_key_verified_detects_external_overwrite_and_backs_up() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("verify.kvlt");
+    let mut vault = test_vault();
+    let mut vf = create(&path, "pw", &vault).expect("创建失败");
+    let key = crypto::MasterKey::derive("pw", &vf.salt, &vf.kdf).expect("derive");
+
+    vault.items[0].notes = "round-1".to_owned();
+    vf.relock_with_key_verified(&vault, &key).expect("首次校验保存应成功");
+    vault.items[0].notes = "round-2".to_owned();
+    vf.relock_with_key_verified(&vault, &key).expect("连续校验保存应成功");
+
+    // 模拟外部修改磁盘文件。
+    let mut ext = vault.clone();
+    ext.items[0].notes = "external-edit".to_owned();
+    create(&path, "pw", &ext).expect("外部重写");
+
+    vault.items[0].notes = "stale-save".to_owned();
+    let err = vf.relock_with_key_verified(&vault, &key).expect_err("应拒绝覆盖外部修改");
+    assert!(err.to_string().contains("外部修改"), "实际: {err}");
+    let names = sibling_files(&path);
+    assert!(
+        names.iter().any(|n| n.contains(".conflict-") && n.ends_with(".kvlt.bak")),
+        "应生成冲突备份: {names:?}"
+    );
+}

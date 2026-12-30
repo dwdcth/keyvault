@@ -38,6 +38,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .children(|ui| render_body(app, ui));
         });
     });
+    // 在所有输入框渲染完后再监听撤销/重做，确保聚焦文本框优先消费 Cmd/Ctrl+Z。
+    views::keyboard::handle_undo_redo_shortcuts(app, ui);
     let _ = (surface,);
 }
 

@@ -516,6 +516,9 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
     let kind_tag = app.edit_draft.kind_tag;
     let mut ops: Vec<FieldOp> = Vec::new();
     for (idx, fd) in app.edit_draft.fields.iter_mut().enumerate() {
+        if keyvault_core::autotype_meta::is_metadata_field(&fd.label) {
+            continue;
+        }
         ui.key(("field_row", idx), |ui| {
             // 行 1：类型 + Linked 目标 + 名称 + 排序 / 删除。
             ui.row().w_fill().gap(6).items_center().children(|ui| {

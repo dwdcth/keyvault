@@ -1748,3 +1748,27 @@ AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子）	AES-256-GCM (NIS
 请先解锁保险库	Unlock the vault first
 压缩失败	Compaction failed
 关闭窗口（按设置最小化到托盘或退出）	Close window (minimize to tray or quit per setting)
+确认自动输入	Confirm Auto-Type
+目标条目	Target item
+目标窗口	Target window
+命中规则	Matched rule
+输入模板（仅显示占位符，不显示明文密码）	Sequence template (placeholders only, no plaintext password)
+确认输入	Type Now
+启用此条目的自动输入	Enable Auto-Type for this item
+窗口关联规则	Window rules
+支持 * / ? 通配符匹配标题、应用名或 Bundle ID	Supports * / ? wildcards for title, app name, or Bundle ID
+留空则用默认序列	Leave blank for default sequence
+已禁用	Disabled
+撤销失败	Undo failed
+已撤销	Undone
+重做失败	Redo failed
+已重做	Redone
+切换收藏	Toggle favorite
+撤销最近一次条目操作	Undo the last item action
+重做已撤销的条目操作	Redo an undone item action
+模板确认	Template confirm
+输入前始终弹窗确认模板（不显示明文）	Always confirm template before typing (no plaintext shown)
+辅助功能权限	Accessibility permission
+已授权	Granted
+未授权	Not granted
+请求辅助功能权限	Request Accessibility Permission

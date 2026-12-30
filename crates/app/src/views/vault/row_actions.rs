@@ -61,19 +61,28 @@ pub(crate) fn open_duplicate(app: &mut KeyVaultApp, item_id: &str) {
 
 /// 切换条目收藏并落盘（表格行与详情面板共用，保证 `updated_at` 与 `mark_dirty` 一致）。
 pub(super) fn toggle_favorite_and_save(app: &mut KeyVaultApp, id: &str) {
-    if apply_toggle_favorite(app, id)
-        && let Err(e) = app.save_vault()
-    {
-        app.toast_err(tr("保存失败"), e.to_string());
+    let before = app.item(Some(id)).cloned();
+    if apply_toggle_favorite(app, id) {
+        let after = app.item(Some(id)).cloned();
+        if let Err(e) = app.save_vault() {
+            app.toast_err(tr("保存失败"), e.to_string());
+        } else {
+            let sel = app.vault_selected.clone();
+            app.undo.record_item_change("切换收藏", id.to_owned(), before, after, sel.clone(), sel);
+        }
     }
 }
 
 /// 恢复回收站条目并落盘（表格行与详情面板共用）。
 pub(super) fn restore_and_save(app: &mut KeyVaultApp, id: &str) {
+    let before = app.item(Some(id)).cloned();
     if apply_restore(app, id) {
+        let after = app.item(Some(id)).cloned();
         if let Err(e) = app.save_vault() {
             app.toast_err(tr("保存失败"), e.to_string());
         } else {
+            let sel = app.vault_selected.clone();
+            app.undo.record_item_change("恢复条目", id.to_owned(), before, after, sel.clone(), sel);
             crate::views::accounts_sync::queue_remote_restore(app, &[id.to_owned()]);
             app.toast_ok(tr("已恢复"), tr("条目已移回密码库"));
         }

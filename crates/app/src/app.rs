@@ -15,7 +15,7 @@ use keyvault_core::bitwarden::BitwardenClient;
 use keyvault_core::config::ThemeMode;
 use keyvault_core::model::{ItemKindTag, SecretString, SendItem, VaultItem};
 use keyvault_core::watchtower::{Check, WatchtowerReport};
-use keyvault_core::{search::SearchFilter, store, CoreError};
+use keyvault_core::{search::SearchFilter, store};
 
 use crate::bus::UiBus;
 use crate::edit::{AddAccountDraft, EditDraft, SendDraft};
@@ -269,6 +269,8 @@ pub struct KeyVaultApp {
     pub notify_tried: bool,
     /// 异步消息总线（`update` 内懒初始化）。
     pub bus: Option<UiBus>,
+    /// 条目级有界 Undo / Redo 历史栈（锁库与切库清空）。
+    pub undo: crate::undo::UndoStack,
     /// 总线接收端。
     pub rx: std::sync::mpsc::Receiver<crate::bus::AppMsg>,
     /// 总线发送端（克隆给总线）。
@@ -413,6 +415,7 @@ impl KeyVaultApp {
             notifications: None,
             notify_tried: false,
             bus: None,
+            undo: crate::undo::UndoStack::default(),
             rx,
             tx,
             tool_probe_started: false,
@@ -644,102 +647,6 @@ impl KeyVaultApp {
         };
         self.edit_draft = draft;
         self.modal_edit_open = true;
-    }
-
-    /// 提交编辑草稿（更新走 [`EditDraft::merge_into`] 合并语义，保留草稿外字段）。
-    pub fn commit_edit(&mut self) -> Result<(), CoreError> {
-        let editing_id = self.edit_draft.editing_id.clone();
-        let now = chrono::Utc::now();
-        let vault = self
-            .vault
-            .as_mut()
-            .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
-        match editing_id {
-            Some(id) => {
-                if let Some(item) = vault.item_mut(&id) {
-                    EditDraft::merge_into(&self.edit_draft, item, now);
-                    item.updated_at = now;
-                }
-                keyvault_core::bitwarden::sync::mark_dirty(vault, &id);
-            }
-            None => {
-                let account_id = self.edit_draft.account_id.clone();
-                let item = self.edit_draft.to_item(&account_id, &keyvault_core::model::Vault::new_uuid(), now);
-                vault.items.push(item);
-            }
-        }
-        self.modal_edit_open = false;
-        self.save_vault()?;
-        self.refresh_watchtower();
-        Ok(())
-    }
-
-    /// 当前激活保险库路径（优先已打开的 `vault_file.path`，回退 `vault_path`）。
-    pub fn active_vault_path(&self) -> &std::path::Path {
-        self.vault_file
-            .as_ref()
-            .map(|f| f.path.as_path())
-            .unwrap_or(self.vault_path.as_path())
-    }
-
-    /// 彻底删除落盘后尽力清理对应加密附件及任何孤儿 UUID 附件密文（同时覆盖 `.kvres` 与旧目录）。
-    pub fn cleanup_purged_attachments(&self, metas: &[keyvault_core::model::AttachmentMeta]) {
-        crate::respack_store::cleanup_purged_attachments(
-            self.active_vault_path(),
-            self.vault.as_ref(),
-            metas,
-        );
-    }
-
-    /// 删除条目（已删除 → 彻底删除；否则移入回收站）。
-    pub fn delete_item(&mut self, id: &str) -> Result<(), CoreError> {
-        let (exists, purge, removed_attachments) = {
-            let vault = self
-                .vault
-                .as_ref()
-                .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
-            match vault.item(id) {
-                Some(item) => (
-                    true,
-                    item.deleted,
-                    if item.deleted { item.attachments.clone() } else { Vec::new() },
-                ),
-                None => (false, false, Vec::new()),
-            }
-        };
-        let remote_plan = if exists {
-            let ids = [id.to_owned()];
-            if purge {
-                crate::views::accounts_sync::prepare_remote_purge(self, &ids)
-            } else {
-                crate::views::accounts_sync::prepare_remote_trash(self, &ids)
-            }
-        } else {
-            None
-        };
-        let vault = self
-            .vault
-            .as_mut()
-            .ok_or_else(|| CoreError::other(crate::i18n::tr("保险库未解锁")))?;
-        if purge {
-            vault.items.retain(|item| item.id != id);
-        } else if let Some(item) = vault.item_mut(id) {
-            let now = chrono::Utc::now();
-            (item.deleted, item.deleted_at, item.updated_at) = (true, Some(now), now);
-            keyvault_core::bitwarden::sync::mark_dirty(vault, id);
-        }
-        if self.vault_selected.as_deref() == Some(id) {
-            self.vault_selected = None;
-        }
-        self.save_vault()?;
-        if purge {
-            self.cleanup_purged_attachments(&removed_attachments);
-        }
-        if let Some(plan) = remote_plan {
-            plan.dispatch();
-        }
-        self.refresh_watchtower();
-        Ok(())
     }
 }
 

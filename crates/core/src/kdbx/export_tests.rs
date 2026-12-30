@@ -483,3 +483,38 @@ fn error_paths_io_and_kdbx() {
     let err = write_back_kdbx(&path, "错误口令", &vault, ACCOUNT).unwrap_err();
     assert!(matches!(err, CoreError::Kdbx(_)), "口令错误应为 Kdbx，实际: {err:?}");
 }
+
+/// KDBX4 `<AutoType>` 导入导出往返保留（禁用状态 / 默认序列 / 窗口关联规则）。
+#[test]
+fn autotype_metadata_roundtrips_through_kdbx4() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("autotype.kdbx");
+    let mut vault = fixture_vault();
+    let item = vault.items.iter_mut().find(|i| !i.deleted).expect("条目");
+    crate::autotype_meta::set_enabled(item, false);
+    crate::autotype_meta::set_sequence(item, Some("{USERNAME}{TAB}{PASSWORD}{TAB}{TOTP}{ENTER}"));
+    crate::autotype_meta::set_associations(
+        item,
+        &[crate::autotype_meta::AutoTypeAssociation {
+            window: "*GitHub*".to_owned(),
+            sequence: "{PASSWORD}{ENTER}".to_owned(),
+        }],
+    );
+    let target_name = item.name.clone();
+    export_kdbx(&path, MASTER_PW, &vault, ACCOUNT).expect("导出失败");
+
+    let (_label, imported) = import_kdbx(&path, Some(MASTER_PW)).expect("导入失败");
+    let back = imported.iter().find(|i| i.name == target_name).expect("找回条目");
+    assert!(!crate::autotype_meta::is_enabled(back));
+    assert_eq!(
+        crate::autotype_meta::item_sequence(back).as_deref(),
+        Some("{USERNAME}{TAB}{PASSWORD}{TAB}{TOTP}{ENTER}")
+    );
+    assert_eq!(
+        crate::autotype_meta::associations(back),
+        vec![crate::autotype_meta::AutoTypeAssociation {
+            window: "*GitHub*".to_owned(),
+            sequence: "{PASSWORD}{ENTER}".to_owned(),
+        }]
+    );
+}

@@ -147,7 +147,8 @@ fn main_field(item: &VaultItem) -> Option<(String, &'static str)> {
 /// 条目是否可自动输入（引擎对非登录条目默认序列 `{PASSWORD}`——
 /// 有密码即有可输入内容）。
 fn can_autotype(item: &VaultItem) -> bool {
-    matches!(item.kind, ItemKind::Login(_)) || !item.password.is_empty()
+    keyvault_core::autotype_meta::is_enabled(item)
+        && (matches!(item.kind, ItemKind::Login(_)) || !item.password.is_empty())
 }
 
 /// 保险库廉价签名（条目数 / 回收站数 / 最新更新时间；所有条目变更路径
@@ -261,10 +262,10 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         } else {
                             let mut recents: Vec<&VaultItem> =
                                 vault.items.iter().filter(|i| !i.deleted).collect();
-                            let win_title = state.autotype_mode.then_some(state.window_title.as_deref()).flatten();
+                            let at_target = state.autotype_mode.then(|| crate::autotype::window::peek_last_target(app.lock_epoch)).flatten();
                             recents.sort_by(|a, b| {
-                                let score_a = win_title.map_or((0, 0), |t| crate::autotype::window::match_score_key(a, t));
-                                let score_b = win_title.map_or((0, 0), |t| crate::autotype::window::match_score_key(b, t));
+                                let score_a = at_target.as_ref().map_or((0, 0), |t| crate::autotype::window::match_score_for_target(a, t));
+                                let score_b = at_target.as_ref().map_or((0, 0), |t| crate::autotype::window::match_score_for_target(b, t));
                                 score_b
                                     .cmp(&score_a)
                                     .then_with(|| b.favorite.cmp(&a.favorite))
@@ -582,7 +583,15 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         let needs = needs_reprompt(app, &id);
                         ui.close_dialog("quick_search");
                         if modals_reprompt::guard(ui, app, &id, needs, PendingSecret::AutoType) {
-                            crate::autotype::trigger(app, &id);
+                            if app.cfg.auto_type_always_confirm {
+                                let target = crate::autotype::window::peek_last_target(app.lock_epoch);
+                                if let Some(item) = app.item(Some(&id)) {
+                                    let (seq, pat) = crate::autotype::window::resolve_sequence_for_target(item, target.as_ref());
+                                    crate::autotype_confirm::open(id, item.name.clone(), item.username.clone(), seq, pat, target, app.lock_epoch);
+                                }
+                            } else {
+                                crate::autotype::trigger(app, &id);
+                            }
                         }
                     }
                 }

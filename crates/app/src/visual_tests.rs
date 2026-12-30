@@ -54,6 +54,7 @@ fn demo_cfg() -> AppConfig {
     lock_on_sleep: true,
     clipboard_keep_alive: false,
     auto_type_direct_match: false,
+    auto_type_always_confirm: false,
     }
 }
 

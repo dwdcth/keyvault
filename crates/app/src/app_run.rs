@@ -110,6 +110,7 @@ impl App for KeyVaultApp {
             crate::views::modals::render_all(self, ui);
             // Quick Search 悬浮面板（Wave 4）：热键触发，独立于当前页签。
             crate::views::quick_search::render(self, ui);
+            crate::autotype_confirm::render(self, ui);
         }
 
         // Toast 队列统一弹出（后台线程经 UiBus 推入 / 视图直接推入）。

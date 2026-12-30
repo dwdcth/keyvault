@@ -260,21 +260,33 @@ fn score_items<'a>(items: &[&'a VaultItem], words: &[String]) -> Vec<(&'a VaultI
                     1.0
                 };
                 total += bonus + bm25;
-            } else if word.chars().count() >= 3 {
-                let fz = fuzzy_subsequence_score(&doc.texts[0], word)
-                    .into_iter()
-                    .chain(fuzzy_subsequence_score(&doc.texts[1], word).map(|s| s * 0.9))
-                    .fold(0.0_f64, f64::max);
-                if fz > 0.0 {
-                    fuzzy_words += 1;
-                    total += fz;
+            } else {
+                let py = [
+                    crate::pinyin::pinyin_match_score(&doc.texts[0], word),
+                    crate::pinyin::pinyin_match_score(&doc.texts[1], word).map(|s| s * 0.8),
+                    crate::pinyin::pinyin_match_score(&doc.texts[3], word).map(|s| s * 0.7),
+                ]
+                .into_iter()
+                .flatten()
+                .fold(0.0_f64, f64::max);
+                if py > 0.0 {
+                    total += py;
+                } else if word.chars().count() >= 3 {
+                    let fz = fuzzy_subsequence_score(&doc.texts[0], word)
+                        .into_iter()
+                        .chain(fuzzy_subsequence_score(&doc.texts[1], word).map(|s| s * 0.9))
+                        .fold(0.0_f64, f64::max);
+                    if fz > 0.0 {
+                        fuzzy_words += 1;
+                        total += fz;
+                    } else {
+                        matched_all = false;
+                        break;
+                    }
                 } else {
                     matched_all = false;
                     break;
                 }
-            } else {
-                matched_all = false;
-                break;
             }
         }
         if matched_all {
@@ -722,5 +734,13 @@ mod tests {
         let de = "Straße ẞ";
         let de_spans = match_spans(de, &terms(&["ß"]));
         assert_eq!(de_spans.iter().map(|r| &de[r.clone()]).collect::<Vec<_>>(), ["ß", "ẞ"]);
+    }
+
+    #[test]
+    fn pinyin_search_finds_chinese_entries_by_initials_and_full_pinyin() {
+        let items = [entry("cmb", "招商银行"), entry("gh", "GitHub"), entry("wx", "微信")];
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter { query: "zsyh".into(), ..Default::default() })), ["cmb"]);
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter { query: "zhaoshang".into(), ..Default::default() })), ["cmb"]);
+        assert_eq!(result_ids(&filter_items(&items, &SearchFilter { query: "wx".into(), ..Default::default() })), ["wx"]);
     }
 }

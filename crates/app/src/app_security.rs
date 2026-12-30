@@ -231,7 +231,10 @@ impl KeyVaultApp {
         crate::views::modals_twofa::clear_on_lock();
         crate::views::modals::modals_edit_extra::clear_on_lock();
         crate::views::watchtower::clear_on_lock();
+        crate::autotype::cancel_active();
+        crate::autotype_confirm::clear();
         crate::autotype::window::clear_last_target();
+        self.undo.clear();
         crate::views::generator_relay::clear_pending();
         crate::views::lock::clear_on_lock();
         // 锁定纪元 +1：模块级 / 视图局部明文据此在下一次渲染时自我清空。

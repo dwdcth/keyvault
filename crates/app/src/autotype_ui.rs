@@ -145,8 +145,15 @@ pub fn validate_custom(seq: &str) -> Result<(), String> {
 /// `modals_fields::render_field_rows(...)` 之后追加一行：
 /// `crate::autotype_ui::render_edit_row(app, ui);`
 pub fn render_edit_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let mut enabled = !app.edit_draft.fields.iter().any(|f| {
+        f.label == keyvault_core::autotype_meta::DISABLED_FIELD && {
+            let v = f.value.trim();
+            v.eq_ignore_ascii_case("true") || v == "1"
+        }
+    });
     let mut tpl = template_of_drafts(&app.edit_draft.fields);
     let mut changed_tpl: Option<SequenceTemplate> = None;
+    let mut enabled_changed = false;
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text(tr("自动输入序列")).text_sm().muted().w(96);
         let opts = template_opts();
@@ -166,8 +173,102 @@ pub fn render_edit_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.text(current_default_hint()).text_sm().muted().truncate().w_fill();
         }
     });
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.container(cpui::Style::row().w(96)).children(|_| {});
+        if ui.checkbox(&mut enabled, tr("启用此条目的自动输入")).changed() {
+            enabled_changed = true;
+        }
+    });
+    if enabled_changed {
+        set_enabled_in_drafts(&mut app.edit_draft.fields, enabled);
+    }
     if let Some(tpl) = changed_tpl {
         apply_to_drafts(&mut app.edit_draft.fields, tpl);
+    }
+    render_associations_editor(app, ui);
+}
+
+fn set_enabled_in_drafts(fields: &mut Vec<FieldDraft>, enabled: bool) {
+    let key = keyvault_core::autotype_meta::DISABLED_FIELD;
+    if enabled {
+        fields.retain(|f| f.label != key);
+    } else if let Some(fd) = fields.iter_mut().find(|f| f.label == key) {
+        fd.value = "true".to_owned();
+        fd.kind = FIELD_KIND_SEL_TEXT;
+    } else {
+        fields.push(FieldDraft {
+            label: key.to_owned(),
+            value: "true".to_owned(),
+            boolean: false,
+            kind: FIELD_KIND_SEL_TEXT,
+            linked: 1,
+        });
+    }
+}
+
+fn render_associations_editor(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let key = keyvault_core::autotype_meta::ASSOCIATIONS_FIELD;
+    let raw = app
+        .edit_draft
+        .fields
+        .iter()
+        .find(|f| f.label == key)
+        .map(|f| f.value.clone())
+        .unwrap_or_default();
+    let mut assocs = keyvault_core::autotype_meta::associations_from_str(&raw);
+    let mut dirty = false;
+    let mut remove_idx: Option<usize> = None;
+
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.text(tr("窗口关联规则")).text_sm().muted().w(96);
+        if ui.button(tr("添加规则")).outline().small().icon(IconName::Plus).clicked() {
+            assocs.push(keyvault_core::autotype_meta::AutoTypeAssociation {
+                window: "*".to_owned(),
+                sequence: String::new(),
+            });
+            dirty = true;
+        }
+        ui.text(tr("支持 * / ? 通配符匹配标题、应用名或 Bundle ID")).text_sm().muted().truncate().w_fill();
+    });
+    for (idx, assoc) in assocs.iter_mut().enumerate() {
+        ui.key(("at_assoc", idx), |ui| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.container(cpui::Style::row().w(96)).children(|_| {});
+                if ui.text_input(&mut assoc.window).placeholder("*GitHub*").w(160).changed() {
+                    dirty = true;
+                }
+                if ui.text_input(&mut assoc.sequence).placeholder(tr("留空则用默认序列")).mono().w_fill().changed() {
+                    dirty = true;
+                }
+                if ui.button("").ghost().small().icon_only().icon(IconName::Trash).tooltip(tr("删除规则")).clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+        });
+    }
+    if let Some(i) = remove_idx
+        && i < assocs.len()
+    {
+        assocs.remove(i);
+        dirty = true;
+    }
+    if dirty {
+        if assocs.is_empty() {
+            app.edit_draft.fields.retain(|f| f.label != key);
+        } else if let Ok(json) = serde_json::to_string(&assocs) {
+            if let Some(fd) = app.edit_draft.fields.iter_mut().find(|f| f.label == key) {
+                fd.value = json;
+                fd.kind = FIELD_KIND_SEL_TEXT;
+            } else {
+                app.edit_draft.fields.push(FieldDraft {
+                    label: key.to_owned(),
+                    value: json,
+                    boolean: false,
+                    kind: FIELD_KIND_SEL_TEXT,
+                    linked: 1,
+                });
+            }
+        }
     }
 }
 
@@ -255,6 +356,8 @@ pub fn render_detail_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, item_id: &str) 
     let seeded = item_sequence(item).unwrap_or_default();
     let persisted_tpl = template_of(item);
     let is_login = matches!(item.kind, keyvault_core::model::ItemKind::Login(_));
+    let at_enabled = keyvault_core::autotype_meta::is_enabled(item);
+    let assoc_count = keyvault_core::autotype_meta::associations(item).len();
 
     // 自定义草稿（local 读出 → 行内绑定 → 行外回写；与 quick_search 同模式）。
     let local_key = format!("autotype_seq_custom_{item_id}");
@@ -272,6 +375,17 @@ pub fn render_detail_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, item_id: &str) 
         let opts = template_opts();
         if ui.select(&mut tpl, &opts).w(120).changed() {
             changed_tpl = Some(tpl);
+        }
+        if !at_enabled {
+            ui.badge(tr("已禁用")).danger();
+        }
+        if assoc_count > 0 {
+            let label = if crate::i18n::is_en() {
+                format!("{assoc_count} rules")
+            } else {
+                format!("{assoc_count} 条规则")
+            };
+            ui.badge(label).primary();
         }
         if tpl == SequenceTemplate::Custom {
             ui.text_input(&mut custom_draft)

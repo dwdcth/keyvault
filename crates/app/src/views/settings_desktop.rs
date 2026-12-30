@@ -233,6 +233,33 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
+        let mut always_confirm = app.cfg.auto_type_always_confirm;
+        form_row(ui, tr("模板确认"), |ui| {
+            if ui
+                .checkbox(&mut always_confirm, tr("输入前始终弹窗确认模板（不显示明文）"))
+                .changed()
+            {
+                app.cfg.auto_type_always_confirm = always_confirm;
+                app.save_cfg();
+            }
+        });
+
+        if cfg!(target_os = "macos") {
+            let trusted = crate::autotype::is_accessibility_trusted();
+            form_row(ui, tr("辅助功能权限"), |ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if trusted {
+                        ui.badge(tr("已授权")).success();
+                    } else {
+                        ui.badge(tr("未授权")).danger();
+                        if ui.button(tr("请求辅助功能权限")).outline().small().clicked() {
+                            crate::autotype::request_accessibility_permission();
+                        }
+                    }
+                });
+            });
+        }
+
         ui.text(tr("按下热键时会先记录当前活动窗口；启用直接输入且存在唯一非重验匹配时直接键入，否则唤起快速搜索并按窗口标题置顶排序。条目级序列在条目详情 / 编辑弹窗的「自动输入序列」下拉配置。"))
             .text_sm()
             .muted();

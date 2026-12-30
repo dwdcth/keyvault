@@ -298,6 +298,9 @@ pub struct AppConfig {
     /// Auto-Type 全局热键直接匹配唯一条目并输入（Wave C P1-26；默认关闭）。
     #[serde(default)]
     pub auto_type_direct_match: bool,
+    /// Auto-Type 执行前始终弹窗展示未展开模板供确认（默认关闭）。
+    #[serde(default)]
+    pub auto_type_always_confirm: bool,
 }
 
 /// 附件上限默认值（16 MiB）。
@@ -463,6 +466,7 @@ impl Default for AppConfig {
             lock_on_sleep: true,
             clipboard_keep_alive: false,
             auto_type_direct_match: false,
+            auto_type_always_confirm: false,
         }
     }
 }
