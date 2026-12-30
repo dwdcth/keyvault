@@ -92,11 +92,10 @@ cbc = { version = "0.2.1", features = ["block-padding", "alloc"] }
 rsa = "0.10.0"
 
 # Wave 2：开发者生态 & CLI / MCP（2026-12-25 冻结，全部 USTC 镜像核实存）。
-# ssh-agent-lib 0.6（UDS agent 服务端 + 回环客户端，纯 Rust，tokio）。
-# 注意：它依赖 ssh-key ^0.6，而 core 用 ssh-key 0.7.1——两个 major 并存是**有意的**：
-# 保险库里 SSH 密钥以 OpenSSH 字符串落盘，两版本仅在各自 crate 内解析同一格式，
-# 边界是字节而非 Rust 类型，无冲突（crates/ssh-agent 内部再声明本地 ssh-key 0.6 依赖）。
-ssh-agent-lib = "0.6.0"
+# ssh-agent-lib 0.7（UDS agent 服务端 + 回环客户端，纯 Rust，tokio）。
+# 0.7.0-rc.0 起依赖 ssh-key ^0.7，与 core 统一共享 workspace 的 ssh-key 0.7.1，
+# 彻底移除带漏洞的旧版 ssh-key 0.6 / rsa 0.9 / crypto-bigint 0.5 依赖子树。
+ssh-agent-lib = "0.7.0-rc.0"
 # rPGP（纯 Rust OpenPGP）：密钥生成 / Armor 导入导出 / 签名验签 / 加解密。
 # default 含 bzip2（后端 libbz2-rs-sys，纯 Rust）、flate2 走 zlib-rs——ldd 零新增动态库。
 pgp = "0.23.1"
@@ -124,8 +123,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = [
 ] }
 # TLS 抗量子混合密钥交换 provider（纯 Rust RustCrypto，X25519MLKEM768，零 C / 零 aws-lc-rs）。
 rustls-pq-rustcrypto = "0.1.14"
-# Linux Secret Service Provider（纯 Rust D-Bus，无 libdbus；已在 Cargo.lock 中）。
-zbus = "5.19.0"
+# Linux Secret Service Provider（纯 Rust D-Bus，无 libdbus；5.19.2 修复 RUSTSEC-2026-0724/0740）。
+zbus = "5.19.2"
 # 自签证书生成（default = crypto+pem+ring，恰好所需；不开 aws-lc-rs 路径）。
 rcgen = { version = "0.14.12", default-features = false, features = [
     "crypto",

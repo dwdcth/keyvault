@@ -2,7 +2,7 @@
 //!
 //! SSH Agent 守护进程核心（纯库，零 UI 依赖，100% 可单测）：在 Unix Domain
 //! Socket 上以 **0600 权限**监听，向 `ssh` / `git ssh` 暴露保险库中的
-//! Ed25519 密钥（`request_identities` / `sign`），底层 `ssh-agent-lib 0.6`。
+//! Ed25519 密钥（`request_identities` / `sign`），底层 `ssh-agent-lib 0.7`。
 //!
 //! ## 模块 API 冻结契约（实现者请勿更改签名）
 //!
@@ -12,7 +12,7 @@
 //!     pub public_key: String,     // OpenSSH 单行公钥（ssh-ed25519 AAAA... comment）
 //!     pub private_key: String,    // OpenSSH PEM 私钥（保险库 SshKeyData 原样透传）
 //!     pub comment: String,        // 注释（弹窗展示用）
-//!     pub fingerprint: String,    // "SHA256:<base64-nopad>"（ssh-key 0.6 计算）
+//!     pub fingerprint: String,    // "SHA256:<base64-nopad>"（ssh-key 0.7 计算）
 //! }
 //! pub type KeySnapshot = std::sync::Arc<std::sync::RwLock<Vec<SshKeyEntry>>>;
 //! pub fn fingerprint_of(public_key: &str) -> Result<String, AgentError>;
@@ -59,7 +59,7 @@
 //! //    未命中 → AgentError::other("key not found")；命中且 require_confirm →
 //! //    先 approval.approve(&info)（false → 拒绝）→
 //! //    PrivateKey::from_openssh(私钥字符串) → KeypairData::Ed25519(kp) →
-//! //    ed25519_dalek::SigningKey::from(&kp.private)（ssh-key 0.6 提供该 From）→
+//! //    ed25519_dalek::SigningKey::from(&kp.private)（ssh-key 0.7 提供该 From）→
 //! //    sign(&request.data) → Signature::new(Algorithm::Ed25519, &sig.to_bytes())；
 //! // 6. AgentHandle::stop：经 tokio shutdown 通道退出 listen 循环，join 线程，
 //! //    删除 socket 文件，返回最终状态文案（"已停止" / 错误详情）。
@@ -80,7 +80,7 @@
 //! 6. 旧 socket 文件残留时 serve 能覆盖启动。
 //!
 //! 密钥生成复用 `keyvault_core::generator::generate_ed25519_keypair`（测试内
-//! 直接构造 OpenSSH 字符串亦可：ssh-key 0.6 的 `Ed25519Keypair::random`）。
+//! 直接构造 OpenSSH 字符串亦可：ssh-key 0.7 的 `Ed25519Keypair::random`）。
 pub mod approve;
 pub mod keys;
 pub mod push;
@@ -93,7 +93,7 @@ pub use keys::{fingerprint_of, KeySnapshot, SshKeyEntry};
 pub use push::{default_push_socket, push_keys, remove_tracked, resolve_push_socket};
 pub use service::{default_socket_path, resolve_socket_path, serve, AgentHandle};
 
-/// `ssh-key` 0.6 门面重导出（app 层 `tracked: Vec<ssh_key::PublicKey>` 等
+/// `ssh-key` 0.7 门面重导出（app 层 `tracked: Vec<ssh_key::PublicKey>` 等
 /// 类型引用走本 crate，免向 app 增加直连依赖）。
 pub use ssh_key;
 
