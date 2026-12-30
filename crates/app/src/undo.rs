@@ -126,6 +126,8 @@ pub fn apply_diffs(vault: &mut Vault, diffs: &[ItemDiff], is_undo: bool) {
                 keyvault_core::bitwarden::sync::mark_dirty(vault, &diff.id);
             }
             None => {
+                // 先标记脏位，确保若该条目已同步到远端，删除操作能随下次推送同步。
+                keyvault_core::bitwarden::sync::mark_dirty(vault, &diff.id);
                 vault.items.retain(|i| i.id != diff.id);
             }
         }
@@ -247,5 +249,29 @@ mod tests {
         assert_eq!(stack.undo.len(), MAX_UNDO_OPS);
         stack.clear();
         assert!(!stack.can_undo() && !stack.can_redo());
+    }
+
+    #[test]
+    fn undo_created_item_marks_existing_sync_mapping_dirty() {
+        let mut vault = Vault::default();
+        let mut stack = UndoStack::default();
+        let created = make_item("sync-1", "New");
+        vault.items.push(created.clone());
+        keyvault_core::bitwarden::sync::set_mapping(
+            &mut vault,
+            "sync-1",
+            "rem-1",
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        );
+        assert!(!vault.sync_state.mappings.get("sync-1").unwrap().dirty);
+        stack.record_item_change("新建条目", "sync-1".into(), None, Some(created), None, Some("sync-1".into()));
+
+        let op = stack.pop_undo().unwrap();
+        apply_diffs(&mut vault, &op.diffs, true);
+        assert!(vault.item("sync-1").is_none());
+        assert!(
+            vault.sync_state.mappings.get("sync-1").unwrap().dirty,
+            "撤销新建已同步条目必须 mark_dirty 以传播删除"
+        );
     }
 }

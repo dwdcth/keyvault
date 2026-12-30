@@ -476,7 +476,7 @@ fn maybe_notify_critical_locked(
     let body = format!("发现 {count} 项未读高危安全风险，请前往安全体检查看");
     let _ = notifications.send(
         "keyvault-watchtower-critical",
-        Notification::new("KeyVault 安全提醒").body(body),
+        Notification::new(crate::i18n::tr("玄钥安全提醒")).body(body),
     );
     state.last_notified_sig = Some(sig);
     true

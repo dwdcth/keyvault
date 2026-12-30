@@ -13,12 +13,7 @@ const MAX_QR_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 解码前最长边缩放上限（保持清晰度同时加快 QR 网格定位）。
 const MAX_QR_EDGE_PX: u32 = 2048;
 
-/// 从灰度图（`width * height`）识别 QR 码并提取有效的 `otpauth://` URI。
-pub fn decode_qr_from_luma(width: u32, height: u32, luma: &[u8]) -> Result<String, String> {
-    let expected = (width as usize).saturating_mul(height as usize);
-    if width == 0 || height == 0 || luma.len() < expected {
-        return Err("无效的图像尺寸或像素缓冲".to_owned());
-    }
+fn try_decode_luma_once(width: u32, height: u32, luma: &[u8]) -> Result<String, String> {
     let mut prepared = PreparedImage::prepare_from_greyscale(
         width as usize,
         height as usize,
@@ -29,13 +24,20 @@ pub fn decode_qr_from_luma(width: u32, height: u32, luma: &[u8]) -> Result<Strin
         return Err("未在图片中检测到二维码".to_owned());
     }
     let mut fallback: Option<String> = None;
+    let mut first_parse_err: Option<String> = None;
     for grid in grids {
         if let Ok((_meta, content)) = grid.decode() {
             let trimmed = content.trim();
             if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
-                let cfg = keyvault_core::totp::parse_otpauth(trimmed)
-                    .map_err(|e| format!("二维码中的 TOTP 配置无效：{e}"))?;
-                return Ok(keyvault_core::totp::to_otpauth_url(&cfg));
+                match keyvault_core::totp::parse_otpauth(trimmed) {
+                    Ok(cfg) => return Ok(keyvault_core::totp::to_otpauth_url(&cfg)),
+                    Err(e) => {
+                        if first_parse_err.is_none() {
+                            first_parse_err = Some(format!("二维码中的 TOTP 配置无效：{e}"));
+                        }
+                        continue;
+                    }
+                }
             }
             if fallback.is_none() && !trimmed.is_empty() {
                 fallback = Some(trimmed.to_owned());
@@ -47,7 +49,23 @@ pub fn decode_qr_from_luma(width: u32, height: u32, luma: &[u8]) -> Result<Strin
     {
         return Ok(keyvault_core::totp::to_otpauth_url(&cfg));
     }
-    Err("二维码内容不是有效的 otpauth:// URI 或 Base32 密钥".to_owned())
+    Err(first_parse_err
+        .unwrap_or_else(|| "二维码内容不是有效的 otpauth:// URI 或 Base32 密钥".to_owned()))
+}
+
+/// 从灰度图（`width * height`）识别 QR 码并提取有效的 `otpauth://` URI（失败后自动反色重试）。
+pub fn decode_qr_from_luma(width: u32, height: u32, luma: &[u8]) -> Result<String, String> {
+    let expected = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || luma.len() < expected {
+        return Err("无效的图像尺寸或像素缓冲".to_owned());
+    }
+    match try_decode_luma_once(width, height, luma) {
+        Ok(uri) => Ok(uri),
+        Err(first_err) => {
+            let inverted: Vec<u8> = luma[..expected].iter().map(|&p| 255 - p).collect();
+            try_decode_luma_once(width, height, &inverted).map_err(|_| first_err)
+        }
+    }
 }
 
 /// 从内存图片字节（PNG / JPEG / WebP / BMP / GIF）解码 TOTP 二维码。
@@ -163,6 +181,14 @@ mod tests {
         // 100x100 全白缓冲：确认尺寸校验与 rqrr 扫描路径正常退出。
         let buf = vec![240_u8; 100 * 100];
         let err = decode_qr_from_luma(100, 100, &buf).unwrap_err();
+        assert!(err.contains("未在图片中检测到二维码"));
+    }
+
+    #[test]
+    fn inverted_luma_retry_handles_dark_buffer_cleanly() {
+        // 全黑缓冲经正常扫描和反色重试均不应 panic，且保持原始报错文案。
+        let dark = vec![0_u8; 64 * 64];
+        let err = decode_qr_from_luma(64, 64, &dark).unwrap_err();
         assert!(err.contains("未在图片中检测到二维码"));
     }
 }

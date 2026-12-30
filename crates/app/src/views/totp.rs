@@ -389,8 +389,20 @@ mod tests {
         app.set_theme = keyvault_core::config::ThemeMode::Light;
         app.cfg.theme = keyvault_core::config::ThemeMode::Light;
         crate::visual_tests::render_case_png(&mut app, &out.join("totp_view_light.png"), false);
+        // P0-1 视觉回归：reprompt 条目在卡片与右侧联动详情中必须同步遮蔽为 ••• •••。
+        let mut reprompt_app = crate::visual_tests::make_demo_app(Tab::Totp, true);
+        if let Some(v) = reprompt_app.vault.as_mut()
+            && let Some(it) = v.items.iter_mut().find(|i| !i.deleted)
+        {
+            it.totp = cfg_with("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 30, 6, "Sensitive");
+            it.reprompt = true;
+            it.favorite = true;
+            reprompt_app.vault_selected = Some(it.id.clone());
+        }
+        crate::visual_tests::render_case_png(&mut reprompt_app, &out.join("totp_reprompt_dark.png"), true);
         assert!(out.join("totp_view_dark.png").is_file());
         assert!(out.join("vault_inline_totp_dark.png").is_file());
         assert!(out.join("totp_view_light.png").is_file());
+        assert!(out.join("totp_reprompt_dark.png").is_file());
     }
 }

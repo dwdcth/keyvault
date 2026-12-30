@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KeyVault macOS ARM64 四合一打包脚本（仅构建并组装 App Bundle，不默认自动执行）。
+# KeyVault（玄钥）macOS ARM64 四合一打包脚本（SMB 原子换新 inode + 本地化显示名）。
 # 产出：dist/keyvault-<version>-aarch64-apple-darwin/KeyVault.app
 # 内置全部 4 个二进制于 Contents/MacOS/：
 #   keyvault-app, keyvault-browser-host, keyvaultd, keyvault-cli
@@ -28,8 +28,9 @@ fi
 
 OUT_ROOT="${OUT_DIR:-$REPO_ROOT/dist/keyvault-${VERSION}-${TARGET}}"
 APP_DIR="$OUT_ROOT/KeyVault.app"
-MACOS_DIR="$APP_DIR/Contents/MacOS"
-RES_DIR="$APP_DIR/Contents/Resources"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RES_DIR="$CONTENTS_DIR/Resources"
 ICON_SRC="$REPO_ROOT/assets/icons/AppIcon.icns"
 
 if [ ! -d "$SDK/System/Library/Frameworks" ]; then
@@ -54,25 +55,68 @@ nice -n 10 cargo zigbuild --release --workspace --target "$TARGET" -j "$JOBS" \
   --bin keyvaultd \
   --bin keyvault-cli
 
-echo "=== 组装 KeyVault.app ==="
-rm -rf "$APP_DIR"
-trap 'rm -rf "$APP_DIR"' ERR
-mkdir -p "$MACOS_DIR" "$RES_DIR"
+echo "=== 原子组装 KeyVault.app（保持目录不删、二进制换新 inode 防 SMB/AMFI 旧缓存） ==="
+TMP_TAG="$$"
+cleanup_tmps() {
+  rm -f "$MACOS_DIR"/.*.tmp."$TMP_TAG" \
+        "$CONTENTS_DIR"/.*.tmp."$TMP_TAG" \
+        "$RES_DIR"/.*.tmp."$TMP_TAG" \
+        "$RES_DIR"/*.lproj/.*.tmp."$TMP_TAG" 2>/dev/null || true
+}
+trap cleanup_tmps EXIT
+
+mkdir -p "$MACOS_DIR" "$RES_DIR" \
+  "$RES_DIR/zh-Hans.lproj" \
+  "$RES_DIR/zh_CN.lproj" \
+  "$RES_DIR/en.lproj"
 
 BINS=(keyvault-app keyvault-browser-host keyvaultd keyvault-cli)
 for bin in "${BINS[@]}"; do
   src="$REPO_ROOT/target/${TARGET}/release/${bin}"
+  dst="$MACOS_DIR/$bin"
   if [ ! -x "$src" ]; then
     echo "错误：缺少构建产物 $src" >&2
     exit 1
   fi
-  cp "$src" "$MACOS_DIR/$bin"
-  chmod 755 "$MACOS_DIR/$bin"
+  old_inode="$(stat -c '%i' "$dst" 2>/dev/null || echo none)"
+  tmp_bin="$MACOS_DIR/.${bin}.tmp.${TMP_TAG}"
+  rm -f "$tmp_bin"
+  cp "$src" "$tmp_bin"
+  chmod 755 "$tmp_bin"
+  mv -f "$tmp_bin" "$dst"
+  new_inode="$(stat -c '%i' "$dst")"
+  echo "  [$bin] inode: ${old_inode} -> ${new_inode}"
 done
 
-cp "$ICON_SRC" "$RES_DIR/AppIcon.icns"
+atomic_copy() {
+  local src="$1" dst="$2" mode="$3"
+  local dir base tmp
+  dir="$(dirname "$dst")"
+  base="$(basename "$dst")"
+  tmp="$dir/.${base}.tmp.${TMP_TAG}"
+  rm -f "$tmp"
+  cp "$src" "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$dst"
+}
 
-cat > "$APP_DIR/Contents/Info.plist" <<EOF
+atomic_write() {
+  local dst="$1" mode="$2"
+  local dir base tmp
+  dir="$(dirname "$dst")"
+  base="$(basename "$dst")"
+  tmp="$dir/.${base}.tmp.${TMP_TAG}"
+  rm -f "$tmp"
+  cat > "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+atomic_copy "$ICON_SRC" "$RES_DIR/AppIcon.icns" 644
+
+printf 'APPL????' | atomic_write "$CONTENTS_DIR/PkgInfo" 644
+
+atomic_write "$CONTENTS_DIR/Info.plist" 644 <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -81,6 +125,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>KeyVault</string>
     <key>CFBundleDisplayName</key>
     <string>KeyVault</string>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh_CN</string>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleIdentifier</key>
     <string>io.github.dwdcth.keyvault</string>
     <key>CFBundleVersion</key>
@@ -98,18 +150,37 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSFaceIDUsageDescription</key>
-    <string>KeyVault 使用生物识别（Touch ID）安全解锁本地密码库。</string>
+    <string>玄钥（KeyVault）使用生物识别（Touch ID）安全解锁本地密码库。</string>
 </dict>
 </plist>
 EOF
 
-cat > "$OUT_ROOT/README-macOS.txt" <<EOF
-KeyVault ${VERSION} (macOS ARM64)
+for lproj in zh-Hans.lproj zh_CN.lproj; do
+  atomic_write "$RES_DIR/$lproj/InfoPlist.strings" 644 <<'EOF'
+"CFBundleDisplayName" = "玄钥";
+"CFBundleName" = "玄钥";
+EOF
+done
 
-1. 将 KeyVault.app 拖入「应用程序」目录；
+atomic_write "$RES_DIR/en.lproj/InfoPlist.strings" 644 <<'EOF'
+"CFBundleDisplayName" = "KeyVault";
+"CFBundleName" = "KeyVault";
+EOF
+
+# 刷新关键目录 mtime，促使 Finder / LaunchServices / SMB 失效旧 bundle 元数据缓存。
+touch "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR" "$RES_DIR" \
+      "$RES_DIR/zh-Hans.lproj" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj"
+
+cat > "$OUT_ROOT/README-macOS.txt" <<EOF
+玄钥 KeyVault ${VERSION} (macOS ARM64)
+
+1. 将 KeyVault.app 拖入「应用程序」目录（中文系统下自动显示为「玄钥」）；
 2. 本包未做 Apple Developer 公证，首次启动如遇 Gatekeeper 提示可执行：
    xattr -dr com.apple.quarantine /Applications/KeyVault.app
-3. 全部 4 个可执行文件均位于 KeyVault.app/Contents/MacOS/：
+3. 如经 SMB 挂载直接启动遇到异常，可在 Mac 终端排查：
+   /Volumes/<共享名>/KeyVault.app/Contents/MacOS/keyvault-app
+   （本脚本已采用同目录原子临时文件替换强制更新 inode 并刷新目录 mtime。）
+4. 全部 4 个可执行文件均位于 KeyVault.app/Contents/MacOS/：
    - keyvault-app          桌面主程序
    - keyvault-browser-host 浏览器 Native Messaging 宿主页（扩展清单路径指向此处）
    - keyvaultd             后台常驻守护服务
@@ -173,5 +244,4 @@ if errors:
 print("OK：全部 4 个 Mach-O 二进制通过可移植性审计。")
 PY
 
-trap - ERR
 echo "=== 完成：$APP_DIR ==="

@@ -100,8 +100,7 @@ pub(crate) fn should_tick_totp(app: &KeyVaultApp) -> bool {
         return false;
     }
     match app.tab {
-        Tab::Totp => true,
-        Tab::Vault => app.vault.as_ref().is_some_and(|v| {
+        Tab::Totp | Tab::Vault => app.vault.as_ref().is_some_and(|v| {
             v.items.iter().any(|i| !i.deleted && i.has_totp())
         }),
         _ => app
@@ -155,5 +154,12 @@ mod tests {
         assert!((progress_ratio(99, 30) - 1.0).abs() < 1e-5);
         assert!((progress_ratio(0, 30) - 0.0).abs() < 1e-5);
         assert!((progress_ratio(1, 0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn should_tick_totp_skips_empty_totp_tab() {
+        let mut app = crate::visual_tests::make_demo_app(Tab::Totp, false);
+        app.vault = Some(keyvault_core::model::Vault::default());
+        assert!(!should_tick_totp(&app));
     }
 }

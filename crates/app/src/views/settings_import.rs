@@ -618,7 +618,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             PICK_RESTORE_KVBAK,
             FileDialog::open_file()
                 .title(tr("选择 .kvbak 加密备份文件"))
-                .filter(tr("KeyVault 备份"), &["kvbak"]),
+                .filter(tr("玄钥备份"), &["kvbak"]),
         );
     }
     if want_pick_json {
@@ -692,7 +692,7 @@ fn render_restore(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 PICK_SAVE_RESTORED,
                 FileDialog::save_file()
                     .title(tr("另存恢复的保险库"))
-                    .filter(tr("KeyVault 保险库"), &["kvlt"])
+                    .filter(tr("玄钥保险库"), &["kvlt"])
                     .file_name("restored.kvlt"),
             );
         }

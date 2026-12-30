@@ -440,7 +440,7 @@ fn map_item_kind(category: &str, m: &HashMap<String, String>, details: &Value) -
             username: pick(&["username"]),
             ..IdentityData::default()
         }),
-        "008" => ItemKind::BankAccount(BankAccountData {
+        "101" => ItemKind::BankAccount(BankAccountData {
             bank_name: pick(&["bankName", "bank name"]),
             account_type: pick(&["accountType", "account type"]),
             account_number: SecretString::new(pick(&["accountNo", "account number"])),
@@ -613,5 +613,43 @@ mod tests {
 
         let evil = build_zip(&[("../evil.txt", b"x"), ("export.data", b"{}")]);
         assert!(import_1pux_bytes(&evil, "acct", 1024).is_err());
+    }
+
+    #[test]
+    fn imports_bank_account_category_101_and_honors_zero_limit() {
+        let data = serde_json::json!({
+            "accounts": [{
+                "vaults": [{
+                    "attrs": { "name": "Finance" },
+                    "items": [
+                        {
+                            "categoryUuid": "101",
+                            "overview": { "title": "Checking" },
+                            "details": {
+                                "sections": [{
+                                    "fields": [
+                                        { "id": "bankName", "title": "bank name", "value": { "string": "CMB" } },
+                                        { "id": "accountNo", "title": "account number", "value": { "concealed": "622588" } }
+                                    ]
+                                }]
+                            }
+                        },
+                        {
+                            "categoryUuid": "003",
+                            "overview": { "title": "TinyDoc" },
+                            "details": { "documentAttributes": { "documentId": "d2", "fileName": "a.txt" } }
+                        }
+                    ]
+                }]
+            }]
+        });
+        let zip_bytes = build_zip(&[
+            ("export.data", data.to_string().as_bytes()),
+            ("files/d2__a.txt", b"hi"),
+        ]);
+        let res = import_1pux_bytes(&zip_bytes, "acct", 0).unwrap();
+        assert!(matches!(res.result.items[0].kind, ItemKind::BankAccount(_)));
+        assert_eq!(res.attachments.len(), 0);
+        assert_eq!(res.skipped_attachments, 1);
     }
 }

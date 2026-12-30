@@ -14,9 +14,9 @@ use crate::platform;
 use crate::theme::card_style;
 use crate::update_check;
 
-/// 卡片 1：开机自动启动 / 语言 / 更新检查（置顶于「常规」子页）。
+/// 卡片 1：开机自动启动 / 静默启动 / 桌面快捷方式 / 语言 / 更新检查（置顶于「常规」子页）。
 pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    // Unix 上首帧按真实自启文件同步一次外部状态（纯 Path::is_file，不拉起子进程）。
+    // Unix 上首帧按真实文件同步一次外部状态（纯 Path::is_file，不拉起子进程）。
     #[cfg(unix)]
     {
         let synced = ui.local_mut("autostart_synced", || false, |s| {
@@ -29,6 +29,13 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             if real != app.cfg.launch_at_login {
                 app.cfg.launch_at_login = real;
             }
+            #[cfg(target_os = "linux")]
+            {
+                let real_sc = crate::desktop_shortcut::is_enabled();
+                if real_sc != app.cfg.desktop_shortcut {
+                    app.cfg.desktop_shortcut = real_sc;
+                }
+            }
         }
     }
     let t = ui.theme();
@@ -36,26 +43,30 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     ui.container(card).children(|ui| {
         ui.heading(tr("启动与桌面集成"));
 
-        // 开机自动启动（即时生效 + 失败回滚 + 状态徽章 + 静默驻留开关）。
+        // 1. 开机自动启动（独立行 + 状态徽章）。
         let mut autostart_on = app.cfg.launch_at_login;
-        let mut minimized_on = app.cfg.launch_minimized;
+        let minimized_on_snap = app.cfg.launch_minimized;
         ui.row().w_fill().gap(8).items_start().children(|ui| {
             ui.container(cpui::Style::row().w(156).gap(6).items_center()).children(|ui| {
-                ui.text(tr("开机自启")).text_sm().muted();
+                ui.text(tr("开机自动启动")).text_sm().muted();
                 if autostart_on {
                     ui.badge(tr("已启用")).success();
                 } else {
                     ui.badge(tr("未启用")).tone(cpui::Tone::Neutral);
                 }
             });
-            ui.column().w_fill().gap(6).children(|ui| {
-                if ui.switch(&mut autostart_on, tr("登录系统时自动启动 KeyVault")).changed() {
-                    match autostart::set_enabled_with(autostart_on, minimized_on) {
+            ui.column().w_fill().gap(4).children(|ui| {
+                if ui.switch(&mut autostart_on, tr("登录系统时自动启动玄钥")).changed() {
+                    match autostart::set_enabled_with(autostart_on, minimized_on_snap) {
                         Ok(()) => {
                             app.cfg.launch_at_login = autostart_on;
                             app.save_cfg();
                             if autostart_on {
-                                let msg = if minimized_on { "登录后将自动静默驻留托盘" } else { "登录后将自动打开主窗口" };
+                                let msg = if minimized_on_snap {
+                                    "登录后将自动静默驻留托盘"
+                                } else {
+                                    "登录后将自动打开主窗口"
+                                };
                                 app.toast_ok(tr("开机自启已开启"), tr(msg));
                             } else {
                                 app.toast_ok(tr("开机自启已关闭"), tr("已移除系统登录自启项"));
@@ -66,14 +77,48 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         }
                     }
                 }
-                if ui.switch(&mut minimized_on, tr("开机后静默驻留托盘（不弹主窗，释放渲染内存）")).changed() {
+                ui.text(if is_en() {
+                    format!("Autostart entry: {}", autostart::target_hint())
+                } else {
+                    format!("自启项位置：{}", autostart::target_hint())
+                })
+                .text_sm()
+                .muted()
+                .truncate()
+                .w_fill();
+            });
+        });
+
+        // 2. 静默启动（独立行，手动启动与开机自启均生效）。
+        let mut minimized_on = app.cfg.launch_minimized;
+        ui.row().w_fill().gap(8).items_start().children(|ui| {
+            ui.container(cpui::Style::row().w(156).gap(6).items_center()).children(|ui| {
+                ui.text(tr("静默启动")).text_sm().muted();
+                if minimized_on {
+                    ui.badge(tr("已启用")).success();
+                } else {
+                    ui.badge(tr("未启用")).tone(cpui::Tone::Neutral);
+                }
+            });
+            ui.column().w_fill().gap(4).children(|ui| {
+                if ui
+                    .switch(
+                        &mut minimized_on,
+                        tr("启动时静默驻留托盘（不弹主窗，释放渲染内存；手动启动与开机自启均生效）"),
+                    )
+                    .changed()
+                {
                     if app.cfg.launch_at_login {
                         match autostart::set_enabled_with(true, minimized_on) {
                             Ok(()) => {
                                 app.cfg.launch_minimized = minimized_on;
                                 app.save_cfg();
-                                let msg = if minimized_on { "下次登录将静默驻留托盘" } else { "下次登录将打开主窗口" };
-                                app.toast_ok(tr("自启方式已更新"), tr(msg));
+                                let msg = if minimized_on {
+                                    "启动时将静默驻留托盘"
+                                } else {
+                                    "启动时将直接打开主窗口"
+                                };
+                                app.toast_ok(tr("启动方式已更新"), tr(msg));
                             }
                             Err(e) => {
                                 app.toast_err(tr("操作失败"), e);
@@ -84,17 +129,63 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         app.save_cfg();
                     }
                 }
-                ui.text(if is_en() {
-                    format!("Autostart entry: {}", autostart::target_hint())
-                } else {
-                    format!("自启项位置：{}", autostart::target_hint())
-                })
+                ui.text(tr("再次点击应用图标或使用托盘/热键可唤出主窗口；传入 --show 可强制显示"))
                     .text_sm()
                     .muted()
                     .truncate()
                     .w_fill();
             });
         });
+
+        // 3. 桌面快捷方式（仅 Linux 与 Windows 显示；macOS 隐藏）。
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut shortcut_on = app.cfg.desktop_shortcut;
+            ui.row().w_fill().gap(8).items_start().children(|ui| {
+                ui.container(cpui::Style::row().w(156).gap(6).items_center()).children(|ui| {
+                    ui.text(tr("桌面快捷方式")).text_sm().muted();
+                    if shortcut_on {
+                        ui.badge(tr("已创建")).success();
+                    } else {
+                        ui.badge(tr("未创建")).tone(cpui::Tone::Neutral);
+                    }
+                });
+                ui.column().w_fill().gap(4).children(|ui| {
+                    if ui
+                        .switch(&mut shortcut_on, tr("自动在桌面创建快捷方式"))
+                        .changed()
+                    {
+                        match crate::desktop_shortcut::set_enabled(shortcut_on) {
+                            Ok(()) => {
+                                app.cfg.desktop_shortcut = shortcut_on;
+                                app.save_cfg();
+                                if shortcut_on {
+                                    app.toast_ok(
+                                        tr("桌面快捷方式已创建"),
+                                        crate::desktop_shortcut::target_hint(),
+                                    );
+                                } else {
+                                    app.toast_ok(
+                                        tr("桌面快捷方式已移除"),
+                                        tr("已从桌面移除快捷方式"),
+                                    );
+                                }
+                            }
+                            Err(e) => app.toast_err(tr("操作失败"), e),
+                        }
+                    }
+                    ui.text(if is_en() {
+                        format!("Shortcut path: {}", crate::desktop_shortcut::target_hint())
+                    } else {
+                        format!("快捷方式位置：{}", crate::desktop_shortcut::target_hint())
+                    })
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w_fill();
+                });
+            });
+        }
 
         // 语言下拉（changed 即生效 + 持久化；选项标签用各自语言原生名）。
         let mut lang_val = app.cfg.language.clone();
@@ -106,6 +197,7 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             if ui.select(&mut lang_val, &lang_opts).w(200).changed() {
                 app.cfg.language = lang_val.clone();
                 crate::i18n::set_lang(&lang_val);
+                app.refresh_tray();
                 app.save_cfg();
             }
         });
@@ -282,7 +374,10 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         #[cfg(target_os = "linux")]
         if crate::autotype::is_wayland_session() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static PORTAL_AUTH_BUSY: AtomicBool = AtomicBool::new(false);
             let has_tok = crate::autotype::wayland::has_portal_token();
+            let auth_busy = PORTAL_AUTH_BUSY.load(Ordering::Relaxed);
             let mut want_auth = false;
             let mut want_reset = false;
             form_row(ui, tr("Wayland 输入授权"), |ui| {
@@ -292,15 +387,21 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     } else {
                         ui.badge(tr("未授权")).warning();
                     }
-                    if ui.button(tr("授权 Wayland 输入")).outline().small().clicked() {
+                    if ui
+                        .button(if auth_busy { tr("授权中…") } else { tr("授权 Wayland 输入") })
+                        .outline()
+                        .small()
+                        .disabled(auth_busy)
+                        .clicked()
+                    {
                         want_auth = true;
                     }
-                    if has_tok && ui.button(tr("重置授权")).ghost().small().clicked() {
+                    if has_tok && !auth_busy && ui.button(tr("重置授权")).ghost().small().clicked() {
                         want_reset = true;
                     }
                 });
             });
-            if want_auth {
+            if want_auth && !PORTAL_AUTH_BUSY.swap(true, Ordering::SeqCst) {
                 let waker = ui.waker();
                 app.push_toast(
                     crate::app::ToastTone::Info,
@@ -308,6 +409,13 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     tr("请在系统弹出的 RemoteDesktop 授权框中允许键盘控制"),
                 );
                 std::thread::spawn(move || {
+                    struct Reset;
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            PORTAL_AUTH_BUSY.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _reset = Reset;
                     let res = crate::autotype::wayland::authorize_interactive();
                     crate::autotype::wayland::store_auth_result(res);
                     waker.wake();

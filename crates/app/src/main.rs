@@ -11,6 +11,8 @@ mod app_run_poll;
 mod app_vault;
 mod autostart;
 mod autotype_confirm;
+#[cfg(not(target_os = "macos"))]
+mod desktop_shortcut;
 mod autotype_ui;
 mod i18n;
 mod log_buf;
@@ -92,9 +94,13 @@ fn main() -> Result<(), cpui::Error> {
     }
 
     let mut app = KeyVaultApp::new(instance, cfg, cfg_path, vault_path);
+    #[cfg(not(target_os = "macos"))]
+    if app.cfg.desktop_shortcut {
+        desktop_shortcut::ensure_installed_async();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = app.main_window_options().fonts(theme::build_font_set());
-    if has_background_flag(&args) {
+    if should_start_silent(&args, app.cfg.launch_minimized, app.first_run) {
         app.background_hold = true;
         cpui::run_in_background(opts, app)
     } else {
@@ -106,6 +112,17 @@ fn main() -> Result<(), cpui::Error> {
 fn has_background_flag<S: AsRef<str>>(args: &[S]) -> bool {
     args.iter()
         .any(|a| matches!(a.as_ref(), "--background" | "--minimized"))
+}
+
+/// 是否显式要求前台展示主窗（覆盖静默启动设置）。
+fn has_show_flag<S: AsRef<str>>(args: &[S]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_ref(), "--show" | "--foreground"))
+}
+
+/// 综合命令行参数与设置决定是否静默启动（首次运行无库时绝不隐身）。
+fn should_start_silent<S: AsRef<str>>(args: &[S], launch_minimized: bool, first_run: bool) -> bool {
+    has_background_flag(args) || (launch_minimized && !first_run && !has_show_flag(args))
 }
 
 /// 解析 `--prompt <id>` 参数（存在即返回审批 ID；无则 `None` 走正常启动）。
@@ -141,7 +158,7 @@ pub fn desktop_file_content() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::has_background_flag;
+    use super::{has_background_flag, should_start_silent};
 
     #[test]
     fn background_flag_matches_expected_args() {
@@ -149,5 +166,15 @@ mod tests {
         assert!(!has_background_flag(&["--prompt", "id-1"]));
         assert!(has_background_flag(&["--background"]));
         assert!(has_background_flag(&["--minimized"]));
+    }
+
+    #[test]
+    fn silent_launch_applies_to_manual_start_except_first_run_or_show() {
+        assert!(!should_start_silent::<&str>(&[], false, false));
+        assert!(should_start_silent::<&str>(&[], true, false));
+        assert!(!should_start_silent::<&str>(&[], true, true));
+        assert!(!should_start_silent(&["--show"], true, false));
+        assert!(!should_start_silent(&["--foreground"], true, false));
+        assert!(should_start_silent(&["--background"], false, true));
     }
 }

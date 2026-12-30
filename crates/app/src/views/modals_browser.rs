@@ -36,7 +36,7 @@ pub fn render_pair(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .title(tr("浏览器配对请求"))
         .children(|ui| {
             // 说明文案。
-            ui.text(tr("一个浏览器扩展正在请求关联 KeyVault，批准后可向本保险库请求登录凭据。"))
+            ui.text(tr("一个浏览器扩展正在请求关联玄钥，批准后可向本保险库请求登录凭据。"))
                 .text_sm()
                 .muted()
                 .w_fill();

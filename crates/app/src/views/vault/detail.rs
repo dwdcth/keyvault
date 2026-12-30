@@ -425,13 +425,19 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
         return;
     };
     let now: u64 = chrono::Utc::now().timestamp().max(0) as u64;
-    let code = keyvault_core::totp::code(cfg, now);
-    let display_code = crate::views::totp_ring::format_code(&code);
+    let masked = d.reprompt;
     let remaining = keyvault_core::totp::remaining_secs(cfg, now);
     let period = cfg.period.max(1);
     let t = ui.theme();
     let (surface, border, muted_fg, radius) = (t.surface, t.border, t.muted_foreground, t.radius);
-    let code_color = crate::views::totp_ring::code_color(&t, remaining);
+    let (code, display_code, code_color) = if masked {
+        (String::new(), "••• •••".to_owned(), muted_fg)
+    } else {
+        let raw = keyvault_core::totp::code(cfg, now);
+        let disp = crate::views::totp_ring::format_code(&raw);
+        let col = crate::views::totp_ring::code_color(&t, remaining);
+        (raw, disp, col)
+    };
     let caption = if is_en() {
         format!("One-time code · {period}s refresh")
     } else {
@@ -461,7 +467,7 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
                     .mono()
                     .text_color(code_color);
             });
-        ui.tooltip(&resp, tr("点击复制验证码"));
+        ui.tooltip(&resp, if masked { tr("验证主密码后复制验证码") } else { tr("点击复制验证码") });
         if resp.clicked() {
             want_copy = true;
         }
@@ -471,14 +477,19 @@ fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .outline()
             .small()
             .icon(IconName::Copy)
-            .tooltip(tr("复制验证码"))
+            .tooltip(if masked { tr("验证主密码后复制验证码") } else { tr("复制验证码") })
             .clicked()
         {
             want_copy = true;
         }
     });
     if want_copy && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyTotp) {
-        app.copy_secret(&code, tr("动态验证码"));
+        let to_copy = if masked {
+            keyvault_core::totp::code(cfg, now)
+        } else {
+            code
+        };
+        app.copy_secret(&to_copy, tr("动态验证码"));
     }
 }
 

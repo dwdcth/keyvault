@@ -447,7 +447,7 @@ fn render_biometric(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             BioPurpose::Enable,
             app.vault_path.clone(),
             app.lock_epoch,
-            tr("验证身份以启用 KeyVault 指纹解锁"),
+            tr("验证身份以启用玄钥指纹解锁"),
         );
     }
     if want_test
@@ -458,7 +458,7 @@ fn render_biometric(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             BioPurpose::Test,
             app.vault_path.clone(),
             app.lock_epoch,
-            tr("测试 KeyVault 指纹验证"),
+            tr("测试玄钥指纹验证"),
         );
     }
     if want_disable {

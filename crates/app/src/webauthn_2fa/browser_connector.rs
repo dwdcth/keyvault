@@ -153,7 +153,7 @@ pub fn build_connector_url(
         "callbackUri": callback_uri,
         "data": challenge_str,
         "btnText": "验证安全密钥 / 手机通行密钥",
-        "btnReturnText": "返回 KeyVault",
+        "btnReturnText": "返回玄钥",
     });
     let wrapper_json = serde_json::to_vec(&wrapper)
         .map_err(|e| WebAuthn2faError::Failed(format!("序列化连接器参数失败：{e}")))?;
@@ -195,7 +195,7 @@ fn handle_connection(
         return None;
     }
     if path != "/callback" {
-        write_http_html(stream, "404 Not Found", "未找到路径", "请使用 KeyVault 打开的验证链接。", cors_origin.as_deref());
+        write_http_html(stream, "404 Not Found", "未找到路径", "请使用玄钥打开的验证链接。", cors_origin.as_deref());
         return None;
     }
     if method.eq_ignore_ascii_case("OPTIONS") {
@@ -255,7 +255,7 @@ fn handle_connection(
                 stream,
                 "200 OK",
                 "验证已完成",
-                "已收到安全密钥断言，请关闭本标签页并返回 KeyVault。",
+                "已收到安全密钥断言，请关闭本标签页并返回玄钥。",
                 cors_origin.as_deref(),
             );
             Some(Ok(t))

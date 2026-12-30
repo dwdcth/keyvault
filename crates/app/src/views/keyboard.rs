@@ -44,6 +44,13 @@ const ALL_MODAL_KEYS: &[&str] = &[
 
 /// 密码库页内搜索框的一次性聚焦触发槽（跨 shell 与 vault 作用域）。
 static FOCUS_VAULT_SEARCH: AtomicBool = AtomicBool::new(false);
+/// 密码库页内文本框（搜索框 / 跳页框）当前是否持有键盘焦点。
+static VAULT_TEXT_EDITING: AtomicBool = AtomicBool::new(false);
+
+/// 记录密码库页内文本框焦点状态（供列表级 `Cmd/Ctrl+Z` 撤销快捷键避让）。
+pub(crate) fn set_vault_text_editing(editing: bool) {
+    VAULT_TEXT_EDITING.store(editing, Ordering::Relaxed);
+}
 
 /// 平台感知的 Command 快捷键文案（macOS 显示 `⌘K`，其余显示 `Ctrl+K`）。
 pub(crate) fn key_hint(key: &str) -> String {
@@ -210,9 +217,13 @@ pub(crate) fn handle_shell_shortcuts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// 密码库列表级撤销/重做（须在页内输入框之后调用，以免拦截文本框内撤销）。
+/// 密码库列表级撤销/重做（聚焦页内搜索/跳页框或弹窗打开时自动避让）。
 pub(crate) fn handle_undo_redo_shortcuts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    if app.locked || app.tab != Tab::Vault || any_modal_pending_or_open(app, ui) {
+    if app.locked
+        || app.tab != Tab::Vault
+        || VAULT_TEXT_EDITING.load(Ordering::Relaxed)
+        || any_modal_pending_or_open(app, ui)
+    {
         return;
     }
     if ui.shortcut_pressed(Shortcut::command('z').shift())
@@ -380,6 +391,41 @@ mod tests {
         assert!(!app.0);
         assert!(!out2.request_close);
         assert!(!out2.close_window);
+    }
+
+    #[test]
+    fn vault_text_editing_suppresses_list_undo_shortcut() {
+        let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+        let item = app.vault.as_ref().unwrap().items[0].clone();
+        let mut modified = item.clone();
+        modified.name = "AfterEdit".to_owned();
+        app.vault.as_mut().unwrap().items[0] = modified.clone();
+        app.undo.record_item_change(
+            "编辑条目",
+            item.id.clone(),
+            Some(item),
+            Some(modified),
+            None,
+            None,
+        );
+
+        struct UndoHarness(crate::app::KeyVaultApp);
+        impl cpui::App for UndoHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                handle_undo_redo_shortcuts(&mut self.0, ui);
+            }
+        }
+        let mut target = cpui::Offscreen::new(320.0, 120.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut h = UndoHarness(app);
+
+        set_vault_text_editing(true);
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        let _ = ctx.frame(&mut target, &mut h);
+        assert!(h.0.undo.can_undo(), "聚焦文本框时不应消费列表级 Cmd+Z");
+        assert_eq!(h.0.vault.as_ref().unwrap().items[0].name, "AfterEdit");
+
+        set_vault_text_editing(false);
     }
 
     /// 自动扫描 views/ 下所有 `ui.dialog(...)` / `ui.sheet(...)` 键名（含常量引用），

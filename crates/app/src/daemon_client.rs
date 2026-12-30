@@ -405,7 +405,7 @@ fn kind_label(kind: &str) -> &'static str {
 
 /// 审批窗窗口选项（~480x240，标题「KeyVault 审批请求」）。
 fn prompt_window_options() -> Options {
-    Options::new("KeyVault 审批请求")
+    Options::new(crate::i18n::tr("玄钥 审批请求"))
         .size(480.0, 240.0)
         .min_size(420.0, 200.0)
         .app_id(crate::platform::APP_ID)

@@ -239,7 +239,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.row().w_fill().justify_center().children(|ui| {
                 brand_logo(ui, 64.0);
             });
-            ui.text("KeyVault")
+            ui.text(crate::platform::app_display_name())
                 .text_size(24)
                 .font_bold()
                 .text_align(Align::Center)
@@ -579,7 +579,7 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             crate::biometric::BioPurpose::Unlock,
             app.vault_path.clone(),
             app.lock_epoch,
-            crate::i18n::tr("解锁 KeyVault 本地密码库"),
+            crate::i18n::tr("解锁玄钥本地密码库"),
         );
     }
     if submit && !btn_empty {
@@ -657,7 +657,7 @@ fn unlock_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 crate::biometric::BioPurpose::Unlock,
                 app.vault_path.clone(),
                 app.lock_epoch,
-                crate::i18n::tr("解锁 KeyVault 本地密码库"),
+                crate::i18n::tr("解锁玄钥本地密码库"),
             );
         }
     }
@@ -738,7 +738,7 @@ fn open_vault_button(ui: &mut Ui<'_>, label: &str) {
             "pick_vault_file",
             FileDialog::open_file()
                 .title(crate::i18n::tr("选择保险库文件"))
-                .filter(crate::i18n::tr("KeyVault 保险库"), &["kvlt"]),
+                .filter(crate::i18n::tr("玄钥保险库"), &["kvlt"]),
         );
     }
 }
@@ -755,7 +755,7 @@ fn new_vault_button(ui: &mut Ui<'_>, label: &str, current_path: &Path) {
         let mut dialog = FileDialog::save_file()
             .title(crate::i18n::tr("新建保险库文件"))
             .file_name("vault-new.kvlt")
-            .filter(crate::i18n::tr("KeyVault 保险库"), &["kvlt"]);
+            .filter(crate::i18n::tr("玄钥保险库"), &["kvlt"]);
         if let Some(dir) = current_path.parent()
             && dir.is_dir()
         {

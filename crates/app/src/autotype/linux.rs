@@ -211,7 +211,9 @@ fn push_xdotool_text(out: &mut String, text: &str) {
 
 fn execute_wayland(tool: &str, steps: &[TypeStep], use_ydotool: bool, epoch: u64) -> Result<(), String> {
     let bin = crate::platform::probe_tool(&[tool]).ok_or_else(|| format!("未找到 {tool}"))?;
-    std::thread::sleep(Duration::from_millis(super::SETTLE_DELAY_MS));
+    if !sleep_interruptible(super::SETTLE_DELAY_MS, epoch, || true) {
+        return Err("已取消".to_owned());
+    }
     for step in steps {
         if is_cancelled(epoch) {
             return Err("已取消".to_owned());
@@ -514,7 +516,7 @@ mod x11 {
     }
 
     impl<'a> KeymapCtx<'a> {
-        unsafe fn send_char(&self, ch: char) {
+        unsafe fn send_char(&self, ch: char) -> Result<(), String> {
             let sym: XKeySym = match ch {
                 '\n' | '\r' => 0xFF0D,
                 '\t' => 0xFF09,
@@ -528,42 +530,44 @@ mod x11 {
                 if self.table[base] == sym {
                     let shift = self.caps && ch.is_ascii_alphabetic();
                     unsafe { tap(self.api, self.dpy, kc, self.shift_kc, shift) };
-                    return;
+                    return Ok(());
                 }
                 if self.syms_per_kc >= 2 && self.table[base + 1] == sym {
                     let shift = !(self.caps && ch.is_ascii_alphabetic());
                     unsafe { tap(self.api, self.dpy, kc, self.shift_kc, shift) };
-                    return;
+                    return Ok(());
                 }
             }
-            // 未映射字符：借用空闲 keycode 临时映射，Drop 时恢复。
-            if let Some(kc) = self.free_kc {
-                let idx = (kc - self.min_kc) as usize * self.syms_per_kc as usize;
-                let orig = self.table[idx..idx + self.syms_per_kc as usize].to_vec();
-                let mut mapped = orig.clone();
-                mapped[0] = sym;
-                unsafe {
-                    (self.api.change_keyboard_mapping)(
-                        self.dpy,
-                        kc,
-                        self.syms_per_kc,
-                        mapped.as_mut_ptr(),
-                        1,
-                    );
-                    (self.api.sync)(self.dpy, 0);
-                }
-                let _restore = TempKeymapGuard {
-                    api: self.api,
-                    dpy: self.dpy,
+            // 未映射字符：借用空闲 keycode 临时映射，Drop 时恢复；无空闲键位时 fail-closed 中止（不含字符本身）。
+            let Some(kc) = self.free_kc else {
+                return Err("X11 键盘映射无可用空键位，无法安全输入部分字符，已中止".to_owned());
+            };
+            let idx = (kc - self.min_kc) as usize * self.syms_per_kc as usize;
+            let orig = self.table[idx..idx + self.syms_per_kc as usize].to_vec();
+            let mut mapped = orig.clone();
+            mapped[0] = sym;
+            unsafe {
+                (self.api.change_keyboard_mapping)(
+                    self.dpy,
                     kc,
-                    syms_per_kc: self.syms_per_kc,
-                    orig,
-                };
-                unsafe {
-                    tap(self.api, self.dpy, kc as XKeyCode, self.shift_kc, false);
-                    (self.api.sync)(self.dpy, 0);
-                }
+                    self.syms_per_kc,
+                    mapped.as_mut_ptr(),
+                    1,
+                );
+                (self.api.sync)(self.dpy, 0);
             }
+            let _restore = TempKeymapGuard {
+                api: self.api,
+                dpy: self.dpy,
+                kc,
+                syms_per_kc: self.syms_per_kc,
+                orig,
+            };
+            unsafe {
+                tap(self.api, self.dpy, kc as XKeyCode, self.shift_kc, false);
+                (self.api.sync)(self.dpy, 0);
+            }
+            Ok(())
         }
     }
 
@@ -655,7 +659,7 @@ mod x11 {
                             continue;
                         }
                         unsafe {
-                            km.send_char(ch);
+                            km.send_char(ch)?;
                         }
                     }
                 }

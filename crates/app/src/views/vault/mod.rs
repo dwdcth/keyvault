@@ -416,6 +416,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = snapshot);
     }
     vault_keys::handle(app, ui, &all_ids, &mut page_state, &mut bulk_sel, search_focused || jump_focused);
+    crate::views::keyboard::set_vault_text_editing(search_focused || jump_focused);
     ui.local_mut("vault_bulk_sel", Vec::new, |s| *s = bulk_sel);
     ui.local_mut("vault_page_state", PageState::default, |s| *s = page_state);
 }
@@ -714,6 +715,15 @@ fn compute_passkey_item_ids(vault: &Vault) -> std::collections::HashSet<String> 
         .filter(|item| item_has_passkey(vault, item))
         .map(|item| item.id.clone())
         .collect()
+}
+
+/// 统计未删除且关联 Passkey 的条目数量（与侧栏磁贴点击后的 `passkey_only` 过滤严格同源）。
+pub(crate) fn count_active_passkey_items(vault: &Vault) -> usize {
+    vault
+        .items
+        .iter()
+        .filter(|item| !item.deleted && item_has_passkey(vault, item))
+        .count()
 }
 
 /// 在 `app.filtered_item_ids()` 之上叠加标签 / 账户 / Passkey / TOTP 过滤（保持原排序）。

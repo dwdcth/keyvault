@@ -33,7 +33,7 @@ fn render_screenshots(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
     ui.container(card).children(|ui| {
         ui.heading(tr("隐私保护"));
-        ui.text(tr("控制 KeyVault 主窗口是否允许被截图 / 录屏捕获。默认禁止——防止密码明文经屏幕共享、截屏工具或录屏泄露。"))
+        ui.text(tr("控制玄钥主窗口是否允许被截图 / 录屏捕获。默认禁止——防止密码明文经屏幕共享、截屏工具或录屏泄露。"))
         .text_sm()
         .muted();
 

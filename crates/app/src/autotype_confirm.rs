@@ -94,6 +94,8 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     if want_open {
         ui.open_dialog(DIALOG_KEY);
     }
+    // 每秒唤醒刷新一次，确保 60 秒 TTL 到期即使无鼠键交互也能准时自动关闭。
+    ui.request_repaint_after(std::time::Duration::from_secs(1));
     let Some(p) = snapshot else { return };
 
     let mut confirm = false;

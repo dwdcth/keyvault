@@ -92,6 +92,8 @@ pub fn desktop_entry_content_with(exe: &str, background: bool) -> Result<String,
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=KeyVault\n\
+         Name[zh_CN]=玄钥\n\
+         Name[zh]=玄钥\n\
          Exec={exec}{bg_arg}\n\
          Icon=keyvault\n\
          Terminal=false\n\
@@ -235,7 +237,9 @@ fn reg_exe() -> std::path::PathBuf {
 
 #[cfg(windows)]
 fn win_reg_set(enabled: bool, background: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("无法定位当前可执行文件：{e}"))?;
@@ -249,6 +253,7 @@ fn win_reg_set(enabled: bool, background: bool) -> Result<(), String> {
             .arg("/d")
             .arg(&quoted_value)
             .arg("/f")
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -259,6 +264,7 @@ fn win_reg_set(enabled: bool, background: bool) -> Result<(), String> {
         }
         Command::new(reg_exe())
             .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -272,9 +278,12 @@ fn win_reg_set(enabled: bool, background: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 fn win_reg_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     Command::new(reg_exe())
         .args(["query", WIN_RUN_KEY, "/v", WIN_RUN_VALUE])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -291,6 +300,7 @@ mod tests {
         let plain = desktop_entry_content("/usr/bin/keyvault-app").expect("普通路径");
         assert!(plain.contains("Type=Application\n"));
         assert!(plain.contains("Name=KeyVault\n"));
+        assert!(plain.contains("Name[zh_CN]=玄钥\n"));
         assert!(plain.contains("Exec=\"/usr/bin/keyvault-app\" --background\n"));
         assert!(plain.contains("X-GNOME-Autostart-enabled=true\n"));
         let spaced = desktop_entry_content("/opt/My Apps/keyvault app").expect("空格路径");

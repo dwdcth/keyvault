@@ -399,7 +399,7 @@ pub(super) fn render_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             PICK_SRC_ID,
             FileDialog::open_file()
                 .title(tr("选择备份文件"))
-                .filter(tr("KeyVault 备份"), &["kvbak", "json"]),
+                .filter(tr("玄钥备份"), &["kvbak", "json"]),
         );
     }
     if let Some(seed) = pick_dst_seed {
@@ -411,7 +411,7 @@ pub(super) fn render_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut dialog = FileDialog::save_file()
             .title(tr("选择新保险库保存位置"))
             .file_name(name)
-            .filter(tr("KeyVault 保险库"), &["kvlt"]);
+            .filter(tr("玄钥保险库"), &["kvlt"]);
         if let Some(dir) = seed.parent().filter(|p| p.is_dir()) {
             dialog = dialog.directory(dir);
         }

@@ -15,8 +15,14 @@ use cpui_desktop::{TrayItem, TrayMenu};
 /// 应用标识（与 `.desktop` 文件名、Portal 注册、单实例锁全部对齐）。
 pub const APP_ID: &str = "keyvault";
 
-/// 应用显示名。
+/// 应用英文内部名（保持与包名 / 协议 / Windows 注册表值一致）。
 pub const APP_NAME: &str = "KeyVault";
+
+/// 当前语言下的应用显示名（中文「玄钥」，英文「KeyVault」）。
+#[inline]
+pub fn app_display_name() -> &'static str {
+    crate::i18n::tr("玄钥")
+}
 
 /// 应用版本号。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -281,19 +287,27 @@ fn chinese_shackle_distance(nx: f32, ny: f32) -> f32 {
 
 /// 构建托盘菜单（锁定态与勾选态由运行时状态传入）。
 pub fn build_tray_menu(locked: bool, close_to_tray: bool) -> TrayMenu {
-    let open_label = if locked { "解锁主窗" } else { "打开 KeyVault" };
+    let open_label = if locked {
+        crate::i18n::tr("解锁主窗")
+    } else {
+        crate::i18n::tr("打开玄钥")
+    };
     TrayMenu::new()
         .item(TrayItem::new("open", open_label))
         .item(
             TrayItem::new(
                 "lock",
-                if locked { "已锁定" } else { "立即锁定" },
+                if locked {
+                    crate::i18n::tr("已锁定")
+                } else {
+                    crate::i18n::tr("立即锁定")
+                },
             )
             .disabled(locked),
         )
-        .item(TrayItem::new("close_to_tray", "关闭时驻留托盘").checked(close_to_tray))
+        .item(TrayItem::new("close_to_tray", crate::i18n::tr("关闭时驻留托盘")).checked(close_to_tray))
         .separator()
-        .item(TrayItem::new("quit", "退出 KeyVault"))
+        .item(TrayItem::new("quit", crate::i18n::tr("退出玄钥")))
 }
 
 /// 剪贴板持久单例（Wave 8）：Wayland data-control 连接只建立一次复用——

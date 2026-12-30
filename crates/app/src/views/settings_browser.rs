@@ -44,7 +44,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         form_row(ui, tr("自动拉起"), |ui| {
             ui.column().w_fill().gap(4).children(|ui| {
                 if ui
-                    .switch(&mut app.cfg.browser.auto_launch, tr("扩展连接时自动启动 KeyVault"))
+                    .switch(&mut app.cfg.browser.auto_launch, tr("扩展连接时自动启动玄钥"))
                     .changed()
                 {
                     app.save_cfg();

@@ -110,12 +110,19 @@ fn tokenize(text: &str) -> Vec<Token> {
     out
 }
 
-/// 尝试从 `tokens[start..]` 起连续匹配 `needle`；返回 `(是否全是全拼或原字符, 是否匹配到前缀)`。
-fn match_from(tokens: &[Token], start: usize, needle: &[u8]) -> Option<f64> {
+/// 拼音匹配查询最大字节长度（最长单音节 6 字符，32 足以覆盖常用词且防长粘贴冻结 UI）。
+const MAX_PINYIN_NEEDLE_LEN: usize = 32;
+
+/// 尝试从 `tokens[start..]` 起连续匹配 `needle`；复用 `best`/`next` 缓冲避免堆分配。
+fn match_from(
+    tokens: &[Token],
+    start: usize,
+    needle: &[u8],
+    best: &mut [Option<i32>],
+    next: &mut [Option<i32>],
+) -> Option<f64> {
     let n = needle.len();
-    // dp[i] = 到达 needle 下标 i 的最高已匹配字符类型分（全拼/原字符 +2，首字母 +1）。
-    // 使用滚动小数组按 token 推进，支持全拼 / 简拼 / 混合与多音字。
-    let mut best: Vec<Option<i32>> = vec![None; n + 1];
+    best.fill(None);
     best[0] = Some(0);
     let mut consumed_cjk = false;
     let mut full_cjk = 0usize;
@@ -131,7 +138,7 @@ fn match_from(tokens: &[Token], start: usize, needle: &[u8]) -> Option<f64> {
                 break;
             }
             Token::Ascii(b) => {
-                let mut next: Vec<Option<i32>> = vec![None; n + 1];
+                next.fill(None);
                 for i in 0..n {
                     if let Some(score) = best[i]
                         && needle[i] == *b
@@ -143,10 +150,10 @@ fn match_from(tokens: &[Token], start: usize, needle: &[u8]) -> Option<f64> {
                 if let Some(done) = best[n] {
                     next[n] = Some(next[n].map_or(done, |v| v.max(done)));
                 }
-                best = next;
+                best.swap_with_slice(next);
             }
             Token::Cjk(pys) => {
-                let mut next: Vec<Option<i32>> = vec![None; n + 1];
+                next.fill(None);
                 let mut advanced = false;
                 let mut matched_full_here = false;
                 for i in 0..n {
@@ -184,7 +191,7 @@ fn match_from(tokens: &[Token], start: usize, needle: &[u8]) -> Option<f64> {
                         full_cjk += 1;
                     }
                 }
-                best = next;
+                best.swap_with_slice(next);
             }
         }
     }
@@ -203,12 +210,13 @@ fn match_from(tokens: &[Token], start: usize, needle: &[u8]) -> Option<f64> {
     Some((kind_base + prefix_bonus + (raw_score as f64).min(15.0) * 0.4).min(48.0))
 }
 
-/// 计算 `needle_lower`（纯 ASCII 字母数字且长度 ≥ 2）对含中文 `text` 的拼音匹配分。
+/// 计算 `needle_lower`（纯 ASCII 字母数字且长度 `2..=32`）对含中文 `text` 的拼音匹配分。
 ///
 /// - 全拼 / 前缀命中得分高于简拼（`12.0..=48.0`）；
-/// - 无中文字符或未命中返回 `None`。
+/// - 无中文字符、超长查询或未命中返回 `None`。
 pub fn pinyin_match_score(text: &str, needle_lower: &str) -> Option<f64> {
     if needle_lower.len() < 2
+        || needle_lower.len() > MAX_PINYIN_NEEDLE_LEN
         || !needle_lower.bytes().all(|b| b.is_ascii_alphanumeric())
         || !text.chars().any(|c| !char_pinyins(c).is_empty())
     {
@@ -216,12 +224,14 @@ pub fn pinyin_match_score(text: &str, needle_lower: &str) -> Option<f64> {
     }
     let tokens = tokenize(text);
     let needle = needle_lower.as_bytes();
+    let mut best_dp = vec![None; needle.len() + 1];
+    let mut next_dp = vec![None; needle.len() + 1];
     let mut best: Option<f64> = None;
     for start in 0..tokens.len() {
         if matches!(tokens[start], Token::Sep) {
             continue;
         }
-        if let Some(score) = match_from(&tokens, start, needle) {
+        if let Some(score) = match_from(&tokens, start, needle, &mut best_dp, &mut next_dp) {
             best = Some(best.map_or(score, |v| v.max(score)));
         }
     }
@@ -255,5 +265,7 @@ mod tests {
         assert!(pinyin_match_score("招商银行", "xyz").is_none());
         assert!(pinyin_match_score("github.com", "gh").is_none());
         assert!(pinyin_match_score("微信", "w").is_none());
+        let long_q = "a".repeat(100);
+        assert!(pinyin_match_score("招商银行", &long_q).is_none());
     }
 }

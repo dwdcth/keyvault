@@ -552,4 +552,25 @@ fn relock_with_key_verified_detects_external_overwrite_and_backs_up() {
         names.iter().any(|n| n.contains(".conflict-") && n.ends_with(".kvlt.bak")),
         "应生成冲突备份: {names:?}"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cname = names
+            .iter()
+            .find(|n| n.contains(".conflict-") && n.ends_with(".kvlt.bak"))
+            .unwrap();
+        let mode = fs::metadata(dir.path().join(cname)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "冲突备份应为 0600，实际 {mode:o}");
+    }
+
+    // 连续写入 > MAX_CONFLICT_BACKUPS 份时应仅保留最新 MAX_CONFLICT_BACKUPS 份。
+    for _ in 0..7 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        write_conflict_backup(&path, b"bak").expect("写入冲突备份");
+    }
+    let kept: Vec<_> = sibling_files(&path)
+        .into_iter()
+        .filter(|n| n.contains(".conflict-") && n.ends_with(".kvlt.bak"))
+        .collect();
+    assert_eq!(kept.len(), MAX_CONFLICT_BACKUPS, "应裁剪保留 {MAX_CONFLICT_BACKUPS} 份: {kept:?}");
 }

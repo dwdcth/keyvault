@@ -454,7 +454,7 @@ impl KeyVaultApp {
             ThemeMode::Light => Appearance::Light,
             ThemeMode::Dark => Appearance::Dark,
         };
-        Options::new("KeyVault")
+        Options::new(platform::app_display_name())
             .size(1280.0, 800.0)
             .min_size(1000.0, 680.0)
             .appearance(appearance)
@@ -493,7 +493,11 @@ impl KeyVaultApp {
     /// 托盘状态刷新（锁定态 / 驻留勾选变化后调用）。
     pub fn refresh_tray(&mut self) {
         if let Some(tray) = &self.tray {
-            let tooltip = if self.locked { crate::i18n::tr("KeyVault · 已锁定") } else { "KeyVault" };
+            let tooltip = if self.locked {
+                crate::i18n::tr("玄钥 · 已锁定")
+            } else {
+                platform::app_display_name()
+            };
             tray.set_tooltip(tooltip);
             tray.set_menu(&platform::build_tray_menu(self.locked, self.set_close_tray));
         }
@@ -533,7 +537,7 @@ impl KeyVaultApp {
                 shortcuts.unregister(prev);
             }
             if let Some(show) = platform::parse_shortcut(&self.cfg.hotkeys.show_app)
-                && shortcuts.register(show, crate::i18n::tr("唤出 KeyVault 主窗")).is_ok() {
+                && shortcuts.register(show, crate::i18n::tr("唤出玄钥主窗")).is_ok() {
                     self.hotkey_show = Some(show);
                 }
             if let Some(search) = platform::parse_shortcut(&self.cfg.hotkeys.quick_search)

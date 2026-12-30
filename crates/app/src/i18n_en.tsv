@@ -78,7 +78,7 @@ PIN 码	PIN
 打开链接失败	Failed to open link
 桌面集成	Desktop integration
 开机自启	Launch at login
-登录系统时自动启动 KeyVault	Start KeyVault automatically when you log in
+登录系统时自动启动玄钥	Start KeyVault automatically when you log in
 语言	Language
 检查更新	Check for updates
 更新检查	Update check
@@ -109,9 +109,9 @@ Auto-Type 热键	Auto-Type hotkey
 切换到深色	Switch to dark
 切换到浅色	Switch to light
 已手动清除剪贴板内容	Clipboard cleared manually
-KeyVault · 已锁定	KeyVault · Locked
+玄钥 · 已锁定	KeyVault · Locked
 改动已写入 config.toml	Changes saved to config.toml
-唤出 KeyVault 主窗	Show KeyVault window
+唤出玄钥主窗	Show KeyVault window
 快速搜索条目	Quick search items
 Auto-Type 直达搜索	Auto-Type quick search
 保险库未解锁	Vault is locked
@@ -131,7 +131,7 @@ XChaCha20-Poly1305（默认）	XChaCha20-Poly1305 (default)
 使用 PIN 解锁	Unlock with PIN
 正在解锁…	Unlocking…
 解锁	Unlock
-解锁 KeyVault 本地密码库	Unlock KeyVault local vault
+解锁玄钥本地密码库	Unlock KeyVault local vault
 已通过 PIN 码解锁保险库	Vault unlocked with PIN
 连续输错 5 次，已清除 PIN 码，请使用主密码解锁	5 failed attempts; PIN cleared. Unlock with master password.
 保险库已打开	Vault opened
@@ -140,7 +140,7 @@ XChaCha20-Poly1305（默认）	XChaCha20-Poly1305 (default)
 新建保险库	New vault
 未设置	Not set
 选择保险库文件	Choose vault file
-KeyVault 保险库	KeyVault vault
+玄钥保险库	KeyVault vault
 新建保险库文件	New vault file
 目标保险库文件已存在，请更换保存位置以避免覆盖现有数据。	Target vault file already exists. Choose another location to avoid overwriting data.
 新主密码不能为空。	New master password cannot be empty.
@@ -169,7 +169,7 @@ JSON 导出文件为明文格式，恢复完成后建议安全删除原文件。
 取消	Cancel
 恢复并打开	Restore & open
 选择备份文件	Choose backup file
-KeyVault 备份	KeyVault backup
+玄钥备份	KeyVault backup
 选择新保险库保存位置	Choose location for new vault
 备份已恢复	Backup restored
 保险库未打开	Vault not open
@@ -443,7 +443,7 @@ YYYY-MM-DD（留空不过期）	YYYY-MM-DD (blank = no expiry)
 ↑ / ↓ 或 j / k	↑ / ↓ or j / k
 ↑/↓ 选择 · Enter/点击 直接自动输入 · Esc 关闭	↑/↓ Move · Enter/Click Auto-Type · Esc Close
 一个 SSH 客户端正在请求使用以下密钥进行签名：	An SSH client is requesting a signature with the following key:
-一个浏览器扩展正在请求关联 KeyVault，批准后可向本保险库请求登录凭据。	A browser extension is requesting to pair with KeyVault. Once approved, it can request login credentials from this vault.
+一个浏览器扩展正在请求关联玄钥，批准后可向本保险库请求登录凭据。	A browser extension is requesting to pair with KeyVault. Once approved, it can request login credentials from this vault.
 一键生成强密码	Generate strong password
 上下选中条目（支持自动跨页）	Move selection up/down (auto-pages)
 上传图片…	Upload image…
@@ -1243,8 +1243,8 @@ PIN 已禁用	PIN disabled
 当前设备暂未检测到可用指纹/生物识别	No compatible fingerprint or biometric hardware detected
 测试验证	Test verification
 macOS 使用 LocalAuthentication（Touch ID）；Windows 使用 Windows Hello；Linux 调用 fprintd-verify（零 libdbus 依赖）。如升级前已开启指纹解锁，锁定页点击验证一次后会自动补建状态标记。	macOS uses LocalAuthentication (Touch ID); Windows uses Windows Hello; Linux invokes fprintd-verify (zero libdbus dependency). If enabled before upgrading, verify once on the lock screen to refresh the status marker.
-验证身份以启用 KeyVault 指纹解锁	Verify your identity to enable KeyVault biometric unlock
-测试 KeyVault 指纹验证	Test KeyVault biometric verification
+验证身份以启用玄钥指纹解锁	Verify your identity to enable KeyVault biometric unlock
+测试玄钥指纹验证	Test KeyVault biometric verification
 系统密钥环快捷解锁	OS keyring quick unlock
 把主密码（或派生解封材料）存入 OS 凭据存储（Linux Secret Service / macOS Keychain / Windows Credential Manager），启动时自动解锁。默认关闭；仅在显式启用后写入。	Store the master password in OS credential storage (Linux Secret Service / macOS Keychain / Windows Credential Manager) to unlock automatically on startup. Off by default; written only when explicitly enabled.
 启用后下次启动将免输主密码自动解锁。	Next launch will unlock automatically without prompting for the master password.
@@ -1280,7 +1280,7 @@ Linux 无 Secret Service 守护（如未装 gnome-keyring）时功能自动降�
 接口就绪	Interface ready
 离线质询响应 trait 已就绪；Linux 可选 ctap2-native 边界（默认零额外依赖）。	Offline challenge-response trait is ready; optional ctap2-native boundary on Linux (zero extra dependencies by default).
 隐私保护	Privacy protection
-控制 KeyVault 主窗口是否允许被截图 / 录屏捕获。默认禁止——防止密码明文经屏幕共享、截屏工具或录屏泄露。	Control whether the KeyVault main window can be captured in screenshots or screen recordings. Blocked by default to prevent leaking secrets.
+控制玄钥主窗口是否允许被截图 / 录屏捕获。默认禁止——防止密码明文经屏幕共享、截屏工具或录屏泄露。	Control whether the KeyVault main window can be captured in screenshots or screen recordings. Blocked by default to prevent leaking secrets.
 允许截图	Allow screenshots
 允许本窗口被截图 / 录屏捕获	Allow this window to be captured by screenshots or screen recording
 允许捕获	Capture allowed
@@ -1306,7 +1306,7 @@ KeePassXC-Browser 协议兼容（路线 A）：官方扩展直连，无需自研
 浏览器桥接	Browser bridge
 启用浏览器集成	Enable browser integration
 自动拉起	Auto-launch
-扩展连接时自动启动 KeyVault	Launch KeyVault automatically when the extension connects
+扩展连接时自动启动玄钥	Launch KeyVault automatically when the extension connects
 需先启用「浏览器桥接」才会自动拉起	Enable Browser bridge first for auto-launch to work
 监听状态	Listener status
 监听中	Listening
@@ -1804,3 +1804,27 @@ Wayland 输入已授权（持久有效）	Wayland input authorized (persistent)
 Wayland 会话已确认	Wayland session confirmed
 桌面环境未返回持久令牌，后续仍可能提示授权	Compositor returned no persistent token; future prompts may occur
 Wayland 授权失败	Wayland authorization failed
+玄钥	KeyVault
+打开玄钥	Open KeyVault
+退出玄钥	Quit KeyVault
+玄钥 审批请求	KeyVault Approval Request
+玄钥安全提醒	KeyVault Security Alert
+开机自动启动	Launch at login
+静默启动	Silent launch
+启动时静默驻留托盘（不弹主窗，释放渲染内存；手动启动与开机自启均生效）	Start silently in tray (no main window, saves memory; applies to manual launch and autostart)
+启动时将静默驻留托盘	Will start silently in tray
+启动时将直接打开主窗口	Will open main window on startup
+启动方式已更新	Launch mode updated
+再次点击应用图标或使用托盘/热键可唤出主窗口；传入 --show 可强制显示	Click the app icon again or use the tray/hotkey to show the window; pass --show to force visible
+桌面快捷方式	Desktop shortcut
+已创建	Created
+未创建	Not created
+自动在桌面创建快捷方式	Automatically create a desktop shortcut
+桌面快捷方式已创建	Desktop shortcut created
+桌面快捷方式已移除	Desktop shortcut removed
+已从桌面移除快捷方式	Removed shortcut from desktop
+授权中…	Authorizing…
+验证主密码后复制验证码	Verify master password to copy code
+解锁主窗	Unlock window
+立即锁定	Lock now
+关闭时驻留托盘	Keep in tray on close

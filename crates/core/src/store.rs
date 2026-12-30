@@ -431,8 +431,7 @@ impl VaultFile {
         if self.disk_sha256 != [0u8; 32] && self.path.is_file() {
             let current = fs::read(&self.path)?;
             if sha256_of(&current) != self.disk_sha256 {
-                let conflict = conflict_backup_path(&self.path);
-                let _ = fs::write(&conflict, &current);
+                let _ = write_conflict_backup(&self.path, &current);
                 return Err(CoreError::Other(
                     "检测到保险库文件已被外部修改（已自动备份外部副本），为防数据丢失已中止写入；请重新解锁后再保存"
                         .to_owned(),
@@ -670,15 +669,60 @@ fn verify_written_file(path: &Path, expected_len: usize, expected_version: u32) 
     Ok(())
 }
 
-/// 外部冲突备份路径：`<主文件>.conflict-<unix_secs>.kvlt.bak`。
+/// 冲突备份最大保留份数（防长期累积占用磁盘）。
+const MAX_CONFLICT_BACKUPS: usize = 5;
+
+/// 外部冲突备份路径：`<主文件>.conflict-<unix_ms>.kvlt.bak`。
 fn conflict_backup_path(path: &Path) -> PathBuf {
-    let ts = chrono::Utc::now().timestamp();
+    let ts = chrono::Utc::now().timestamp_millis();
     let mut name = match path.file_name() {
         Some(name) => name.to_os_string(),
         None => return path.with_extension(format!("conflict-{ts}.kvlt.bak")),
     };
     name.push(format!(".conflict-{ts}.kvlt.bak"));
     path.with_file_name(name)
+}
+
+/// 原子写入 `0o600` 冲突备份并裁剪超出 [`MAX_CONFLICT_BACKUPS`] 的最旧副本。
+fn write_conflict_backup(vault_path: &Path, bytes: &[u8]) -> Result<PathBuf, CoreError> {
+    let conflict = conflict_backup_path(vault_path);
+    write_tmp_synced(&conflict, bytes)?;
+    fs::rename(tmp_path(&conflict), &conflict)?;
+    sync_parent_dir(&conflict);
+    prune_conflict_backups(vault_path, MAX_CONFLICT_BACKUPS);
+    Ok(conflict)
+}
+
+/// 仅保留最近 `keep` 份 `<主文件>.conflict-*.kvlt.bak` 备份。
+fn prune_conflict_backups(vault_path: &Path, keep: usize) {
+    let Some(base_name) = vault_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let parent = vault_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let prefix = format!("{base_name}.conflict-");
+    let suffix = ".kvlt.bak";
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut matches: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            if name.starts_with(&prefix) && name.ends_with(suffix) {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if matches.len() <= keep {
+        return;
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    let drop_n = matches.len() - keep;
+    for (_, old_path) in matches.into_iter().take(drop_n) {
+        let _ = fs::remove_file(old_path);
+    }
 }
 
 /// `<file>.tmp` 路径。

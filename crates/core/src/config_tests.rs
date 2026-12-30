@@ -75,7 +75,8 @@ fn example_config() -> AppConfig {
     allow_screenshots: false,
     lock_after_reboot: false,
     launch_at_login: false,
-    launch_minimized: true,
+    launch_minimized: false,
+    desktop_shortcut: false,
     attachment_max_mb: 16,
     language: "zh-CN".to_owned(),
     auto_type_hotkey: "ctrl-alt-t".to_owned(),
@@ -112,6 +113,24 @@ fn save_creates_missing_parent_dirs() {
     assert!(path.is_file());
     assert_eq!(load(&path), example_config());
     assert!(!last_load_corrupt());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_sets_0600_and_load_tightens_loose_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = LOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("config.toml");
+    save(&example_config(), &path).expect("保存失败");
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "config.toml 应为 0600，实际 {mode:o}");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = load(&path);
+    let tightened = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(tightened, 0o600, "load 应自动收紧老配置权限，实际 {tightened:o}");
+    assert!(!AppConfig::default().launch_minimized);
 }
 
 #[test]

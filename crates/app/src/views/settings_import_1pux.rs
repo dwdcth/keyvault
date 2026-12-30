@@ -72,9 +72,7 @@ fn import_from(app: &mut KeyVaultApp, path: &Path) {
         app.toast_err(tr("导入失败"), tr("保险库未解锁或没有任何账户"));
         return;
     };
-    let max_bytes = (app.cfg.attachment_max_mb as usize)
-        .max(1)
-        .saturating_mul(1024 * 1024);
+    let max_bytes = (app.cfg.attachment_max_mb as usize).saturating_mul(1024 * 1024);
     let mut imported = match import_1pux_file(path, &account_id, max_bytes) {
         Ok(res) => res,
         Err(e) => {

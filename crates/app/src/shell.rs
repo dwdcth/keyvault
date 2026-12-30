@@ -11,6 +11,8 @@ use crate::views::keyboard::key_hint;
 
 /// 壳层主渲染（解锁态调用；锁定态走 `views::lock`）。
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    // 帧首重置页内文本框聚焦标志，仅当本帧 Vault 页确实聚焦搜索/跳页框时置位。
+    views::keyboard::set_vault_text_editing(false);
     // 全局键盘快捷键（模态打开时自动跳过）。
     views::keyboard::handle_shell_shortcuts(app, ui);
 
@@ -198,7 +200,7 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.row().w_fill().px(6).py(4).gap(10).items_center().children(|ui| {
                 brand_logo(ui, 32.0);
                 ui.column().gap(1).children(|ui| {
-                    ui.text("KeyVault").text_size(16).font_bold();
+                    ui.text(crate::platform::app_display_name()).text_size(16).font_bold();
                     ui.text(if is_en() {
                         format!("v{} · Native desktop", crate::platform::APP_VERSION)
                     } else {
@@ -445,19 +447,30 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
 /// 侧边栏 2×2 快捷分类磁贴（全部 / 收藏 / 验证码 / 通行密钥）。
 fn render_quick_tiles(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
-    let (all_n, fav_n, totp_n, pk_n) = app.vault.as_ref().map_or((0, 0, 0, 0), |v| {
-        let mut all = 0_usize;
-        let mut fav = 0_usize;
-        let mut totp = 0_usize;
-        for i in &v.items {
-            if !i.deleted {
-                all += 1;
-                if i.favorite { fav += 1; }
-                if i.has_totp() { totp += 1; }
+    let stamp = (app.vault_rev, app.lock_epoch, app.vault.is_some());
+    let (all_n, fav_n, totp_n, pk_n) = ui.local_mut(
+        "sidebar_quick_tiles_cache",
+        || ((0_u64, 0_u64, false), (0_usize, 0_usize, 0_usize, 0_usize)),
+        |(cached_stamp, counts)| {
+            if *cached_stamp != stamp {
+                *cached_stamp = stamp;
+                *counts = app.vault.as_ref().map_or((0, 0, 0, 0), |v| {
+                    let mut all = 0_usize;
+                    let mut fav = 0_usize;
+                    let mut totp = 0_usize;
+                    for i in &v.items {
+                        if !i.deleted {
+                            all += 1;
+                            if i.favorite { fav += 1; }
+                            if i.has_totp() { totp += 1; }
+                        }
+                    }
+                    (all, fav, totp, views::vault::count_active_passkey_items(v))
+                });
             }
-        }
-        (all, fav, totp, v.passkeys.len())
-    });
+            *counts
+        },
+    );
     let t = ui.theme();
     let (muted_bg, accent, warning, success, border, radius) = (
         t.muted, t.accent, t.warning, t.success, t.border, t.radius,

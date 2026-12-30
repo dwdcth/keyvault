@@ -50,15 +50,15 @@ impl App for KeyVaultApp {
         // Wave 10 P1-17：窗口防截图（幂等；allow_screenshots=false 时生效，
         // Windows/macOS 平台 API，Linux 由合成器决定——见 window_privacy.rs）。
         crate::window_privacy::apply(ui, self.cfg.allow_screenshots);
-        // 主题 / AMOLED / 缩放缓存：不变时跳过重建。
+        // 主题 / AMOLED / 缩放 / 语言缓存：不变时跳过重建。
         let theme_needs_apply = ui.local_mut(
             "theme_settings_cache",
-            || None::<(ThemeMode, u32, bool, bool, u16, u16)>,
+            || None::<(ThemeMode, u32, bool, bool, u16, u16, bool)>,
             |c| {
                 let cur = (
                     self.set_theme, self.set_accent, self.set_compact,
                     self.cfg.display.amoled, self.cfg.display.ui_zoom_pct,
-                    self.cfg.display.text_scale_pct,
+                    self.cfg.display.text_scale_pct, crate::i18n::is_en(),
                 );
                 let hit = *c == Some(cur);
                 *c = Some(cur);
@@ -66,6 +66,7 @@ impl App for KeyVaultApp {
             },
         );
         if theme_needs_apply {
+            ui.set_title(platform::app_display_name());
             let light = build_theme_ext(false, self.set_accent, self.set_compact, false);
             let dark = build_theme_ext(true, self.set_accent, self.set_compact, self.cfg.display.amoled);
             ui.set_themes(light, dark);
@@ -204,14 +205,13 @@ impl App for KeyVaultApp {
             if let Some(icon) = platform::tray_icon()
                 && let Ok(tray) = Tray::new(platform::APP_ID, &icon) {
                     tray.wake_with(app.waker());
-                    tray.set_tooltip(if self.locked { "KeyVault · 已锁定" } else { "KeyVault" });
-                    tray.set_menu(&platform::build_tray_menu(self.locked, self.set_close_tray));
                     self.tray = Some(tray);
+                    self.refresh_tray();
                 }
         }
         if !self.notify_tried {
             self.notify_tried = true;
-            self.notifications = Notifications::new(platform::APP_NAME, app.waker()).ok();
+            self.notifications = Notifications::new(platform::app_display_name(), app.waker()).ok();
         }
         if self.shortcuts.is_none()
             && let Ok(shortcuts) = GlobalShortcuts::new(platform::APP_ID) {

@@ -274,9 +274,12 @@ pub struct AppConfig {
     /// 开机自启（Wave 10）。
     #[serde(default)]
     pub launch_at_login: bool,
-    /// 开机自启后静默驻留托盘（`--background`，不弹主窗释放渲染内存）。
-    #[serde(default = "default_true")]
+    /// 启动时静默驻留托盘（`--background`；手动启动与开机自启均生效，默认关闭）。
+    #[serde(default)]
     pub launch_minimized: bool,
+    /// Linux / Windows 是否自动在桌面创建快捷方式（macOS 不展示此开关）。
+    #[serde(default)]
+    pub desktop_shortcut: bool,
     /// 附件上传大小上限（MiB；Wave 10 防 OOM）。
     #[serde(default = "default_attachment_max_mb")]
     pub attachment_max_mb: u32,
@@ -472,7 +475,8 @@ impl Default for AppConfig {
             allow_screenshots: false,
             lock_after_reboot: false,
             launch_at_login: false,
-            launch_minimized: true,
+            launch_minimized: false,
+            desktop_shortcut: false,
             attachment_max_mb: default_attachment_max_mb(),
             language: default_language(),
             auto_type_hotkey: default_auto_type_hotkey(),
@@ -556,7 +560,19 @@ fn backup_corrupt_file(path: &Path) {
         Some(dir) => dir.join(bak_name),
         None => PathBuf::from(bak_name),
     };
-    let _ = fs::copy(path, bak_path);
+    let _ = fs::copy(path, &bak_path);
+    #[cfg(unix)]
+    tighten_private_perms(&bak_path);
+}
+
+#[cfg(unix)]
+fn tighten_private_perms(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path)
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// 加载配置：文件不存在 / 不可读 / TOML 解析失败一律回退默认值
@@ -565,6 +581,8 @@ fn backup_corrupt_file(path: &Path) {
 /// 区分 `NotFound`（正常首启，[`last_load_corrupt`] 为 `false`）与读取/解析错误
 /// （尽力备份为 `.bak`，[`last_load_corrupt`] 置为 `true`）。
 pub fn load(path: &Path) -> AppConfig {
+    #[cfg(unix)]
+    tighten_private_perms(path);
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -608,7 +626,24 @@ pub fn save(cfg: &AppConfig, path: &Path) -> Result<(), CoreError> {
         None => PathBuf::from(tmp_name),
     };
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            f
+        };
+        #[cfg(not(unix))]
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
