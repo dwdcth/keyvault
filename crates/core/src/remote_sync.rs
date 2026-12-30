@@ -23,6 +23,8 @@ use crate::model::{
 
 #[path = "remote_sync_s3.rs"]
 pub(crate) mod s3;
+#[path = "remote_sync_respack.rs"]
+pub mod respack_sync;
 
 const HTTP_TIMEOUT_SECS: u64 = 20;
 
@@ -38,6 +40,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 struct CanonicalItemContent<'a> {
     name: &'a str, username: &'a str, password: &'a str, urls: &'a [String],
     totp: &'a Option<TotpConfig>, notes: &'a str, tags: &'a [String], fields: &'a [CustomField],
+    attachments: &'a [crate::model::AttachmentMeta], custom_icon: &'a Option<String>,
     kind: &'a ItemKind, folder_id: &'a Option<String>, favorite: bool, deleted: bool,
 }
 
@@ -46,8 +49,8 @@ pub fn item_content_hash(item: &VaultItem) -> String {
     let payload = CanonicalItemContent {
         name: &item.name, username: &item.username, password: item.password.as_str(),
         urls: &item.urls, totp: &item.totp, notes: &item.notes, tags: &item.tags,
-        fields: &item.fields, kind: &item.kind, folder_id: &item.folder_id,
-        favorite: item.favorite, deleted: item.deleted,
+        fields: &item.fields, attachments: &item.attachments, custom_icon: &item.custom_icon,
+        kind: &item.kind, folder_id: &item.folder_id, favorite: item.favorite, deleted: item.deleted,
     };
     serde_json::to_vec(&payload)
         .map(|raw| sha256_hex(Zeroizing::new(raw).as_slice()))
@@ -75,6 +78,7 @@ pub struct RemoteSyncReport {
     pub direction: SyncDirection, pub added: usize, pub updated: usize, pub deleted: usize,
     pub conflicts: Vec<ConflictPair>, pub merged_vault: Option<Vault>, pub uploaded: bool,
     pub updated_config: RemoteSyncConfig,
+    pub respack: respack_sync::ResPackSyncReport,
 }
 
 // ===== HTTP / 文件 / 临时密文辅助 =====
@@ -474,11 +478,11 @@ fn overwrite_item_fields(local: &mut VaultItem, remote: &VaultItem) {
     local.password = remote.password.clone(); local.urls = remote.urls.clone();
     local.totp = remote.totp.clone(); local.notes = remote.notes.clone();
     local.tags = remote.tags.clone(); local.fields = remote.fields.clone();
-    local.attachments = remote.attachments.clone(); local.kind = remote.kind.clone();
-    local.folder_id = remote.folder_id.clone(); local.favorite = remote.favorite;
-    local.deleted = remote.deleted; local.deleted_at = remote.deleted_at;
-    local.expires_at = remote.expires_at; local.password_changed_at = remote.password_changed_at;
-    local.updated_at = remote.updated_at;
+    local.attachments = remote.attachments.clone(); local.custom_icon = remote.custom_icon.clone();
+    local.kind = remote.kind.clone(); local.folder_id = remote.folder_id.clone();
+    local.favorite = remote.favorite; local.deleted = remote.deleted;
+    local.deleted_at = remote.deleted_at; local.expires_at = remote.expires_at;
+    local.password_changed_at = remote.password_changed_at; local.updated_at = remote.updated_at;
 }
 
 /// 以 `base_hashes` 为基线执行 3-way 条目级合并（零静默覆盖，保留 `account_prefs`/`remote_sync`）。
@@ -570,7 +574,8 @@ fn merge_vaults_inner(local: &mut Vault, remote: &Vault, base_hashes: &BTreeMap<
     let prev_pks = local.passkeys.len();
     local.passkeys.retain(|p| !local.sync_state.deleted_passkey_ids.contains(&p.id));
     extras_changed |= local.passkeys.len() != prev_pks;
-    if local.resource_key.is_none() && remote.resource_key.is_some() {
+    // 两台设备各自初始化过不同 resource_key 时统一收敛采纳远端密钥，交由 respack_sync 解密合并重写。
+    if remote.resource_key.is_some() && local.resource_key != remote.resource_key {
         local.resource_key = remote.resource_key.clone();
         extras_changed = true;
     }
@@ -676,8 +681,9 @@ fn finish_cfg(
 fn make_report(
     direction: SyncDirection, counts: (usize, usize, usize), conflicts: Vec<ConflictPair>,
     merged_vault: Option<Vault>, uploaded: bool, updated_config: RemoteSyncConfig,
+    respack: respack_sync::ResPackSyncReport,
 ) -> RemoteSyncReport {
-    RemoteSyncReport { direction, added: counts.0, updated: counts.1, deleted: counts.2, conflicts, merged_vault, uploaded, updated_config }
+    RemoteSyncReport { direction, added: counts.0, updated: counts.1, deleted: counts.2, conflicts, merged_vault, uploaded, updated_config, respack }
 }
 
 fn unlock_remote(bytes: &[u8], master_password: &str) -> Result<Vault, CoreError> {
@@ -687,8 +693,25 @@ fn unlock_remote(bytes: &[u8], master_password: &str) -> Result<Vault, CoreError
     })
 }
 
-/// 执行一次完整的远端加密同步（拉取 → 比对/3-way 合并 → 按需回传）。
+/// 执行一次完整的远端加密同步（不含活跃 `.kvres` 句柄；保留兼容入口）。
 pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyncConfig) -> Result<RemoteSyncReport, CoreError> {
+    run_remote_sync_with_respack(vault_path, master_password, cfg, None)
+}
+
+/// 执行一次完整的远端加密同步（`.kvlt` 主库 + 旁侧 `.kvres` 加密资源库）。
+pub fn run_remote_sync_with_respack(
+    vault_path: &Path,
+    master_password: &str,
+    cfg: &RemoteSyncConfig,
+    active_pack: Option<&crate::respack::ResPack>,
+) -> Result<RemoteSyncReport, CoreError> {
+    let done = |dir, counts, conflicts, merged, uploaded, mut upd_cfg, fv: &Vault, lk, rk, fk, keep| {
+        let allow_fast_path = dir == SyncDirection::UpToDate;
+        let rp = respack_sync::sync_respack(cfg, &mut upd_cfg, respack_sync::ResPackSyncCtx {
+            vault_path, final_vault: fv, local_key: lk, remote_key: rk, final_key: fk, keep_unreferenced: keep, allow_fast_path, active_pack,
+        });
+        Ok(make_report(dir, counts, conflicts, merged, uploaded, upd_cfg, rp))
+    };
     let transport = Transport::from_config(cfg)?;
     let local_bytes = fs::read(vault_path)?;
     let local_sha = sha256_hex(&local_bytes);
@@ -696,35 +719,36 @@ pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyn
     let mut updated_config = cfg.clone();
 
     let Some((remote_bytes, remote_etag)) = transport.get(cfg)? else {
-        let (_, local_vault) = open_and_unlock_bytes(&local_bytes, master_password)?;
+        let (_, lv) = open_and_unlock_bytes(&local_bytes, master_password)?;
         let new_etag = transport.put(cfg, &local_bytes, None)?;
-        finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&local_vault));
-        return Ok(make_report(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config));
+        finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&lv));
+        let lk = lv.resource_key_bytes();
+        return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &lv, lk, None, lk, false);
     };
 
     let remote_sha = sha256_hex(&remote_bytes);
     if local_sha == remote_sha {
-        let base = if updated_config.base_item_hashes.is_empty() {
-            snapshot_item_hashes(&open_and_unlock_bytes(&local_bytes, master_password)?.1)
-        } else {
-            updated_config.base_item_hashes.clone()
-        };
-        let etag = remote_etag.or_else(|| updated_config.last_etag.clone());
-        finish_cfg(&mut updated_config, etag, remote_sha, local_sha, now, base);
-        return Ok(make_report(SyncDirection::UpToDate, (0, 0, 0), Vec::new(), None, false, updated_config));
+        let (_, lv) = open_and_unlock_bytes(&local_bytes, master_password)?;
+        let base = if updated_config.base_item_hashes.is_empty() { snapshot_item_hashes(&lv) } else { updated_config.base_item_hashes.clone() };
+        let keep_etag = remote_etag.or_else(|| updated_config.last_etag.clone());
+        finish_cfg(&mut updated_config, keep_etag, remote_sha, local_sha, now, base);
+        let lk = lv.resource_key_bytes();
+        return done(SyncDirection::UpToDate, (0, 0, 0), Vec::new(), None, false, updated_config, &lv, lk, lk, lk, false);
     }
 
     let local_changed = cfg.last_local_sha256.as_deref() != Some(local_sha.as_str());
     let remote_changed = cfg.last_remote_sha256.as_deref() != Some(remote_sha.as_str());
     let (local_file, mut local_vault) = open_and_unlock_bytes(&local_bytes, master_password)?;
+    let local_key = local_vault.resource_key_bytes();
 
     if local_changed && !remote_changed {
         let new_etag = transport.put(cfg, &local_bytes, remote_etag.as_deref().or(cfg.last_etag.as_deref()))?;
         finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&local_vault));
-        return Ok(make_report(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config));
+        return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &local_vault, local_key, local_key, local_key, false);
     }
 
     let mut remote_vault = unlock_remote(&remote_bytes, master_password)?;
+    let remote_key = remote_vault.resource_key_bytes();
     if !local_changed && remote_changed {
         let counts = count_item_diff(&local_vault, &remote_vault);
         remote_vault.sync_state.account_prefs = local_vault.sync_state.account_prefs;
@@ -732,16 +756,19 @@ pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyn
         if remote_vault.resource_key.is_none() && local_vault.resource_key.is_some() {
             remote_vault.resource_key = local_vault.resource_key.clone();
         }
+        let fk = remote_vault.resource_key_bytes();
         finish_cfg(&mut updated_config, remote_etag, remote_sha.clone(), remote_sha, now, snapshot_item_hashes(&remote_vault));
-        return Ok(make_report(SyncDirection::Downloaded, counts, Vec::new(), Some(remote_vault), false, updated_config));
+        let rv_ref = remote_vault.clone();
+        return done(SyncDirection::Downloaded, counts, Vec::new(), Some(remote_vault), false, updated_config, &rv_ref, local_key, remote_key, fk, false);
     }
 
     let (outcome, extras_changed) = merge_vaults_inner(&mut local_vault, &remote_vault, &cfg.base_item_hashes);
     let counts = (outcome.added, outcome.updated, outcome.deleted);
+    let fk = local_vault.resource_key_bytes();
     if !outcome.conflicts.is_empty() {
-        let etag = remote_etag.or_else(|| updated_config.last_etag.clone());
-        updated_config.last_etag = etag;
-        return Ok(make_report(SyncDirection::Conflict, counts, outcome.conflicts, Some(local_vault), false, updated_config));
+        updated_config.last_etag = remote_etag.or_else(|| updated_config.last_etag.clone());
+        let lv_ref = local_vault.clone();
+        return done(SyncDirection::Conflict, counts, outcome.conflicts, Some(local_vault), false, updated_config, &lv_ref, local_key, remote_key, fk, true);
     }
 
     let remote_contributed = outcome.added > 0 || outcome.updated > 0 || outcome.deleted > 0 || extras_changed;
@@ -750,7 +777,8 @@ pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyn
         let new_local_sha = if remote_contributed { remote_sha.clone() } else { local_sha };
         finish_cfg(&mut updated_config, remote_etag, remote_sha, new_local_sha, now, base_snapshot);
         let dir = if remote_contributed { SyncDirection::Downloaded } else { SyncDirection::UpToDate };
-        return Ok(make_report(dir, counts, Vec::new(), remote_contributed.then_some(local_vault), false, updated_config));
+        let lv_ref = local_vault.clone();
+        return done(dir, counts, Vec::new(), remote_contributed.then_some(local_vault), false, updated_config, &lv_ref, local_key, remote_key, fk, false);
     }
 
     let merged_bytes = encrypt_vault_like(&local_file, &local_vault, master_password)?;
@@ -758,7 +786,8 @@ pub fn run_remote_sync(vault_path: &Path, master_password: &str, cfg: &RemoteSyn
     let new_etag = transport.put(cfg, &merged_bytes, remote_etag.as_deref().or(cfg.last_etag.as_deref()))?;
     finish_cfg(&mut updated_config, new_etag, merged_sha.clone(), merged_sha, now, base_snapshot);
     let dir = if remote_contributed { SyncDirection::Merged } else { SyncDirection::Uploaded };
-    Ok(make_report(dir, counts, Vec::new(), remote_contributed.then_some(local_vault), true, updated_config))
+    let lv_ref = local_vault.clone();
+    done(dir, counts, Vec::new(), remote_contributed.then_some(local_vault), true, updated_config, &lv_ref, local_key, remote_key, fk, false)
 }
 
 #[cfg(test)]

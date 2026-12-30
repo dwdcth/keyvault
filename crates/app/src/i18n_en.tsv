@@ -1828,3 +1828,5 @@ Wayland 授权失败	Wayland authorization failed
 解锁主窗	Unlock window
 立即锁定	Lock now
 关闭时驻留托盘	Keep in tray on close
+同步资源库	Sync resource pack
+同步加密资源库（.kvres：附件与图标）	Sync encrypted resource pack (.kvres: attachments & icons)

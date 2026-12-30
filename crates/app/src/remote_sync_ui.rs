@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use cpui::{FileDialog, IconName, Style, Tone, Ui};
 use keyvault_core::model::{RemoteSyncConfig, RemoteSyncKind, SecretString};
-use keyvault_core::remote_sync::{RemoteSyncReport, SyncDirection, run_remote_sync, test_connection};
+use keyvault_core::remote_sync::respack_sync::ResPackSyncState;
+use keyvault_core::remote_sync::{
+    RemoteSyncReport, SyncDirection, run_remote_sync_with_respack, test_connection,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::app::{KeyVaultApp, ToastTone};
@@ -105,7 +108,7 @@ fn key_to_kind(key: &str) -> RemoteSyncKind {
 struct Draft {
     loaded: bool, epoch: u64, lock_gen: u64,
     kind_val: String, endpoint: String, region: String, username: String,
-    password: Zeroizing<String>, auto_sync: bool, interval_mins: String,
+    password: Zeroizing<String>, auto_sync: bool, sync_resources: bool, interval_mins: String,
 }
 
 impl std::fmt::Debug for Draft {
@@ -123,7 +126,7 @@ impl Default for Draft {
             loaded: false, epoch: 0, lock_gen: 0,
             kind_val: "disabled".to_owned(), endpoint: String::new(),
             region: String::new(), username: String::new(),
-            password: Zeroizing::new(String::new()), auto_sync: false, interval_mins: "15".to_owned(),
+            password: Zeroizing::new(String::new()), auto_sync: false, sync_resources: true, interval_mins: "15".to_owned(),
         }
     }
 }
@@ -136,7 +139,7 @@ impl Draft {
             kind_val: kind_to_key(c.kind).to_owned(), endpoint: c.endpoint.clone(),
             region: c.region.clone(), username: c.username.clone(),
             password: Zeroizing::new(c.password.as_ref().map(|s| s.as_str().to_owned()).unwrap_or_default()),
-            auto_sync: c.auto_sync, interval_mins: c.interval_mins.to_string(),
+            auto_sync: c.auto_sync, sync_resources: c.sync_resources, interval_mins: c.interval_mins.to_string(),
         }
     }
 
@@ -151,16 +154,23 @@ impl Draft {
         let same = existing.filter(|e| {
             e.kind == kind && e.endpoint.trim() == endpoint && e.region.trim() == region && e.username.trim() == username
         });
-        let (last_etag, last_remote_sha256, last_local_sha256, last_sync_at, base_item_hashes) =
+        let (last_etag, last_remote_sha256, last_local_sha256, last_sync_at, last_respack_etag, last_remote_respack_sha256, last_local_respack_sha256, base_item_hashes) =
             match same {
-                Some(e) => (e.last_etag.clone(), e.last_remote_sha256.clone(), e.last_local_sha256.clone(), e.last_sync_at, e.base_item_hashes.clone()),
-                None => (None, None, None, None, BTreeMap::new()),
+                Some(e) => (
+                    e.last_etag.clone(), e.last_remote_sha256.clone(), e.last_local_sha256.clone(), e.last_sync_at,
+                    e.last_respack_etag.clone(), e.last_remote_respack_sha256.clone(), e.last_local_respack_sha256.clone(),
+                    e.base_item_hashes.clone(),
+                ),
+                None => (None, None, None, None, None, None, None, BTreeMap::new()),
             };
         RemoteSyncConfig {
             kind, endpoint, username, password, region,
             auto_sync: kind != RemoteSyncKind::Disabled && self.auto_sync,
             interval_mins: self.interval_mins.parse::<u32>().unwrap_or(15),
-            last_etag, last_remote_sha256, last_local_sha256, last_sync_at, base_item_hashes,
+            last_etag, last_remote_sha256, last_local_sha256, last_sync_at,
+            sync_resources: self.sync_resources,
+            last_respack_etag, last_remote_respack_sha256, last_local_respack_sha256,
+            base_item_hashes,
         }
     }
 }
@@ -231,8 +241,12 @@ fn start_sync(app: &mut KeyVaultApp, cfg: RemoteSyncConfig, is_auto: bool) {
     let Some(bus) = app.bus.clone() else { return };
     if BUSY.swap(true, Ordering::AcqRel) { return; }
     let (generation, epoch, vault_path) = (LOCK_GEN.load(Ordering::Acquire), app.lock_epoch, app.vault_path.clone());
+    let active_pack = crate::respack_store::for_vault(&vault_path);
     bus.spawn(move |bus| {
-        let result = Box::new(run_remote_sync(&vault_path, pw.as_str(), &cfg).map_err(|e| e.to_string()));
+        let result = Box::new(
+            run_remote_sync_with_respack(&vault_path, pw.as_str(), &cfg, active_pack.as_deref())
+                .map_err(|e| e.to_string()),
+        );
         push_outcome(generation, &bus, Outcome::Sync { generation, epoch, is_auto, result });
     });
 }
@@ -246,6 +260,9 @@ fn merge_baseline(current: Option<RemoteSyncConfig>, updated: RemoteSyncConfig, 
     cur.last_remote_sha256 = updated.last_remote_sha256;
     cur.last_local_sha256 = updated.last_local_sha256;
     cur.last_sync_at = updated.last_sync_at;
+    cur.last_respack_etag = updated.last_respack_etag;
+    cur.last_remote_respack_sha256 = updated.last_remote_respack_sha256;
+    cur.last_local_respack_sha256 = updated.last_local_respack_sha256;
     cur.base_item_hashes = updated.base_item_hashes;
     cur
 }
@@ -297,19 +314,40 @@ pub fn drain(app: &mut KeyVaultApp) {
 fn apply_sync_report(app: &mut KeyVaultApp, report: RemoteSyncReport, is_auto: bool) {
     let kind_label = report.updated_config.kind.label();
     let submitted_key = (report.updated_config.kind, report.updated_config.endpoint.clone(), report.updated_config.region.clone(), report.updated_config.username.clone());
-    let need_save = report.merged_vault.is_some() || !report.conflicts.is_empty() || report.uploaded || report.direction != SyncDirection::UpToDate;
+    let respack_changed = matches!(
+        report.respack.state,
+        ResPackSyncState::Uploaded | ResPackSyncState::Downloaded | ResPackSyncState::Merged
+    );
+    let need_save = report.merged_vault.is_some()
+        || !report.conflicts.is_empty()
+        || report.uploaded
+        || report.direction != SyncDirection::UpToDate
+        || respack_changed;
     let cur_cfg = app.vault.as_ref().and_then(|v| v.sync_state.remote_sync.clone());
     if let Some(merged) = report.merged_vault { app.vault = Some(merged); }
     if let Some(vault) = app.vault.as_mut() {
         vault.sync_state.remote_sync = Some(merge_baseline(cur_cfg, report.updated_config.clone(), &submitted_key));
     }
-    let summary = match report.direction {
+    if matches!(report.respack.state, ResPackSyncState::Downloaded | ResPackSyncState::Merged) {
+        if let Some(key) = report.respack.final_resource_key {
+            crate::respack_store::reload_for_vault(&app.vault_path, app.lock_epoch, key);
+        }
+        crate::favicons::bump_epoch();
+        crate::brand_icons::clear_on_lock();
+    }
+    let mut summary = match report.direction {
         SyncDirection::UpToDate => "远端已是最新".to_owned(),
         SyncDirection::Uploaded => "已上传本地更新".to_owned(),
         SyncDirection::Downloaded => format!("已拉取远端更新（新增 {} / 更新 {} / 删除 {}）", report.added, report.updated, report.deleted),
         SyncDirection::Merged => format!("已双向合并（新增 {} / 更新 {} / 删除 {}）", report.added, report.updated, report.deleted),
         SyncDirection::Conflict => format!("检测到 {} 条冲突待处理", report.conflicts.len()),
     };
+    match report.respack.state {
+        ResPackSyncState::Uploaded => summary.push_str(" · 资源库已上传"),
+        ResPackSyncState::Downloaded => summary.push_str(" · 资源库已拉取"),
+        ResPackSyncState::Merged => summary.push_str(" · 资源库已合并"),
+        ResPackSyncState::Skipped | ResPackSyncState::UpToDate => {}
+    }
     let synced_at = report.updated_config.last_sync_at.or_else(|| Some(Utc::now()));
     {
         let mut guard = lock_tracker();
@@ -317,14 +355,17 @@ fn apply_sync_report(app: &mut KeyVaultApp, report: RemoteSyncReport, is_auto: b
         t.epoch = app.lock_epoch;
         t.last_attempt = Some(Instant::now());
         t.consecutive_failures = 0;
-        t.last_status = Some((report.conflicts.is_empty(), summary.clone()));
+        t.last_status = Some((report.conflicts.is_empty() && report.respack.warning.is_none(), summary.clone()));
         t.last_sync_at = synced_at;
+    }
+    if let Some(warn) = report.respack.warning {
+        app.push_toast(ToastTone::Warning, "资源库 (.kvres) 同步未完成", warn);
     }
     if !report.conflicts.is_empty() {
         let n = report.conflicts.len();
         app.sync_conflicts.push_tagged(kind_label, report.conflicts);
         app.push_toast(ToastTone::Warning, "检测到同步冲突", format!("{n} 条 {kind_label} 冲突待处理，请在弹窗中逐条决策"));
-    } else if !(is_auto && report.direction == SyncDirection::UpToDate) {
+    } else if !(is_auto && report.direction == SyncDirection::UpToDate && !respack_changed) {
         app.toast_ok(format!("{kind_label} 同步完成"), summary);
     }
     if need_save {
@@ -358,7 +399,7 @@ pub fn render_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let card = card_style(&t);
     ui.container(card).children(|ui| {
         ui.heading("远端同步（WebDAV / S3 / 同步文件夹）");
-        ui.text("端到端加密同步 .kvlt 文件，支持 3-way 冲突检测与双向自动同步。").text_sm().muted();
+        ui.text("端到端加密同步 .kvlt 主库与 .kvres 资源库（附件与图标），支持 3-way 冲突检测与双向自动同步。").text_sm().muted();
         form_row(ui, "同步方式", |ui| { ui.select(&mut draft.kind_val, &modes).w_fill(); });
 
         let kind = key_to_kind(&draft.kind_val);
@@ -383,6 +424,9 @@ pub fn render_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         }
         if kind != RemoteSyncKind::Disabled {
+            form_row(ui, crate::i18n::tr("同步资源库"), |ui| {
+                let _ = ui.switch(&mut draft.sync_resources, crate::i18n::tr("同步加密资源库（.kvres：附件与图标）"));
+            });
             form_row(ui, "自动同步", |ui| { let _ = ui.switch(&mut draft.auto_sync, "自动双向同步（解锁时及定时检查）"); });
             if draft.auto_sync {
                 form_row(ui, "检查间隔", |ui| { ui.select(&mut draft.interval_mins, &intervals).w(180); });
@@ -433,4 +477,40 @@ fn form_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
         ui.container(Style::row().w(LABEL_W).items_center()).children(|ui| { ui.text(label).text_sm().muted(); });
         ui.column().w_fill().children(|ui| control(ui));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_remote_sync_card_png() {
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Settings, true);
+        if let Some(v) = app.vault.as_mut() {
+            v.sync_state.remote_sync = Some(RemoteSyncConfig {
+                kind: RemoteSyncKind::WebDav,
+                endpoint: "https://dav.jianguoyun.com/dav/KeyVault/vault.kvlt".into(),
+                username: "user@example.com".into(),
+                sync_resources: true,
+                auto_sync: true,
+                ..Default::default()
+            });
+        }
+        struct CardApp(KeyVaultApp);
+        impl cpui::App for CardApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w_fill().h_fill().p(24).children(|ui| render_card(&mut self.0, ui));
+            }
+        }
+        let out = std::env::temp_dir().join("keyvault_respack_sync_png");
+        let _ = std::fs::create_dir_all(&out);
+        let file = out.join("remote_sync_card_dark.png");
+        let mut target = cpui::Offscreen::new(980.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(crate::theme::build_theme(true, app.set_accent, app.set_compact));
+        let mut harness = CardApp(app);
+        let _ = ctx.frame(&mut target, &mut harness);
+        let _ = ctx.frame(&mut target, &mut harness);
+        crate::visual_tests::save_png(target.snapshot(), &file);
+        assert!(file.is_file());
+    }
 }

@@ -50,7 +50,7 @@
 - **本地解锁与安全防护**：PIN 解锁、系统生物识别（Touch ID / Windows Hello）、系统密钥环快捷解锁、休眠/锁屏自动锁定、详情明文自动重新遮蔽（默认 30s 可配置）、剪贴板自动清空与保活、防截图（平台能力范围内）、冷启动 `.kvbak`/JSON 备份恢复、500 条脱敏日志缓冲与导出。
 
 ### 多后端同步与互操作
-- **自有远端 `.kvlt` 同步**：WebDAV（RFC 4918）、S3（AWS SigV4）与本地/云盘同步文件夹三后端均支持条目级 3-way 合并与冲突解决弹窗；**Folder 后端已内置 CAS 防并发覆盖**（首次原子独占创建 + 写入前后双重 SHA-256 校验），WebDAV/S3 使用 `If-Match` / `412`。
+- **自有远端 `.kvlt` + `.kvres` 同步**：WebDAV（RFC 4918）、S3（AWS SigV4）与本地/云盘同步文件夹三后端均支持主库条目级 3-way 合并与冲突解决弹窗，并同步旁侧单文件加密资源库 `.kvres`（附件与图标：ETag 0 字节 `HEAD` 快路径、条目级无损合并、跨设备 `resource_key` 自动收敛与孤儿密文清理）；**Folder 后端已内置 CAS 防并发覆盖**（首次原子独占创建 + 写入前后双重 SHA-256 校验），WebDAV/S3 使用 `If-Match` / `412`。
 - **Bitwarden / Vaultwarden（可选云后端）**：`prelogin` KDF 探测、2FA（4 种 provider）、`refresh_token` 自动续期与 401 重试、双向同步与冲突裁决、软删除/恢复/硬删、文件夹增删改、ES256 Passkey 写回、Sends（Text/File v2 与 Azure Blob SAS 直传）。
 - **KeePass `.kdbx4` 双向同步**：支持密钥文件与仅密钥文件认证、历史密码/附件/自定义图标/Auto-Type 规则导入导出、锚点三方合并（`KdbxConflict`）以及 WebDAV/S3 远端同步。
 - **多源导入与迁移**：1Password 8 `.1pux`（ZIP 含附件直写 `.kvres`，含 Zip Slip 与三级炸弹上限防护）、1Password（`.1pif` / CSV）、Bitwarden JSON、Chrome / Firefox CSV、Pass GPG 目录、CSV / JSON / `.kdbx` 与 `.kvbak` 加密备份。

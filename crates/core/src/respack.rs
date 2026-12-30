@@ -127,13 +127,13 @@ struct ResPackInner {
     index_offset: u64,
     dead_bytes: u64,
     entries: BTreeMap<String, IndexEntry>,
+    data_key: Zeroizing<[u8; crypto::KEY_LEN]>,
+    index_key: Zeroizing<[u8; crypto::KEY_LEN]>,
 }
 
 /// 线程安全的单文件加密资源库句柄（Drop 时自动擦除派生子密钥）。
 pub struct ResPack {
     path: PathBuf,
-    data_key: Zeroizing<[u8; crypto::KEY_LEN]>,
-    index_key: Zeroizing<[u8; crypto::KEY_LEN]>,
     inner: Mutex<ResPackInner>,
 }
 
@@ -323,6 +323,8 @@ impl ResPack {
             index_offset: HEADER_LEN,
             dead_bytes: 0,
             entries: BTreeMap::new(),
+            data_key,
+            index_key,
         };
         if path.exists() {
             let mut file = File::open(path)?;
@@ -333,31 +335,27 @@ impl ResPack {
             let mut hbuf = [0u8; HEADER_LEN as usize];
             file.read_exact(&mut hbuf)?;
             validate_header(&hbuf)?;
-            match read_index_at(&mut file, file_len, &index_key) {
+            match read_index_at(&mut file, file_len, &inner.index_key) {
                 Ok((footer, doc)) => {
-                    inner = ResPackInner {
-                        exists: true,
-                        file_len,
-                        index_offset: footer.index_offset,
-                        dead_bytes: footer.dead_bytes,
-                        entries: doc.entries,
-                    };
+                    inner.exists = true;
+                    inner.file_len = file_len;
+                    inner.index_offset = footer.index_offset;
+                    inner.dead_bytes = footer.dead_bytes;
+                    inner.entries = doc.entries;
                 }
                 Err(eof_err) => {
                     if let Some((valid_end, footer, doc)) =
-                        scan_recovery_footer(&mut file, file_len, &index_key)
+                        scan_recovery_footer(&mut file, file_len, &inner.index_key)
                     {
                         drop(file);
                         let rw = OpenOptions::new().read(true).write(true).open(path)?;
                         rw.set_len(valid_end)?;
                         rw.sync_all()?;
-                        inner = ResPackInner {
-                            exists: true,
-                            file_len: valid_end,
-                            index_offset: footer.index_offset,
-                            dead_bytes: footer.dead_bytes,
-                            entries: doc.entries,
-                        };
+                        inner.exists = true;
+                        inner.file_len = valid_end;
+                        inner.index_offset = footer.index_offset;
+                        inner.dead_bytes = footer.dead_bytes;
+                        inner.entries = doc.entries;
                     } else {
                         return Err(eof_err);
                     }
@@ -366,8 +364,6 @@ impl ResPack {
         }
         Ok(Self {
             path: path.to_path_buf(),
-            data_key,
-            index_key,
             inner: Mutex::new(inner),
         })
     }
@@ -424,21 +420,58 @@ impl ResPack {
         st
     }
 
-    /// 读取并解密指定虚拟路径的明文（O(1) seek+read）。
+    /// 列举全部存活条目的 `(vpath, updated_at)` 元数据快照。
+    pub fn list_entries_meta(&self) -> Vec<(String, i64)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .map(|(k, e)| (k.clone(), e.updated_at))
+            .collect()
+    }
+
+    /// 在锁内读取当前 `.kvres` 完整字节（不存在返回 `Ok(None)`，与并发写/压缩一致）。
+    pub fn read_file_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.exists {
+            return Ok(None);
+        }
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CoreError::Io(e)),
+        }
+    }
+
+    /// 校验并原子热切换 `staged_path` 至本资源库（支持跨设备 `resource_key` 收敛）。
+    pub fn swap_from_staged(&self, staged_path: &Path, key: [u8; 32]) -> Result<(), CoreError> {
+        let verified = Self::open_or_create(staged_path, key)?;
+        let staged_inner = verified.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.path.parent() && !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(staged_path, &self.path)?;
+        *inner = staged_inner;
+        Ok(())
+    }
+
+    /// 读取并解密指定虚拟路径的明文（锁内完成读盘并释放文件句柄，再锁外解密）。
     pub fn get(&self, vpath: &str) -> Result<Option<Vec<u8>>, CoreError> {
         validate_vpath(vpath)?;
-        let entry = {
+        let (entry, sealed, data_key) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = inner.entries.get(vpath) else {
+            let Some(e) = inner.entries.get(vpath).cloned() else {
                 return Ok(None);
             };
-            e.clone()
+            let mut file = File::open(&self.path)?;
+            file.seek(SeekFrom::Start(e.offset + 4))?;
+            let mut sealed = vec![0u8; e.sealed_len as usize];
+            file.read_exact(&mut sealed)?;
+            (e, sealed, inner.data_key.clone())
         };
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(entry.offset + 4))?;
-        let mut sealed = vec![0u8; entry.sealed_len as usize];
-        file.read_exact(&mut sealed)?;
-        let plain = crypto::open(&self.data_key, &sealed)?;
+        let plain = crypto::open(&data_key, &sealed)?;
         if plain.len() as u64 != entry.plain_len {
             return Err(CoreError::Format(format!("KVRES 条目长度不匹配：{vpath}")));
         }
@@ -480,15 +513,14 @@ impl ResPack {
         for &(vpath, _, _) in items {
             validate_vpath(vpath)?;
         }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut sealed_items = Vec::with_capacity(items.len());
         for &(vpath, data, ts) in items {
-            let sealed = crypto::seal(&self.data_key, data)?;
+            let sealed = crypto::seal(&inner.data_key, data)?;
             let sealed_len = u32::try_from(sealed.len())
                 .map_err(|_| CoreError::Format("KVRES 单条密文超过 4 GiB 上限".into()))?;
             sealed_items.push((vpath.to_owned(), sealed, sealed_len, data.len() as u64, ts));
         }
-
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !inner.exists {
             let tmp = unique_tmp_path(&self.path);
             let res = (|| -> Result<(u64, u64, BTreeMap<String, IndexEntry>), CoreError> {
@@ -510,7 +542,7 @@ impl ResPack {
                     );
                     cursor += 4 + u64::from(*sealed_len);
                 }
-                let new_len = write_index_and_footer(&mut file, cursor, 0, &entries, &self.index_key)?;
+                let new_len = write_index_and_footer(&mut file, cursor, 0, &entries, &inner.index_key)?;
                 file.sync_all()?;
                 drop(file);
                 fs::rename(&tmp, &self.path)?;
@@ -559,7 +591,7 @@ impl ResPack {
             }
             let new_dead = inner.dead_bytes.saturating_add(added_dead);
             let new_len =
-                write_index_and_footer(&mut file, cursor, new_dead, &next_entries, &self.index_key)?;
+                write_index_and_footer(&mut file, cursor, new_dead, &next_entries, &inner.index_key)?;
             file.sync_all()?;
             Ok((cursor, new_len))
         })();
@@ -648,7 +680,7 @@ impl ResPack {
         let res = (|| -> Result<u64, CoreError> {
             file.seek(SeekFrom::Start(prev_len))?;
             let new_len =
-                write_index_and_footer(&mut file, prev_len, new_dead, &inner.entries, &self.index_key)?;
+                write_index_and_footer(&mut file, prev_len, new_dead, &inner.entries, &inner.index_key)?;
             file.sync_all()?;
             Ok(new_len)
         })();
@@ -697,7 +729,7 @@ impl ResPack {
                 );
                 cursor += 4 + u64::from(entry.sealed_len);
             }
-            let new_len = write_index_and_footer(&mut dst, cursor, 0, &new_entries, &self.index_key)?;
+            let new_len = write_index_and_footer(&mut dst, cursor, 0, &new_entries, &inner.index_key)?;
             dst.sync_all()?;
             drop(dst);
             drop(src);

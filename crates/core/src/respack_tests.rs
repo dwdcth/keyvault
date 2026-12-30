@@ -224,3 +224,32 @@ fn migrate_legacy_resources_moves_valid_and_preserves_invalid() {
     assert!(!fav_dir.exists());
     assert!(icon_dir.join("broken.png").is_file(), "无效旧文件不得删除");
 }
+
+#[test]
+fn list_entries_meta_read_bytes_and_swap_from_staged_rekey() {
+    let dir = tempdir().unwrap();
+    let active_path = dir.path().join("vault.kvres");
+    let staged_path = dir.path().join("vault.staged.kvres");
+    let k1 = crypto::random_key();
+    let k2 = crypto::random_key();
+
+    let pack = ResPack::open_or_create(&active_path, k1).unwrap();
+    assert!(pack.read_file_bytes().unwrap().is_none());
+    pack.put_with_ts("/attachments/a1", b"old-att", 100).unwrap();
+    assert_eq!(pack.list_entries_meta(), vec![("/attachments/a1".to_owned(), 100)]);
+    assert_eq!(pack.read_file_bytes().unwrap().unwrap(), fs::read(&active_path).unwrap());
+
+    let staged = ResPack::open_or_create(&staged_path, k2).unwrap();
+    staged.put_with_ts("/attachments/a2", b"new-att", 200).unwrap();
+    drop(staged);
+
+    // 错误密钥不得破坏现有活跃文件。
+    assert!(pack.swap_from_staged(&staged_path, k1).is_err());
+    assert_eq!(pack.get("/attachments/a1").unwrap().as_deref(), Some(b"old-att".as_slice()));
+
+    pack.swap_from_staged(&staged_path, k2).unwrap();
+    assert!(!staged_path.exists());
+    assert_eq!(pack.get("/attachments/a1").unwrap(), None);
+    assert_eq!(pack.get("/attachments/a2").unwrap().as_deref(), Some(b"new-att".as_slice()));
+    assert_eq!(pack.list_entries_meta(), vec![("/attachments/a2".to_owned(), 200)]);
+}

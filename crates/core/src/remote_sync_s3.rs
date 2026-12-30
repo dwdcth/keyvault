@@ -186,7 +186,7 @@ pub(crate) fn sign_request(
     })
 }
 
-fn s3_status_error(action: &str, status: StatusCode) -> CoreError {
+pub(crate) fn s3_status_error(action: &str, status: StatusCode) -> CoreError {
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         CoreError::Other(format!("S3 认证或权限失败（HTTP {}），请检查 Access Key、Secret Key 与 Region", status.as_u16()))
     } else {
@@ -195,7 +195,7 @@ fn s3_status_error(action: &str, status: StatusCode) -> CoreError {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_signed(
+pub(crate) fn send_signed(
     client: &Client, method: Method, url: &Url, cfg: &RemoteSyncConfig, payload: &[u8],
     extra: &[(&str, &str)], action: &str, customize: impl FnOnce(RequestBuilder) -> RequestBuilder,
 ) -> Result<Response, CoreError> {

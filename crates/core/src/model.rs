@@ -503,9 +503,25 @@ pub struct RemoteSyncConfig {
     /// 上次同步成功时间。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_at: Option<DateTime<Utc>>,
+    /// 是否随远端主库一并同步旁侧加密资源库（`.kvres`：附件与图标；默认 `true`）。
+    #[serde(default = "default_sync_resources")]
+    pub sync_resources: bool,
+    /// 上次同步时的远端 `.kvres` ETag（用于 `If-Match` 与 `HEAD` 0 字节快路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_respack_etag: Option<String>,
+    /// 上次同步完成时的远端 `.kvres` 密文 SHA-256 hex。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remote_respack_sha256: Option<String>,
+    /// 上次同步完成时的本地 `.kvres` 密文 SHA-256 hex。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_local_respack_sha256: Option<String>,
     /// 上次共同基线中各条目 ID → 规范化内容 SHA-256 hex（3-way 冲突检测基线）。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub base_item_hashes: std::collections::BTreeMap<String, String>,
+}
+
+const fn default_sync_resources() -> bool {
+    true
 }
 
 impl Default for RemoteSyncConfig {
@@ -522,6 +538,10 @@ impl Default for RemoteSyncConfig {
             last_remote_sha256: None,
             last_local_sha256: None,
             last_sync_at: None,
+            sync_resources: true,
+            last_respack_etag: None,
+            last_remote_respack_sha256: None,
+            last_local_respack_sha256: None,
             base_item_hashes: std::collections::BTreeMap::new(),
         }
     }

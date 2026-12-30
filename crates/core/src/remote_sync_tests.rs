@@ -89,6 +89,8 @@ fn item_content_hash_sensitive_to_all_fields() {
         ("notes", Box::new(|i| i.notes = "changed".into())),
         ("tags", Box::new(|i| i.tags.push("personal".into()))),
         ("fields", Box::new(|i| i.fields.push(CustomField { label: "pin".into(), value: SecretString::new("1234"), hidden: true, kind: Default::default() }))),
+        ("attachments", Box::new(|i| i.attachments.push(crate::model::AttachmentMeta { id: "att-1".into(), name: "a.bin".into(), mime: "application/octet-stream".into(), size_bytes: 3 }))),
+        ("custom_icon", Box::new(|i| i.custom_icon = Some("deadbeef".into()))),
         ("kind", Box::new(|i| i.kind = ItemKind::Note)),
         ("folder_id", Box::new(|i| i.folder_id = None)),
         ("favorite", Box::new(|i| i.favorite = true)),
@@ -237,8 +239,7 @@ fn folder_sync_upload_download_and_divergent_conflict() {
 
 #[derive(Default)]
 struct MockState {
-    data: Option<Vec<u8>>,
-    etag_seq: u64,
+    objects: BTreeMap<String, (Vec<u8>, u64)>,
     parent_ready: bool,
     propfind_405: bool,
     omit_put_etag: bool,
@@ -325,14 +326,15 @@ fn write_http_resp(stream: &mut TcpStream, status: &str, etag: Option<&str>, bod
 fn handle_mock_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockState>>) {
     let Some((method, path, headers, body)) = read_http_request(stream) else { return; };
     let mut st = state.lock().unwrap();
-    st.requests.push((method.clone(), path, headers.clone()));
+    st.requests.push((method.clone(), path.clone(), headers.clone()));
     if st.force_401 { return write_http_resp(stream, "401 Unauthorized", None, b"denied"); }
-    let cur = (st.etag_seq > 0).then(|| format!("\"v{}\"", st.etag_seq));
+    let key = path.split('?').next().unwrap_or(&path).to_owned();
+    let cur = st.objects.get(&key).map(|(_, seq)| format!("\"v{seq}\""));
     match method.as_str() {
         "PROPFIND" if st.propfind_405 => write_http_resp(stream, "405 Method Not Allowed", None, b""),
-        "PROPFIND" | "HEAD" => write_http_resp(stream, if st.data.is_some() { "200 OK" } else { "404 Not Found" }, cur.as_deref(), b""),
+        "PROPFIND" | "HEAD" => write_http_resp(stream, if cur.is_some() { "200 OK" } else { "404 Not Found" }, cur.as_deref(), b""),
         "MKCOL" => { st.parent_ready = true; write_http_resp(stream, "201 Created", None, b""); }
-        "GET" => match st.data.clone() {
+        "GET" => match st.objects.get(&key).map(|(b, _)| b.clone()) {
             Some(bytes) => write_http_resp(stream, "200 OK", cur.as_deref(), &bytes),
             None => write_http_resp(stream, "404 Not Found", None, b""),
         },
@@ -341,9 +343,9 @@ fn handle_mock_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockState>>) {
             if let Some(exp) = headers.get("if-match") && cur.as_deref() != Some(exp.as_str()) {
                 return write_http_resp(stream, "412 Precondition Failed", cur.as_deref(), b"");
             }
-            st.etag_seq += 1;
-            let next = format!("\"v{}\"", st.etag_seq);
-            st.data = Some(body);
+            let next_seq = st.objects.get(&key).map_or(1, |(_, seq)| seq + 1);
+            let next = format!("\"v{next_seq}\"");
+            st.objects.insert(key, (body, next_seq));
             write_http_resp(stream, "201 Created", (!st.omit_put_etag).then_some(next.as_str()), b"");
         }
         _ => write_http_resp(stream, "405 Method Not Allowed", None, b""),
@@ -379,7 +381,7 @@ fn webdav_loopback_sync_put_get_and_412_precondition() {
     let url = validate_http_url(&cfg.endpoint, "WebDAV").unwrap();
     let (client, bytes) = (build_client().unwrap(), fs::read(&local_path).unwrap());
     assert_eq!(webdav_put(&client, &url, &cfg, &bytes, Some("\"v1\"")).unwrap().as_deref(), Some("\"v2\""));
-    server.state.lock().unwrap().etag_seq = 9;
+    server.state.lock().unwrap().objects.get_mut("/dav/nested/vault.kvlt").unwrap().1 = 9;
     let err = webdav_put(&client, &url, &cfg, &bytes, Some("\"v2\"")).unwrap_err();
     assert!(err.to_string().contains("412"), "实际错误: {err}");
 
@@ -440,7 +442,7 @@ fn s3_loopback_sync_headers_and_412_conflict() {
 
     let url = validate_http_url(&cfg.endpoint, "S3").unwrap();
     let (client, bytes) = (build_client().unwrap(), fs::read(&local_path).unwrap());
-    server.state.lock().unwrap().etag_seq = 5;
+    server.state.lock().unwrap().objects.get_mut("/bucket/vault.kvlt").unwrap().1 = 5;
     let err = s3::s3_put(&client, &url, &cfg, &bytes, Some("\"v1\"")).unwrap_err().to_string();
     assert!(err.contains("412") && !err.contains(sk), "实际错误: {err}");
     server.state.lock().unwrap().force_401 = true;
@@ -504,4 +506,138 @@ fn folder_put_cas_succeeds_with_matching_etag_and_run_remote_sync_tracks_sha() {
         .unwrap();
     assert_eq!(new_sha, sha256_hex(updated));
     assert_eq!(fs::read(&remote_path).unwrap(), updated);
+}
+
+#[test]
+fn webdav_and_s3_sync_respack_upload_head_fast_path_and_pull() {
+    for (kind, base_path) in [
+        (RemoteSyncKind::WebDav, "/dav/team/vault.kvlt"),
+        (RemoteSyncKind::S3, "/bucket/team/vault.kvlt"),
+    ] {
+        let server = MockServer::start(kind == RemoteSyncKind::S3);
+        let dev_a = tempfile::tempdir().unwrap();
+        let dev_b = tempfile::tempdir().unwrap();
+        let pw = "respack-sync-pw";
+        let vp_a = dev_a.path().join("vault.kvlt");
+        let vp_b = dev_b.path().join("vault.kvlt");
+
+        let mut vault = make_vault(vec![make_item("item-1", "Docs", "pw")]);
+        let (res_key, _) = vault.ensure_resource_key();
+        let pack_a = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_a), res_key).unwrap();
+        let att = crate::attachments::upload_pack(&pack_a, 1024 * 1024, "secret.txt", "text/plain", b"top-secret-att").unwrap();
+        let icon_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        pack_a.put(&format!("{}{icon_id}", crate::respack::NS_CUSTOM_ICONS), b"png-icon").unwrap();
+        vault.items[0].attachments.push(att.clone());
+        vault.items[0].custom_icon = Some(icon_id.to_owned());
+        store::create_with_options(&vp_a, pw, &vault, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+        let cfg = RemoteSyncConfig {
+            kind,
+            endpoint: server.url(base_path),
+            username: "ak-user".into(),
+            password: Some(SecretString::new("sk-pass")),
+            region: "auto".into(),
+            sync_resources: true,
+            ..Default::default()
+        };
+
+        // 1. 设备 A 首次上传主库与资源库。
+        let r1 = run_remote_sync_with_respack(&vp_a, pw, &cfg, Some(&pack_a)).unwrap();
+        assert_eq!(r1.direction, SyncDirection::Uploaded);
+        assert_eq!(r1.respack.state, respack_sync::ResPackSyncState::Uploaded);
+        let res_path = base_path.replace(".kvlt", ".kvres");
+        assert!(server.state.lock().unwrap().objects.contains_key(&res_path));
+
+        // 2. 设备 A 二次同步命中 HEAD + ETag 0 字节快路径，不发 .kvres GET。
+        server.state.lock().unwrap().requests.clear();
+        let r2 = run_remote_sync_with_respack(&vp_a, pw, &r1.updated_config, Some(&pack_a)).unwrap();
+        assert_eq!(r2.direction, SyncDirection::UpToDate);
+        assert_eq!(r2.respack.state, respack_sync::ResPackSyncState::UpToDate);
+        {
+            let reqs = server.state.lock().unwrap().requests.clone();
+            assert!(!reqs.iter().any(|(m, p, _)| m == "GET" && p.starts_with(&res_path)), "应命中 HEAD 快路径跳过 GET: {reqs:?}");
+            assert!(reqs.iter().any(|(m, p, _)| (m == "HEAD" || m == "PROPFIND") && p.starts_with(&res_path)));
+        }
+
+        // 3. 全新设备 B 拉取主库与资源库并成功解密附件与图标。
+        store::create_with_options(&vp_b, pw, &make_vault(vec![]), VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+        let r3 = run_remote_sync_with_respack(&vp_b, pw, &cfg, None).unwrap();
+        assert_eq!(r3.respack.state, respack_sync::ResPackSyncState::Downloaded);
+        let pulled_key = r3.respack.final_resource_key.expect("应返回资源密钥");
+        let pack_b = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_b), pulled_key).unwrap();
+        assert_eq!(
+            pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att.id)).unwrap().as_deref(),
+            Some(b"top-secret-att".as_slice())
+        );
+        assert_eq!(
+            pack_b.get(&format!("{}{icon_id}", crate::respack::NS_CUSTOM_ICONS)).unwrap().as_deref(),
+            Some(b"png-icon".as_slice())
+        );
+
+        // 4. sync_resources = false 时跳过 .kvres。
+        let mut no_res_cfg = r2.updated_config;
+        no_res_cfg.sync_resources = false;
+        let r4 = run_remote_sync_with_respack(&vp_a, pw, &no_res_cfg, Some(&pack_a)).unwrap();
+        assert_eq!(r4.respack.state, respack_sync::ResPackSyncState::Skipped);
+    }
+}
+
+#[test]
+fn folder_sync_merges_respacks_with_distinct_keys_and_prunes_purged_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote_dir = dir.path().join("sync");
+    let vp_a = dir.path().join("a.kvlt");
+    let vp_b = dir.path().join("b.kvlt");
+    let remote_vp = remote_dir.join("vault.kvlt");
+    let pw = "merge-res-pw";
+
+    let mut va = make_vault(vec![make_item("item-1", "Shared", "p0")]);
+    let (ka, _) = va.ensure_resource_key();
+    let pack_a = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_a), ka).unwrap();
+    let att_a = crate::attachments::upload_pack(&pack_a, 1024 * 1024, "a.txt", "text/plain", b"from-a").unwrap();
+    va.items[0].attachments.push(att_a.clone());
+    store::create_with_options(&vp_a, pw, &va, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+    let cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::Folder,
+        endpoint: remote_vp.to_string_lossy().into_owned(),
+        sync_resources: true,
+        ..Default::default()
+    };
+    let r_a1 = run_remote_sync_with_respack(&vp_a, pw, &cfg, Some(&pack_a)).unwrap();
+    assert_eq!(r_a1.respack.state, respack_sync::ResPackSyncState::Uploaded);
+
+    // 设备 B 独立生成不同的 resource_key 与新条目附件。
+    let mut vb = make_vault(vec![make_item("item-2", "OnlyB", "pb")]);
+    let (kb, _) = vb.ensure_resource_key();
+    assert_ne!(ka, kb);
+    let pack_b = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_b), kb).unwrap();
+    let att_b = crate::attachments::upload_pack(&pack_b, 1024 * 1024, "b.txt", "text/plain", b"from-b").unwrap();
+    vb.items[0].attachments.push(att_b.clone());
+    store::create_with_options(&vp_b, pw, &vb, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+    let r_b = run_remote_sync_with_respack(&vp_b, pw, &cfg, Some(&pack_b)).unwrap();
+    assert_eq!(r_b.direction, SyncDirection::Merged);
+    assert_eq!(r_b.respack.state, respack_sync::ResPackSyncState::Merged);
+    assert_eq!(r_b.respack.final_resource_key, Some(ka), "应收敛到远端密钥 ka");
+    assert_eq!(
+        pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att_a.id)).unwrap().as_deref(),
+        Some(b"from-a".as_slice())
+    );
+    assert_eq!(
+        pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att_b.id)).unwrap().as_deref(),
+        Some(b"from-b".as_slice())
+    );
+
+    // 彻底删除 item-2 后再同步，孤儿附件 att_b 应被自动裁剪而 att_a 保留。
+    let mut merged_v = r_b.merged_vault.unwrap();
+    merged_v.items.retain(|i| i.id != "item-2");
+    store::open(&vp_b).unwrap().relock(&merged_v, pw).unwrap();
+    let r_b2 = run_remote_sync_with_respack(&vp_b, pw, &r_b.updated_config, Some(&pack_b)).unwrap();
+    assert_eq!(r_b2.respack.state, respack_sync::ResPackSyncState::Merged);
+    assert_eq!(pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att_b.id)).unwrap(), None);
+    assert_eq!(
+        pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att_a.id)).unwrap().as_deref(),
+        Some(b"from-a".as_slice())
+    );
 }
