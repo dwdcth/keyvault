@@ -28,7 +28,6 @@ env:
   ZIGBUILD_VER: "0.25.1"
   LINUX_GLIBC: "2.35"
   MACOSX_DEPLOYMENT_TARGET: "13.0"
-  CROSS_CACHE_DIR: ${{ runner.temp }}/rust-cross-cache
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
@@ -80,6 +79,8 @@ jobs:
   build:
     name: build (${{ matrix.id }})
     runs-on: ubuntu-22.04
+    env:
+      CROSS_CACHE_DIR: ${{ runner.temp }}/rust-cross-cache
     strategy:
       fail-fast: false
       matrix:
