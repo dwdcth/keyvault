@@ -13,7 +13,7 @@ use chrono::TimeZone;
 use crate::crypto::{KdfParams, VaultCipher};
 use crate::model::{
     Account, AccountKind, CustomField, Folder, ItemKind, LoginData, SyncAccountPrefs,
-    TotpAlgorithm, TotpConfig,
+    TotpAlgorithm, TotpConfig, VaultItem,
 };
 use crate::passkeys::{PasskeyAlg, PasskeyCredential};
 use crate::store;
@@ -379,7 +379,7 @@ fn webdav_loopback_sync_put_get_and_412_precondition() {
 
     server.state.lock().unwrap().omit_put_etag = true;
     let url = validate_http_url(&cfg.endpoint, "WebDAV").unwrap();
-    let (client, bytes) = (build_client().unwrap(), fs::read(&local_path).unwrap());
+    let (client, bytes) = (build_http_client(HTTP_TIMEOUT_SECS, false).unwrap(), fs::read(&local_path).unwrap());
     assert_eq!(webdav_put(&client, &url, &cfg, &bytes, Some("\"v1\"")).unwrap().as_deref(), Some("\"v2\""));
     server.state.lock().unwrap().objects.get_mut("/dav/nested/vault.kvlt").unwrap().1 = 9;
     let err = webdav_put(&client, &url, &cfg, &bytes, Some("\"v2\"")).unwrap_err();
@@ -441,7 +441,7 @@ fn s3_loopback_sync_headers_and_412_conflict() {
     }
 
     let url = validate_http_url(&cfg.endpoint, "S3").unwrap();
-    let (client, bytes) = (build_client().unwrap(), fs::read(&local_path).unwrap());
+    let (client, bytes) = (build_http_client(HTTP_TIMEOUT_SECS, false).unwrap(), fs::read(&local_path).unwrap());
     server.state.lock().unwrap().objects.get_mut("/bucket/vault.kvlt").unwrap().1 = 5;
     let err = s3::s3_put(&client, &url, &cfg, &bytes, Some("\"v1\"")).unwrap_err().to_string();
     assert!(err.contains("412") && !err.contains(sk), "实际错误: {err}");
@@ -523,7 +523,7 @@ fn webdav_and_s3_sync_respack_upload_head_fast_path_and_pull() {
 
         let mut vault = make_vault(vec![make_item("item-1", "Docs", "pw")]);
         let (res_key, _) = vault.ensure_resource_key();
-        let pack_a = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_a), res_key).unwrap();
+        let pack_a = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_a), *res_key).unwrap();
         let att = crate::attachments::upload_pack(&pack_a, 1024 * 1024, "secret.txt", "text/plain", b"top-secret-att").unwrap();
         let icon_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         pack_a.put(&format!("{}{icon_id}", crate::respack::NS_CUSTOM_ICONS), b"png-icon").unwrap();
@@ -564,7 +564,7 @@ fn webdav_and_s3_sync_respack_upload_head_fast_path_and_pull() {
         let r3 = run_remote_sync_with_respack(&vp_b, pw, &cfg, None).unwrap();
         assert_eq!(r3.respack.state, respack_sync::ResPackSyncState::Downloaded);
         let pulled_key = r3.respack.final_resource_key.expect("应返回资源密钥");
-        let pack_b = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_b), pulled_key).unwrap();
+        let pack_b = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_b), *pulled_key).unwrap();
         assert_eq!(
             pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att.id)).unwrap().as_deref(),
             Some(b"top-secret-att".as_slice())
@@ -593,7 +593,7 @@ fn folder_sync_merges_respacks_with_distinct_keys_and_prunes_purged_attachment()
 
     let mut va = make_vault(vec![make_item("item-1", "Shared", "p0")]);
     let (ka, _) = va.ensure_resource_key();
-    let pack_a = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_a), ka).unwrap();
+    let pack_a = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_a), *ka).unwrap();
     let att_a = crate::attachments::upload_pack(&pack_a, 1024 * 1024, "a.txt", "text/plain", b"from-a").unwrap();
     va.items[0].attachments.push(att_a.clone());
     store::create_with_options(&vp_a, pw, &va, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
@@ -611,7 +611,7 @@ fn folder_sync_merges_respacks_with_distinct_keys_and_prunes_purged_attachment()
     let mut vb = make_vault(vec![make_item("item-2", "OnlyB", "pb")]);
     let (kb, _) = vb.ensure_resource_key();
     assert_ne!(ka, kb);
-    let pack_b = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_b), kb).unwrap();
+    let pack_b = crate::respack::ResPack::open_or_create(&crate::respack::respack_path(&vp_b), *kb).unwrap();
     let att_b = crate::attachments::upload_pack(&pack_b, 1024 * 1024, "b.txt", "text/plain", b"from-b").unwrap();
     vb.items[0].attachments.push(att_b.clone());
     store::create_with_options(&vp_b, pw, &vb, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
@@ -619,7 +619,7 @@ fn folder_sync_merges_respacks_with_distinct_keys_and_prunes_purged_attachment()
     let r_b = run_remote_sync_with_respack(&vp_b, pw, &cfg, Some(&pack_b)).unwrap();
     assert_eq!(r_b.direction, SyncDirection::Merged);
     assert_eq!(r_b.respack.state, respack_sync::ResPackSyncState::Merged);
-    assert_eq!(r_b.respack.final_resource_key, Some(ka), "应收敛到远端密钥 ka");
+    assert_eq!(r_b.respack.final_resource_key.as_deref(), Some(&*ka), "应收敛到远端密钥 ka");
     assert_eq!(
         pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att_a.id)).unwrap().as_deref(),
         Some(b"from-a".as_slice())
@@ -640,4 +640,60 @@ fn folder_sync_merges_respacks_with_distinct_keys_and_prunes_purged_attachment()
         pack_b.get(&format!("{}{}", crate::respack::NS_ATTACHMENTS, att_a.id)).unwrap().as_deref(),
         Some(b"from-a".as_slice())
     );
+}
+
+#[test]
+fn uptodate_resamples_legacy_base_item_hashes_preventing_conflict_storm() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("local.kvlt");
+    let remote_path = dir.path().join("remote.kvlt");
+    let pw = "legacy-hash-pw";
+
+    let v0 = make_vault(vec![
+        make_item("keep-edit", "KeepEdit", "pw-0"),
+        make_item("del-remote", "DelRemote", "pw-del"),
+    ]);
+    store::create_with_options(&local_path, pw, &v0, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+    fs::copy(&local_path, &remote_path).unwrap();
+    let same_sha = sha256_hex(&fs::read(&local_path).unwrap());
+
+    // 模拟老版本保存的旧哈希基线（与当前 CanonicalItemContent 哈希完全不同）。
+    let mut legacy_base = BTreeMap::new();
+    legacy_base.insert("keep-edit".to_owned(), "0".repeat(64));
+    legacy_base.insert("del-remote".to_owned(), "1".repeat(64));
+    let cfg = RemoteSyncConfig {
+        kind: RemoteSyncKind::Folder,
+        endpoint: remote_path.to_string_lossy().into_owned(),
+        last_local_sha256: Some(same_sha.clone()),
+        last_remote_sha256: Some(same_sha.clone()),
+        last_etag: Some(same_sha),
+        base_item_hashes: legacy_base,
+        sync_resources: false,
+        ..Default::default()
+    };
+
+    // 1. UpToDate 同步必须无条件重采样为当前内容哈希。
+    let r1 = run_remote_sync(&local_path, pw, &cfg).unwrap();
+    assert_eq!(r1.direction, SyncDirection::UpToDate);
+    assert_eq!(r1.updated_config.base_item_hashes, snapshot_item_hashes(&v0));
+
+    // 2. 随后远端修改 keep-edit 并删除 del-remote，本地新增 local-new；不得误报冲突或复活已删项。
+    let mut vr = v0.clone();
+    vr.items[0].password = SecretString::new("pw-remote-new");
+    vr.items.retain(|i| i.id != "del-remote");
+    store::create_with_options(&remote_path, pw, &vr, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+    let mut vl = v0;
+    vl.items.push(make_item("local-new", "LocalNew", "pw-local"));
+    store::create_with_options(&local_path, pw, &vl, VaultCipher::XChaCha20Poly1305, FAST_KDF).unwrap();
+
+    let r2 = run_remote_sync(&local_path, pw, &r1.updated_config).unwrap();
+    assert_eq!(r2.direction, SyncDirection::Merged);
+    assert!(r2.conflicts.is_empty(), "升级重采样后不得触发冲突风暴: {:?}", r2.conflicts);
+    let merged = r2.merged_vault.unwrap();
+    let keep = merged.items.iter().find(|i| i.id == "keep-edit").unwrap();
+    assert_eq!(keep.password.as_str(), "pw-remote-new");
+    let del = merged.items.iter().find(|i| i.id == "del-remote").unwrap();
+    assert!(del.deleted, "远端已删条目不得复活");
+    assert!(merged.items.iter().any(|i| i.id == "local-new"));
 }

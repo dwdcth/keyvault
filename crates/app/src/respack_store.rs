@@ -30,6 +30,9 @@ struct ActivePack {
 
 static ACTIVE: LazyLock<Mutex<Option<ActivePack>>> = LazyLock::new(|| Mutex::new(None));
 
+#[cfg(test)]
+pub(crate) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 fn same_vault_path(slot: &ActivePack, vault_path: &Path) -> bool {
     if slot.vault_path == vault_path {
         return true;
@@ -77,7 +80,7 @@ pub fn activate_for_vault(
         return;
     }
     let path = respack_path(vault_path);
-    let pack = match ResPack::open_or_create(&path, res_key) {
+    let pack = match ResPack::open_or_create(&path, *res_key) {
         Ok(p) => Arc::new(p),
         Err(e) => {
             crate::log_buf::record(
@@ -118,12 +121,14 @@ pub fn activate_for_vault(
     }
 
     let mut slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(ActivePack {
+    if let Some(old) = slot.replace(ActivePack {
         vault_path: vault_path.to_path_buf(),
         canonical_path: fs::canonicalize(vault_path).ok(),
         lock_epoch,
         pack,
-    });
+    }) {
+        old.pack.bump_epoch();
+    }
 }
 
 /// 主密码修改或主库重加密后同步 `lock_epoch`（`resource_key` 未变，`.kvres` 保持打开）。
@@ -147,19 +152,23 @@ pub fn reload_for_vault(vault_path: &Path, lock_epoch: u64, key: [u8; 32]) {
     if !path.is_file() {
         return;
     }
-    if let Ok(pack) = ResPack::open_or_create(&path, key) {
-        *slot = Some(ActivePack {
+    if let Ok(pack) = ResPack::open_or_create(&path, key)
+        && let Some(old) = slot.replace(ActivePack {
             vault_path: vault_path.to_path_buf(),
             canonical_path: fs::canonicalize(vault_path).ok(),
             lock_epoch,
             pack: Arc::new(pack),
-        });
+        })
+    {
+        old.pack.bump_epoch();
     }
 }
 
-/// 锁定时释放活跃资源库句柄。
+/// 锁定时释放活跃资源库句柄并递增代际（拦截在途同步线程迟到的 `swap`）。
 pub fn clear_on_lock() {
-    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(old) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        old.pack.bump_epoch();
+    }
 }
 
 /// 获取当前已解锁保险库的资源库句柄。
@@ -264,6 +273,7 @@ mod tests {
 
     #[test]
     fn pack_backed_activate_cleanup_and_compact() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let vp = dir.path().join("vault.kvlt");
         let master = keyvault_core::crypto::random_key();

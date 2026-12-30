@@ -1830,3 +1830,8 @@ Wayland 授权失败	Wayland authorization failed
 关闭时驻留托盘	Keep in tray on close
 同步资源库	Sync resource pack
 同步加密资源库（.kvres：附件与图标）	Sync encrypted resource pack (.kvres: attachments & icons)
+端到端加密同步 .kvlt 主库与 .kvres 资源库（附件与图标），支持 3-way 冲突检测与双向自动同步。	End-to-end encrypted sync for .kvlt vault and .kvres resource pack (attachments & icons) with 3-way conflict detection and auto sync.
+资源库已上传	Resource pack uploaded
+资源库已拉取	Resource pack downloaded
+资源库已合并	Resource pack merged
+资源库 (.kvres) 同步未完成	Resource pack (.kvres) sync incomplete

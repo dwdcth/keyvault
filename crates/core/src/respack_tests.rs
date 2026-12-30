@@ -1,7 +1,8 @@
 //! `respack` 与 `respack_migrate` 单元测试。
 
 use super::*;
-use crate::model::{AttachmentMeta, ItemKind, SecretString, VaultItem};
+use crate::model::{AttachmentMeta, ItemKind, SecretString, Vault, VaultItem};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 const TEST_PNG_1X1: &[u8] = &[
@@ -252,4 +253,54 @@ fn list_entries_meta_read_bytes_and_swap_from_staged_rekey() {
     assert_eq!(pack.get("/attachments/a1").unwrap(), None);
     assert_eq!(pack.get("/attachments/a2").unwrap().as_deref(), Some(b"new-att".as_slice()));
     assert_eq!(pack.list_entries_meta(), vec![("/attachments/a2".to_owned(), 200)]);
+}
+
+#[test]
+fn swap_from_staged_if_unchanged_rejects_concurrent_write_and_epoch_change() {
+    let dir = tempdir().unwrap();
+    let active_path = dir.path().join("vault.kvres");
+    let staged_path = dir.path().join("vault.staged.kvres");
+    let key = crypto::random_key();
+
+    let pack = ResPack::open_or_create(&active_path, key).unwrap();
+    pack.put_with_ts("/attachments/base", b"base", 100).unwrap();
+    let snap_sha = sha256_file(&active_path).unwrap();
+    let snap_epoch = pack.epoch();
+
+    // 模拟同步期间用户在 UI 上传了新附件。
+    pack.put_with_ts("/attachments/live", b"user-write", 101).unwrap();
+
+    let staged = ResPack::open_or_create(&staged_path, key).unwrap();
+    staged.put_with_ts("/attachments/base", b"base", 100).unwrap();
+    drop(staged);
+
+    // 期望 SHA 不匹配必须拒绝覆盖并保留并发写入。
+    let err = pack
+        .swap_from_staged_if_unchanged(&staged_path, key, Some(&snap_sha), snap_epoch)
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)), "应返回 Conflict: {err:?}");
+    assert_eq!(
+        pack.get("/attachments/live").unwrap().as_deref(),
+        Some(b"user-write".as_slice())
+    );
+
+    // 代际变更（锁库/重解锁）也必须拒绝覆盖。
+    let fresh_sha = sha256_file(&active_path).unwrap();
+    pack.bump_epoch();
+    let err2 = pack
+        .swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), snap_epoch)
+        .unwrap_err();
+    assert!(matches!(err2, CoreError::Conflict(_)), "代际变更应返回 Conflict: {err2:?}");
+    assert_eq!(
+        pack.get("/attachments/live").unwrap().as_deref(),
+        Some(b"user-write".as_slice())
+    );
+
+    // 期望 SHA 与代际均匹配时正常热切换。
+    let staged2 = ResPack::open_or_create(&staged_path, key).unwrap();
+    staged2.put_with_ts("/attachments/final", b"ok", 200).unwrap();
+    drop(staged2);
+    pack.swap_from_staged_if_unchanged(&staged_path, key, Some(&fresh_sha), pack.epoch())
+        .unwrap();
+    assert_eq!(pack.get("/attachments/final").unwrap().as_deref(), Some(b"ok".as_slice()));
 }

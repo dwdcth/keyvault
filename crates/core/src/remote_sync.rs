@@ -1,7 +1,7 @@
 //! 远端 `.kvlt` 端到端加密同步引擎：WebDAV（RFC 4918）、S3（AWS SigV4，[`s3`]）
 //! 与本地/云盘同步文件夹三后端统一编排，配合条目级 3-way 内容哈希合并实现零静默覆盖。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -10,67 +10,28 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, header};
-use serde::Serialize;
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::bitwarden::ConflictPair;
 use crate::error::CoreError;
-use crate::model::{
-    CipherMapping, CustomField, ItemKind, RemoteSyncConfig, RemoteSyncKind, SecretString,
-    TotpConfig, Vault, VaultItem,
-};
+use crate::model::{RemoteSyncConfig, RemoteSyncKind, SecretString, Vault};
 
-#[path = "remote_sync_s3.rs"]
-pub(crate) mod s3;
+#[path = "remote_sync_merge.rs"]
+mod merge;
 #[path = "remote_sync_respack.rs"]
 pub mod respack_sync;
+#[path = "remote_sync_s3.rs"]
+pub(crate) mod s3;
+
+pub use merge::{MergeOutcome, item_content_hash, merge_vaults, sha256_hex, snapshot_item_hashes};
+use merge::{count_item_diff, merge_vaults_inner, remote_covers_local};
 
 const HTTP_TIMEOUT_SECS: u64 = 20;
-
-// ===== 内容哈希与快照 =====
-
-/// 计算字节切片的 SHA-256 小写十六进制摘要。
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    hex::encode(digest)
-}
-
-#[derive(Serialize)]
-struct CanonicalItemContent<'a> {
-    name: &'a str, username: &'a str, password: &'a str, urls: &'a [String],
-    totp: &'a Option<TotpConfig>, notes: &'a str, tags: &'a [String], fields: &'a [CustomField],
-    attachments: &'a [crate::model::AttachmentMeta], custom_icon: &'a Option<String>,
-    kind: &'a ItemKind, folder_id: &'a Option<String>, favorite: bool, deleted: bool,
-}
-
-/// 计算单条 [`VaultItem`] 的确定性内容 SHA-256 hex。
-pub fn item_content_hash(item: &VaultItem) -> String {
-    let payload = CanonicalItemContent {
-        name: &item.name, username: &item.username, password: item.password.as_str(),
-        urls: &item.urls, totp: &item.totp, notes: &item.notes, tags: &item.tags,
-        fields: &item.fields, attachments: &item.attachments, custom_icon: &item.custom_icon,
-        kind: &item.kind, folder_id: &item.folder_id, favorite: item.favorite, deleted: item.deleted,
-    };
-    serde_json::to_vec(&payload)
-        .map(|raw| sha256_hex(Zeroizing::new(raw).as_slice()))
-        .unwrap_or_else(|_| sha256_hex(b""))
-}
-
-/// 快照保险库内全部条目的 `id -> content_hash` 基线映射。
-pub fn snapshot_item_hashes(vault: &Vault) -> BTreeMap<String, String> {
-    vault.items.iter().map(|i| (i.id.clone(), item_content_hash(i))).collect()
-}
 
 // ===== 输出类型 =====
 
 /// 一次远端同步的方向结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncDirection { UpToDate, Uploaded, Downloaded, Merged, Conflict }
-
-/// 3-way 合并统计与冲突列表。
-#[derive(Debug, Clone, Default)]
-pub struct MergeOutcome { pub added: usize, pub updated: usize, pub deleted: usize, pub conflicts: Vec<ConflictPair> }
 
 /// 一次端到端远端同步的完整报告。
 #[derive(Debug, Clone)]
@@ -83,9 +44,10 @@ pub struct RemoteSyncReport {
 
 // ===== HTTP / 文件 / 临时密文辅助 =====
 
-fn build_client() -> Result<Client, CoreError> {
+pub(crate) fn build_http_client(timeout_secs: u64, https_only: bool) -> Result<Client, CoreError> {
     Client::builder()
-        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(timeout_secs))
+        .https_only(https_only)
         .build()
         .map_err(|e| CoreError::Io(std::io::Error::other(format!("HTTP 客户端初始化失败: {e}"))))
 }
@@ -202,7 +164,7 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
 }
 
 fn cas_conflict_err() -> CoreError {
-    CoreError::Other("远端同步文件已被其他设备更新（CAS 冲突），请重新同步合并".into())
+    CoreError::Conflict("远端同步文件已被其他设备更新（CAS 冲突），请重新同步合并".into())
 }
 
 struct TempFileGuard(PathBuf);
@@ -240,7 +202,8 @@ pub fn test_connection(cfg: &RemoteSyncConfig) -> Result<String, CoreError> {
         RemoteSyncKind::WebDav => test_webdav_connection(cfg),
         RemoteSyncKind::S3 => {
             let url = validate_http_url(&cfg.endpoint, "S3")?;
-            match s3::s3_head(&build_client()?, &url, cfg)? {
+            let client = build_http_client(HTTP_TIMEOUT_SECS, url.scheme() == "https")?;
+            match s3::s3_head(&client, &url, cfg)? {
                 Some(_) => Ok("S3 连接正常（远端文件已存在）".into()),
                 None => Ok("S3 连接正常（远端尚无文件，首次同步将上传）".into()),
             }
@@ -273,7 +236,7 @@ fn test_folder_connection(endpoint: &str) -> Result<String, CoreError> {
 
 fn test_webdav_connection(cfg: &RemoteSyncConfig) -> Result<String, CoreError> {
     let url = validate_http_url(&cfg.endpoint, "WebDAV")?;
-    let client = build_client()?;
+    let client = build_http_client(HTTP_TIMEOUT_SECS, url.scheme() == "https")?;
     let propfind = Method::from_bytes(b"PROPFIND")
         .map_err(|e| CoreError::Other(format!("构造 PROPFIND 方法失败: {e}")))?;
     let mut resp = apply_auth(client.request(propfind, url.as_str()).header("Depth", "0"), cfg)
@@ -355,7 +318,7 @@ pub(crate) fn webdav_put(client: &Client, url: &url::Url, cfg: &RemoteSyncConfig
         resp = send_webdav_put(client, url, cfg, bytes, if_match)?;
     }
     if resp.status() == StatusCode::PRECONDITION_FAILED {
-        return Err(CoreError::Other("远端文件已被其他设备更新（HTTP 412），请重新同步合并".into()));
+        return Err(CoreError::Conflict("远端文件已被其他设备更新（HTTP 412），请重新同步合并".into()));
     }
     check_dav_status(resp.status(), "WebDAV 上传失败")?;
     let mut etag = extract_etag(resp.headers());
@@ -471,160 +434,6 @@ pub fn folder_put_cas(
     }
 }
 
-// ===== 3-way 条目级合并 =====
-
-fn overwrite_item_fields(local: &mut VaultItem, remote: &VaultItem) {
-    local.name = remote.name.clone(); local.username = remote.username.clone();
-    local.password = remote.password.clone(); local.urls = remote.urls.clone();
-    local.totp = remote.totp.clone(); local.notes = remote.notes.clone();
-    local.tags = remote.tags.clone(); local.fields = remote.fields.clone();
-    local.attachments = remote.attachments.clone(); local.custom_icon = remote.custom_icon.clone();
-    local.kind = remote.kind.clone(); local.folder_id = remote.folder_id.clone();
-    local.favorite = remote.favorite; local.deleted = remote.deleted;
-    local.deleted_at = remote.deleted_at; local.expires_at = remote.expires_at;
-    local.password_changed_at = remote.password_changed_at; local.updated_at = remote.updated_at;
-}
-
-/// 以 `base_hashes` 为基线执行 3-way 条目级合并（零静默覆盖，保留 `account_prefs`/`remote_sync`）。
-pub fn merge_vaults(local: &mut Vault, remote: &Vault, base_hashes: &BTreeMap<String, String>) -> MergeOutcome {
-    merge_vaults_inner(local, remote, base_hashes).0
-}
-
-fn merge_vaults_inner(local: &mut Vault, remote: &Vault, base_hashes: &BTreeMap<String, String>) -> (MergeOutcome, bool) {
-    let mut outcome = MergeOutcome::default();
-    let mut extras_changed = false;
-    let mut local_idx: HashMap<String, usize> =
-        local.items.iter().enumerate().map(|(i, it)| (it.id.clone(), i)).collect();
-    let mut remote_ids = HashSet::with_capacity(remote.items.len());
-    let mut added_accounts = HashSet::new();
-
-    for remote_item in &remote.items {
-        remote_ids.insert(remote_item.id.as_str());
-        let remote_hash = item_content_hash(remote_item);
-        let base_hash = base_hashes.get(&remote_item.id).map(String::as_str);
-        match local_idx.get(&remote_item.id).copied() {
-            None => {
-                if base_hash.is_some_and(|b| b == remote_hash) {
-                    continue;
-                }
-                added_accounts.insert(remote_item.account_id.clone());
-                if !local.sync_state.mappings.contains_key(&remote_item.id)
-                    && let Some(m) = remote.sync_state.mappings.get(&remote_item.id)
-                {
-                    local.sync_state.mappings.insert(remote_item.id.clone(), m.clone());
-                }
-                local_idx.insert(remote_item.id.clone(), local.items.len());
-                local.items.push(remote_item.clone());
-                outcome.added += 1;
-            }
-            Some(idx) => {
-                let local_hash = item_content_hash(&local.items[idx]);
-                if local_hash == remote_hash {
-                    continue;
-                }
-                if base_hash == Some(local_hash.as_str()) {
-                    overwrite_item_fields(&mut local.items[idx], remote_item);
-                    outcome.updated += 1;
-                } else if base_hash != Some(remote_hash.as_str()) {
-                    let mapping = local.sync_state.mappings.get(&remote_item.id).cloned().unwrap_or(CipherMapping {
-                        cipher_id: remote_item.id.clone(),
-                        revision_date: remote_item.updated_at,
-                        dirty: true,
-                    });
-                    outcome.conflicts.push(ConflictPair {
-                        local: local.items[idx].clone(),
-                        remote: remote_item.clone(),
-                        mapping,
-                        remote_revision: remote_item.updated_at,
-                    });
-                }
-            }
-        }
-    }
-
-    for item in &mut local.items {
-        if !remote_ids.contains(item.id.as_str())
-            && let Some(base) = base_hashes.get(&item.id)
-            && item_content_hash(item) == *base
-            && !item.deleted
-        {
-            let now = Utc::now();
-            item.deleted = true;
-            item.deleted_at = Some(now);
-            item.updated_at = now;
-            outcome.deleted += 1;
-        }
-    }
-
-    for acc in &remote.accounts {
-        if added_accounts.contains(&acc.id) && !local.accounts.iter().any(|a| a.id == acc.id) {
-            local.accounts.push(acc.clone());
-            extras_changed = true;
-        }
-    }
-    for folder in &remote.folders {
-        if !local.folders.iter().any(|f| f.id == folder.id) {
-            local.folders.push(folder.clone());
-            extras_changed = true;
-        }
-    }
-    let prev_tombs = local.sync_state.deleted_passkey_ids.len();
-    local.sync_state.deleted_passkey_ids.extend(remote.sync_state.deleted_passkey_ids.iter().cloned());
-    extras_changed |= local.sync_state.deleted_passkey_ids.len() != prev_tombs;
-    let prev_pks = local.passkeys.len();
-    local.passkeys.retain(|p| !local.sync_state.deleted_passkey_ids.contains(&p.id));
-    extras_changed |= local.passkeys.len() != prev_pks;
-    // 两台设备各自初始化过不同 resource_key 时统一收敛采纳远端密钥，交由 respack_sync 解密合并重写。
-    if remote.resource_key.is_some() && local.resource_key != remote.resource_key {
-        local.resource_key = remote.resource_key.clone();
-        extras_changed = true;
-    }
-    for cred in &remote.passkeys {
-        if local.sync_state.deleted_passkey_ids.contains(&cred.id) {
-            continue;
-        }
-        match local.passkeys.iter_mut().find(|p| p.id == cred.id) {
-            Some(ex) if cred.sign_count > ex.sign_count => {
-                ex.sign_count = cred.sign_count;
-                extras_changed = true;
-            }
-            Some(_) => {}
-            None => {
-                local.passkeys.push(cred.clone());
-                extras_changed = true;
-            }
-        }
-    }
-    (outcome, extras_changed)
-}
-
-fn count_item_diff(local: &Vault, remote: &Vault) -> (usize, usize, usize) {
-    let local_map: HashMap<&str, &VaultItem> = local.items.iter().map(|i| (i.id.as_str(), i)).collect();
-    let mut remote_ids = HashSet::with_capacity(remote.items.len());
-    let (mut added, mut updated, mut deleted) = (0, 0, 0);
-    for r in &remote.items {
-        remote_ids.insert(r.id.as_str());
-        match local_map.get(r.id.as_str()) {
-            None => added += 1,
-            Some(l) if item_content_hash(l) != item_content_hash(r) => {
-                if r.deleted && !l.deleted { deleted += 1 } else { updated += 1 }
-            }
-            Some(_) => {}
-        }
-    }
-    deleted += local.items.iter().filter(|l| !remote_ids.contains(l.id.as_str()) && !l.deleted).count();
-    (added, updated, deleted)
-}
-
-fn remote_covers_local(local: &Vault, remote: &Vault) -> bool {
-    snapshot_item_hashes(local) == snapshot_item_hashes(remote)
-        && local.folders.len() == remote.folders.len()
-        && local.folders.iter().all(|f| remote.folders.iter().any(|rf| rf.id == f.id))
-        && local.passkeys.len() == remote.passkeys.len()
-        && local.passkeys.iter().all(|p| remote.passkeys.iter().any(|rp| rp.id == p.id && rp.sign_count >= p.sign_count))
-        && local.sync_state.deleted_passkey_ids == remote.sync_state.deleted_passkey_ids
-}
-
 // ===== 端到端同步编排 =====
 
 enum Transport {
@@ -642,8 +451,16 @@ impl Transport {
                 if p.is_empty() { return Err(CoreError::Format("请先选择同步文件夹路径".into())); }
                 Ok(Self::Folder(PathBuf::from(p)))
             }
-            RemoteSyncKind::WebDav => Ok(Self::WebDav(build_client()?, validate_http_url(&cfg.endpoint, "WebDAV")?)),
-            RemoteSyncKind::S3 => Ok(Self::S3(build_client()?, validate_http_url(&cfg.endpoint, "S3")?)),
+            RemoteSyncKind::WebDav => {
+                let url = validate_http_url(&cfg.endpoint, "WebDAV")?;
+                let client = build_http_client(HTTP_TIMEOUT_SECS, url.scheme() == "https")?;
+                Ok(Self::WebDav(client, url))
+            }
+            RemoteSyncKind::S3 => {
+                let url = validate_http_url(&cfg.endpoint, "S3")?;
+                let client = build_http_client(HTTP_TIMEOUT_SECS, url.scheme() == "https")?;
+                Ok(Self::S3(client, url))
+            }
         }
     }
 
@@ -723,17 +540,18 @@ pub fn run_remote_sync_with_respack(
         let new_etag = transport.put(cfg, &local_bytes, None)?;
         finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&lv));
         let lk = lv.resource_key_bytes();
-        return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &lv, lk, None, lk, false);
+        return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &lv, lk.clone(), None, lk, false);
     };
 
     let remote_sha = sha256_hex(&remote_bytes);
     if local_sha == remote_sha {
         let (_, lv) = open_and_unlock_bytes(&local_bytes, master_password)?;
-        let base = if updated_config.base_item_hashes.is_empty() { snapshot_item_hashes(&lv) } else { updated_config.base_item_hashes.clone() };
+        // 无条件重采样基线：升级哈希函数后首次 UpToDate 同步即自愈，避免冲突风暴与墓碑复活。
+        let base = snapshot_item_hashes(&lv);
         let keep_etag = remote_etag.or_else(|| updated_config.last_etag.clone());
         finish_cfg(&mut updated_config, keep_etag, remote_sha, local_sha, now, base);
         let lk = lv.resource_key_bytes();
-        return done(SyncDirection::UpToDate, (0, 0, 0), Vec::new(), None, false, updated_config, &lv, lk, lk, lk, false);
+        return done(SyncDirection::UpToDate, (0, 0, 0), Vec::new(), None, false, updated_config, &lv, lk.clone(), lk.clone(), lk, false);
     }
 
     let local_changed = cfg.last_local_sha256.as_deref() != Some(local_sha.as_str());
@@ -744,7 +562,7 @@ pub fn run_remote_sync_with_respack(
     if local_changed && !remote_changed {
         let new_etag = transport.put(cfg, &local_bytes, remote_etag.as_deref().or(cfg.last_etag.as_deref()))?;
         finish_cfg(&mut updated_config, new_etag, local_sha.clone(), local_sha, now, snapshot_item_hashes(&local_vault));
-        return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &local_vault, local_key, local_key, local_key, false);
+        return done(SyncDirection::Uploaded, (0, 0, 0), Vec::new(), None, true, updated_config, &local_vault, local_key.clone(), local_key.clone(), local_key, false);
     }
 
     let mut remote_vault = unlock_remote(&remote_bytes, master_password)?;

@@ -39,6 +39,7 @@ struct Tracker {
     epoch: u64,
     last_attempt: Option<Instant>,
     consecutive_failures: u32,
+    consecutive_respack_warnings: u32,
     last_status: Option<(bool, String)>,
     last_sync_at: Option<DateTime<Utc>>,
 }
@@ -311,6 +312,17 @@ pub fn drain(app: &mut KeyVaultApp) {
     }
 }
 
+fn baseline_changed(prev: Option<&RemoteSyncConfig>, next: &RemoteSyncConfig) -> bool {
+    let Some(p) = prev else { return true };
+    p.last_etag != next.last_etag
+        || p.last_remote_sha256 != next.last_remote_sha256
+        || p.last_local_sha256 != next.last_local_sha256
+        || p.last_respack_etag != next.last_respack_etag
+        || p.last_remote_respack_sha256 != next.last_remote_respack_sha256
+        || p.last_local_respack_sha256 != next.last_local_respack_sha256
+        || p.base_item_hashes != next.base_item_hashes
+}
+
 fn apply_sync_report(app: &mut KeyVaultApp, report: RemoteSyncReport, is_auto: bool) {
     let kind_label = report.updated_config.kind.label();
     let submitted_key = (report.updated_config.kind, report.updated_config.endpoint.clone(), report.updated_config.region.clone(), report.updated_config.username.clone());
@@ -318,19 +330,21 @@ fn apply_sync_report(app: &mut KeyVaultApp, report: RemoteSyncReport, is_auto: b
         report.respack.state,
         ResPackSyncState::Uploaded | ResPackSyncState::Downloaded | ResPackSyncState::Merged
     );
+    let cur_cfg = app.vault.as_ref().and_then(|v| v.sync_state.remote_sync.clone());
+    let next_cfg = merge_baseline(cur_cfg.clone(), report.updated_config.clone(), &submitted_key);
     let need_save = report.merged_vault.is_some()
         || !report.conflicts.is_empty()
         || report.uploaded
         || report.direction != SyncDirection::UpToDate
-        || respack_changed;
-    let cur_cfg = app.vault.as_ref().and_then(|v| v.sync_state.remote_sync.clone());
+        || respack_changed
+        || baseline_changed(cur_cfg.as_ref(), &next_cfg);
     if let Some(merged) = report.merged_vault { app.vault = Some(merged); }
     if let Some(vault) = app.vault.as_mut() {
-        vault.sync_state.remote_sync = Some(merge_baseline(cur_cfg, report.updated_config.clone(), &submitted_key));
+        vault.sync_state.remote_sync = Some(next_cfg);
     }
     if matches!(report.respack.state, ResPackSyncState::Downloaded | ResPackSyncState::Merged) {
-        if let Some(key) = report.respack.final_resource_key {
-            crate::respack_store::reload_for_vault(&app.vault_path, app.lock_epoch, key);
+        if let Some(key) = report.respack.final_resource_key.as_ref() {
+            crate::respack_store::reload_for_vault(&app.vault_path, app.lock_epoch, **key);
         }
         crate::favicons::bump_epoch();
         crate::brand_icons::clear_on_lock();
@@ -343,23 +357,49 @@ fn apply_sync_report(app: &mut KeyVaultApp, report: RemoteSyncReport, is_auto: b
         SyncDirection::Conflict => format!("检测到 {} 条冲突待处理", report.conflicts.len()),
     };
     match report.respack.state {
-        ResPackSyncState::Uploaded => summary.push_str(" · 资源库已上传"),
-        ResPackSyncState::Downloaded => summary.push_str(" · 资源库已拉取"),
-        ResPackSyncState::Merged => summary.push_str(" · 资源库已合并"),
+        ResPackSyncState::Uploaded => {
+            summary.push_str(" · ");
+            summary.push_str(crate::i18n::tr("资源库已上传"));
+        }
+        ResPackSyncState::Downloaded => {
+            summary.push_str(" · ");
+            summary.push_str(crate::i18n::tr("资源库已拉取"));
+        }
+        ResPackSyncState::Merged => {
+            summary.push_str(" · ");
+            summary.push_str(crate::i18n::tr("资源库已合并"));
+        }
         ResPackSyncState::Skipped | ResPackSyncState::UpToDate => {}
     }
     let synced_at = report.updated_config.last_sync_at.or_else(|| Some(Utc::now()));
-    {
+    let warn_count = {
         let mut guard = lock_tracker();
         let t = guard.get_or_insert_with(|| Tracker { epoch: app.lock_epoch, ..Tracker::default() });
         t.epoch = app.lock_epoch;
         t.last_attempt = Some(Instant::now());
         t.consecutive_failures = 0;
+        let wc = if report.respack.warning.is_some() {
+            t.consecutive_respack_warnings = t.consecutive_respack_warnings.saturating_add(1);
+            t.consecutive_respack_warnings
+        } else {
+            if report.respack.state != ResPackSyncState::Skipped {
+                t.consecutive_respack_warnings = 0;
+            }
+            0
+        };
         t.last_status = Some((report.conflicts.is_empty() && report.respack.warning.is_none(), summary.clone()));
         t.last_sync_at = synced_at;
-    }
-    if let Some(warn) = report.respack.warning {
-        app.push_toast(ToastTone::Warning, "资源库 (.kvres) 同步未完成", warn);
+        wc
+    };
+    if let Some(warn) = report.respack.warning
+        && (!is_auto || warn_count == 1 || warn_count == MAX_FAILURES)
+    {
+        let body = if is_auto && warn_count == MAX_FAILURES {
+            format!("连续告警 {MAX_FAILURES} 次（后续自动同步将静默退避）：{warn}")
+        } else {
+            warn
+        };
+        app.push_toast(ToastTone::Warning, crate::i18n::tr("资源库 (.kvres) 同步未完成"), body);
     }
     if !report.conflicts.is_empty() {
         let n = report.conflicts.len();
@@ -399,7 +439,7 @@ pub fn render_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let card = card_style(&t);
     ui.container(card).children(|ui| {
         ui.heading("远端同步（WebDAV / S3 / 同步文件夹）");
-        ui.text("端到端加密同步 .kvlt 主库与 .kvres 资源库（附件与图标），支持 3-way 冲突检测与双向自动同步。").text_sm().muted();
+        ui.text(crate::i18n::tr("端到端加密同步 .kvlt 主库与 .kvres 资源库（附件与图标），支持 3-way 冲突检测与双向自动同步。")).text_sm().muted();
         form_row(ui, "同步方式", |ui| { ui.select(&mut draft.kind_val, &modes).w_fill(); });
 
         let kind = key_to_kind(&draft.kind_val);
@@ -512,5 +552,101 @@ mod tests {
         let _ = ctx.frame(&mut target, &mut harness);
         crate::visual_tests::save_png(target.snapshot(), &file);
         assert!(file.is_file());
+    }
+
+    #[test]
+    fn apply_sync_report_reloads_respack_persists_baseline_and_throttles_warnings() {
+        use keyvault_core::remote_sync::respack_sync::ResPackSyncReport;
+        let _guard = crate::respack_store::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let vp = dir.path().join("vault.kvlt");
+        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Settings, true);
+        app.vault_path = vp.clone();
+        app.try_create("sync-ui-pw").unwrap();
+        let key = app.vault.as_ref().unwrap().resource_key_bytes().unwrap();
+
+        let base_cfg = RemoteSyncConfig {
+            kind: RemoteSyncKind::WebDav,
+            endpoint: "https://dav.example.com/vault.kvlt".into(),
+            username: "u".into(),
+            sync_resources: true,
+            auto_sync: true,
+            last_local_sha256: Some("old-sha".into()),
+            last_remote_sha256: Some("old-sha".into()),
+            ..Default::default()
+        };
+        app.vault.as_mut().unwrap().sync_state.remote_sync = Some(base_cfg.clone());
+        app.save_vault().unwrap();
+
+        // 1. UpToDate 若更新了 ETag / base_item_hashes，必须持久化落盘（P2-8 / P1-1）。
+        let mut upd_cfg = base_cfg.clone();
+        upd_cfg.last_etag = Some("\"new-etag\"".into());
+        upd_cfg.last_respack_etag = Some("\"rp-etag\"".into());
+        let mut bases = BTreeMap::new();
+        bases.insert("k".into(), "v".into());
+        upd_cfg.base_item_hashes = bases.clone();
+        apply_sync_report(
+            &mut app,
+            RemoteSyncReport {
+                direction: SyncDirection::UpToDate,
+                added: 0, updated: 0, deleted: 0, conflicts: vec![], merged_vault: None,
+                uploaded: false, updated_config: upd_cfg,
+                respack: ResPackSyncReport {
+                    state: ResPackSyncState::UpToDate, pulled_entries: 0, pushed_entries: 0,
+                    warning: None, final_resource_key: Some(key.clone()),
+                },
+            },
+            true,
+        );
+        let reopened = keyvault_core::store::open(&vp).unwrap().unlock("sync-ui-pw").unwrap();
+        let saved_sync = reopened.sync_state.remote_sync.unwrap();
+        assert_eq!(saved_sync.last_etag.as_deref(), Some("\"new-etag\""));
+        assert_eq!(saved_sync.last_respack_etag.as_deref(), Some("\"rp-etag\""));
+        assert_eq!(saved_sync.base_item_hashes, bases);
+
+        // 2. ResPackSyncState::Downloaded 必须挂载活跃句柄并推进 favicon epoch。
+        let res_path = keyvault_core::respack::respack_path(&vp);
+        let rp = keyvault_core::respack::ResPack::open_or_create(&res_path, *key).unwrap();
+        rp.put("/attachments/test-id", b"hello").unwrap();
+        drop(rp);
+        crate::respack_store::clear_on_lock();
+        let ep_before = crate::favicons::epoch();
+        apply_sync_report(
+            &mut app,
+            RemoteSyncReport {
+                direction: SyncDirection::UpToDate,
+                added: 0, updated: 0, deleted: 0, conflicts: vec![], merged_vault: None,
+                uploaded: false, updated_config: base_cfg.clone(),
+                respack: ResPackSyncReport {
+                    state: ResPackSyncState::Downloaded, pulled_entries: 1, pushed_entries: 0,
+                    warning: None, final_resource_key: Some(key.clone()),
+                },
+            },
+            false,
+        );
+        assert!(crate::respack_store::for_vault(&vp).is_some());
+        assert!(crate::favicons::epoch() > ep_before);
+
+        // 3. 自动同步连续 respack 警告节流：第 1 次与第 MAX_FAILURES 次弹 Toast，第 2 次及之后静默退避。
+        app.toasts.clear();
+        clear_on_lock();
+        for i in 1..=5 {
+            apply_sync_report(
+                &mut app,
+                RemoteSyncReport {
+                    direction: SyncDirection::UpToDate,
+                    added: 0, updated: 0, deleted: 0, conflicts: vec![], merged_vault: None,
+                    uploaded: false, updated_config: base_cfg.clone(),
+                    respack: ResPackSyncReport {
+                        state: ResPackSyncState::Skipped, pulled_entries: 0, pushed_entries: 0,
+                        warning: Some(format!("boom-{i}")), final_resource_key: Some(key.clone()),
+                    },
+                },
+                true,
+            );
+        }
+        assert_eq!(app.toasts.len(), 2, "自动告警仅在第 1 次与熔断阈值次弹出: {:?}", app.toasts.len());
+        clear_on_lock();
+        crate::respack_store::clear_on_lock();
     }
 }

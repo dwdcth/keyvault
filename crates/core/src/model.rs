@@ -618,21 +618,23 @@ impl Vault {
         uuid::Uuid::new_v4().to_string()
     }
 
-    /// 解析资源库 `.kvres` 的 32 字节对称密钥（缺失或格式非法返回 `None`）。
-    pub fn resource_key_bytes(&self) -> Option<[u8; 32]> {
+    /// 解析资源库 `.kvres` 的 32 字节对称密钥（缺失或格式非法返回 `None`；Drop 时自动擦除）。
+    pub fn resource_key_bytes(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         let raw = self.resource_key.as_ref()?.as_str().trim();
-        let bytes = hex::decode(raw).ok()?;
-        bytes.try_into().ok()
+        let bytes = zeroize::Zeroizing::new(hex::decode(raw).ok()?);
+        let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
+        Some(zeroize::Zeroizing::new(arr))
     }
 
     /// 返回既有资源库密钥；缺失或无效时随机生成并写入 `self.resource_key`，
     /// 返回 `(key, newly_created)`。
-    pub fn ensure_resource_key(&mut self) -> ([u8; 32], bool) {
+    pub fn ensure_resource_key(&mut self) -> (zeroize::Zeroizing<[u8; 32]>, bool) {
         if let Some(key) = self.resource_key_bytes() {
             return (key, false);
         }
-        let key = crate::crypto::random_key();
-        self.resource_key = Some(SecretString::new(hex::encode(key)));
+        let key = zeroize::Zeroizing::new(crate::crypto::random_key());
+        let encoded = zeroize::Zeroizing::new(hex::encode(*key));
+        self.resource_key = Some(SecretString::new(encoded.as_str()));
         (key, true)
     }
 

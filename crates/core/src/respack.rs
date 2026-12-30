@@ -1,37 +1,35 @@
 //! 单文件加密虚拟文件系统（`KVRES` v1）：将网站图标、自定义图标与加密附件
 //! 收敛到与 `.kvlt` 同级的单个 `.kvres` 文件中（零外部数据库依赖、无 `-wal`/`-shm` 副文件）。
 //!
-//! 布局：
-//! - Header（8B）：`b"KVRES"[5] | version u8 = 1 | flags u16 LE = 0`
-//! - Record：`sealed_len u32 LE | crypto::seal(data_key, plaintext)`
-//! - 尾部加密索引：`crypto::seal(index_key, JSON(IndexDoc))`
-//! - 固定 Footer（32B）：`index_offset u64 LE | index_len u32 LE | flags u32 LE = 0 | dead_bytes u64 LE | b"KVRESEND"[8]`
-//!
-//! 安全与可靠性：
-//! - 数据块与尾部索引使用从 `Vault.resource_key` 经域分离 SHA-256 派生的独立 256-bit 密钥；
-//! - 所有修改均顺序追加到旧文件末尾之后（绝不破坏已提交区段），`sync_all()` 后更新索引；
-//! - 若写入中途断电造成尾部残缺，打开时向前回扫最近一个合法解密的 `KVRESEND` Footer 并自动截断恢复；
-//! - `delete_and_compact` / `clear_prefix` 会立即原子重写 `.tmp` 并 `rename`，物理抹除已删机密密文。
+//! 布局与恢复实现位于 `respack_format.rs`；旧目录自动迁移位于 `respack_migrate.rs`。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::error::CoreError;
-use crate::model::Vault;
 
+#[path = "respack_format.rs"]
+mod format;
 #[path = "respack_migrate.rs"]
 pub mod migrate;
+
+pub use format::validate_vpath;
+pub(crate) use format::{rename_with_retry, sha256_file};
 pub use migrate::{MigrationReport, migrate_legacy_resources};
+
+use format::{
+    FOOTER_LEN, HEADER_LEN, IndexEntry, derive_subkey, encode_header, open_private_rw_new,
+    read_index_at, scan_recovery_footer, unique_tmp_path, validate_header, write_index_and_footer,
+};
 
 /// 网站图标虚拟目录前缀。
 pub const NS_FAVICONS: &str = "/favicons/";
@@ -40,17 +38,8 @@ pub const NS_CUSTOM_ICONS: &str = "/custom_icons/";
 /// 条目加密附件虚拟目录前缀。
 pub const NS_ATTACHMENTS: &str = "/attachments/";
 
-const HEADER_MAGIC: [u8; 5] = *b"KVRES";
-const FOOTER_MAGIC: [u8; 8] = *b"KVRESEND";
-const FORMAT_VERSION: u8 = 1;
-const INDEX_VERSION: u32 = 1;
-const HEADER_LEN: u64 = 8;
-const FOOTER_LEN: u64 = 32;
-const MAX_VPATH_LEN: usize = 256;
-const MAX_RECOVERY_SCAN: u64 = 16 * 1024 * 1024;
 const AUTO_COMPACT_MIN_DEAD: u64 = 2 * 1024 * 1024;
 const AUTO_COMPACT_FORCE_DEAD: u64 = 8 * 1024 * 1024;
-const MAX_INDEX_BYTES: u32 = 64 * 1024 * 1024;
 
 /// 推导资源库默认路径（`<vault>.kvlt` → `<vault>.kvres`）。
 pub fn respack_path(vault_path: &Path) -> PathBuf {
@@ -67,46 +56,6 @@ pub fn respack_path(vault_path: &Path) -> PathBuf {
         name.push(".kvres");
         vault_path.with_file_name(name)
     }
-}
-
-/// 校验虚拟路径合法性（防空段、穿越与分隔符注入）。
-pub fn validate_vpath(vpath: &str) -> Result<&str, CoreError> {
-    if !vpath.starts_with('/')
-        || vpath.len() < 2
-        || vpath.len() > MAX_VPATH_LEN
-        || vpath.ends_with('/')
-        || vpath.contains('\0')
-        || vpath.contains('\\')
-    {
-        return Err(CoreError::Format(format!("非法资源虚拟路径: {vpath:?}")));
-    }
-    for seg in vpath[1..].split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(CoreError::Format(format!("非法资源虚拟路径: {vpath:?}")));
-        }
-    }
-    Ok(vpath)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct IndexEntry {
-    offset: u64,
-    sealed_len: u32,
-    plain_len: u64,
-    updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct IndexDoc {
-    version: u32,
-    entries: BTreeMap<String, IndexEntry>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Footer {
-    index_offset: u64,
-    index_len: u32,
-    dead_bytes: u64,
 }
 
 /// 资源库统计快照（供设置页展示与单测断言）。
@@ -134,187 +83,14 @@ struct ResPackInner {
 /// 线程安全的单文件加密资源库句柄（Drop 时自动擦除派生子密钥）。
 pub struct ResPack {
     path: PathBuf,
+    epoch: AtomicU64,
     inner: Mutex<ResPackInner>,
-}
-
-fn derive_subkey(master: &[u8; 32], domain: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    hasher.update(master);
-    let digest: [u8; 32] = hasher.finalize().into();
-    Zeroizing::new(digest)
-}
-
-fn encode_header() -> [u8; HEADER_LEN as usize] {
-    let mut buf = [0u8; HEADER_LEN as usize];
-    buf[0..5].copy_from_slice(&HEADER_MAGIC);
-    buf[5] = FORMAT_VERSION;
-    buf
-}
-
-fn validate_header(buf: &[u8; HEADER_LEN as usize]) -> Result<(), CoreError> {
-    if buf[0..5] != HEADER_MAGIC {
-        return Err(CoreError::Format("KVRES 文件魔数不匹配".into()));
-    }
-    if buf[5] != FORMAT_VERSION {
-        return Err(CoreError::Format(format!("不支持的 KVRES 版本：{}", buf[5])));
-    }
-    Ok(())
-}
-
-fn encode_footer(footer: Footer) -> [u8; FOOTER_LEN as usize] {
-    let mut buf = [0u8; FOOTER_LEN as usize];
-    buf[0..8].copy_from_slice(&footer.index_offset.to_le_bytes());
-    buf[8..12].copy_from_slice(&footer.index_len.to_le_bytes());
-    buf[16..24].copy_from_slice(&footer.dead_bytes.to_le_bytes());
-    buf[24..32].copy_from_slice(&FOOTER_MAGIC);
-    buf
-}
-
-fn parse_footer(buf: &[u8; FOOTER_LEN as usize]) -> Option<Footer> {
-    if buf[24..32] != FOOTER_MAGIC {
-        return None;
-    }
-    let index_offset = u64::from_le_bytes(buf[0..8].try_into().ok()?);
-    let index_len = u32::from_le_bytes(buf[8..12].try_into().ok()?);
-    let dead_bytes = u64::from_le_bytes(buf[16..24].try_into().ok()?);
-    if index_offset < HEADER_LEN || index_len == 0 || index_len > MAX_INDEX_BYTES {
-        return None;
-    }
-    Some(Footer { index_offset, index_len, dead_bytes })
-}
-
-fn validate_entries(doc: &IndexDoc, index_offset: u64) -> Result<(), CoreError> {
-    if doc.version != INDEX_VERSION {
-        return Err(CoreError::Format(format!("不支持的 KVRES 索引版本：{}", doc.version)));
-    }
-    for (k, e) in &doc.entries {
-        validate_vpath(k)?;
-        let end = e
-            .offset
-            .checked_add(4)
-            .and_then(|v| v.checked_add(u64::from(e.sealed_len)))
-            .ok_or_else(|| CoreError::Format("KVRES 条目偏移溢出".into()))?;
-        if e.offset < HEADER_LEN || end > index_offset || (e.sealed_len as usize) < crypto::NONCE_LEN + crypto::TAG_LEN {
-            return Err(CoreError::Format(format!("KVRES 条目越界：{k}")));
-        }
-    }
-    Ok(())
-}
-
-fn read_index_at(file: &mut File, end_pos: u64, index_key: &[u8; 32]) -> Result<(Footer, IndexDoc), CoreError> {
-    if end_pos < HEADER_LEN + FOOTER_LEN {
-        return Err(CoreError::Format("KVRES 文件过短".into()));
-    }
-    let mut fbuf = [0u8; FOOTER_LEN as usize];
-    file.seek(SeekFrom::Start(end_pos - FOOTER_LEN))?;
-    file.read_exact(&mut fbuf)?;
-    let footer = parse_footer(&fbuf).ok_or_else(|| CoreError::Format("KVRES Footer 无效".into()))?;
-    let expected_end = footer
-        .index_offset
-        .checked_add(u64::from(footer.index_len))
-        .and_then(|v| v.checked_add(FOOTER_LEN))
-        .ok_or_else(|| CoreError::Format("KVRES Footer 长度溢出".into()))?;
-    if expected_end != end_pos {
-        return Err(CoreError::Format("KVRES Footer 与文件长度不一致".into()));
-    }
-    let mut sealed = vec![0u8; footer.index_len as usize];
-    file.seek(SeekFrom::Start(footer.index_offset))?;
-    file.read_exact(&mut sealed)?;
-    let plain = Zeroizing::new(crypto::open(index_key, &sealed)?);
-    let doc: IndexDoc = serde_json::from_slice(&plain)?;
-    validate_entries(&doc, footer.index_offset)?;
-    Ok((footer, doc))
-}
-
-/// 崩溃恢复：从文件末尾向前扫描最近一个合法且可解密的 `KVRESEND` Footer。
-fn scan_recovery_footer(
-    file: &mut File,
-    file_len: u64,
-    index_key: &[u8; 32],
-) -> Option<(u64, Footer, IndexDoc)> {
-    let min_pos = file_len.saturating_sub(MAX_RECOVERY_SCAN).max(HEADER_LEN);
-    let mut end = file_len;
-    const CHUNK: u64 = 64 * 1024;
-    while end > min_pos {
-        let start = end.saturating_sub(CHUNK).max(min_pos);
-        let read_len = (end - start).min(file_len - start) as usize;
-        if read_len < FOOTER_MAGIC.len() {
-            break;
-        }
-        let mut buf = vec![0u8; read_len];
-        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-            return None;
-        }
-        let mut pos = buf.len();
-        while pos >= FOOTER_MAGIC.len() {
-            if buf[pos - FOOTER_MAGIC.len()..pos] == FOOTER_MAGIC {
-                let candidate_end = start + pos as u64;
-                if candidate_end < file_len
-                    && let Ok((footer, doc)) = read_index_at(file, candidate_end, index_key)
-                {
-                    return Some((candidate_end, footer, doc));
-                }
-            }
-            pos -= 1;
-        }
-        if start == min_pos {
-            break;
-        }
-        end = start.saturating_add((FOOTER_MAGIC.len() - 1) as u64);
-    }
-    None
-}
-
-fn open_private_rw_new(path: &Path) -> Result<File, CoreError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    Ok(file)
-}
-
-fn unique_tmp_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "vault.kvres".to_owned());
-    path.with_file_name(format!(".{name}.{}.tmp", Vault::new_uuid()))
-}
-
-fn write_index_and_footer(
-    file: &mut File,
-    index_offset: u64,
-    dead_bytes: u64,
-    entries: &BTreeMap<String, IndexEntry>,
-    index_key: &[u8; 32],
-) -> Result<u64, CoreError> {
-    let doc = IndexDoc { version: INDEX_VERSION, entries: entries.clone() };
-    let plain = Zeroizing::new(serde_json::to_vec(&doc)?);
-    let sealed = crypto::seal(index_key, &plain)?;
-    let index_len = u32::try_from(sealed.len())
-        .map_err(|_| CoreError::Format("KVRES 索引超过 4 GiB 上限".into()))?;
-    let footer = Footer { index_offset, index_len, dead_bytes };
-    file.write_all(&sealed)?;
-    file.write_all(&encode_footer(footer))?;
-    Ok(index_offset + sealed.len() as u64 + FOOTER_LEN)
 }
 
 impl ResPack {
     /// 打开既有 `.kvres` 文件，若不存在则惰性初始化空索引（首次写入时建盘）。
     pub fn open_or_create(path: &Path, key: [u8; 32]) -> Result<Self, CoreError> {
+        let key = Zeroizing::new(key);
         let data_key = derive_subkey(&key, b"kvres-v1-data\0");
         let index_key = derive_subkey(&key, b"kvres-v1-index\0");
         let mut inner = ResPackInner {
@@ -364,6 +140,7 @@ impl ResPack {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            epoch: AtomicU64::new(0),
             inner: Mutex::new(inner),
         })
     }
@@ -371,6 +148,16 @@ impl ResPack {
     /// 资源库文件路径。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 当前会话代际（锁库或切换活跃句柄时递增，拦截旧后台线程迟到 `swap`）。
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// 递增会话代际并返回新值。
+    pub fn bump_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
     /// 虚拟路径是否存在于索引中。
@@ -431,17 +218,56 @@ impl ResPack {
             .collect()
     }
 
-    /// 在锁内读取当前 `.kvres` 完整字节（不存在返回 `Ok(None)`，与并发写/压缩一致）。
+    /// 读取当前 `.kvres` 完整字节（超过 `max_bytes` 直接拒绝；不存在返回 `Ok(None)`）。
+    /// Unix 下在锁内打开文件描述符后即刻放锁再读盘，避免大文件同步阻塞 UI 线程。
+    pub fn read_file_bytes_capped(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, CoreError> {
+        #[cfg(unix)]
+        {
+            let (file, len) = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !inner.exists {
+                    return Ok(None);
+                }
+                if inner.file_len > max_bytes as u64 {
+                    return Err(CoreError::Format(format!(
+                        "本地资源库 (.kvres) 超过 {} MiB 同步上限",
+                        max_bytes / (1024 * 1024)
+                    )));
+                }
+                let file = match File::open(&self.path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(CoreError::Io(e)),
+                };
+                (file, inner.file_len)
+            };
+            let mut buf = Vec::new();
+            file.take(len).read_to_end(&mut buf)?;
+            Ok(Some(buf))
+        }
+        #[cfg(not(unix))]
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.exists {
+                return Ok(None);
+            }
+            if inner.file_len > max_bytes as u64 {
+                return Err(CoreError::Format(format!(
+                    "本地资源库 (.kvres) 超过 {} MiB 同步上限",
+                    max_bytes / (1024 * 1024)
+                )));
+            }
+            match fs::read(&self.path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(CoreError::Io(e)),
+            }
+        }
+    }
+
+    /// 在锁语义一致下读取当前 `.kvres` 完整字节（不存在返回 `Ok(None)`）。
     pub fn read_file_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.exists {
-            return Ok(None);
-        }
-        match fs::read(&self.path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(CoreError::Io(e)),
-        }
+        self.read_file_bytes_capped(usize::MAX)
     }
 
     /// 校验并原子热切换 `staged_path` 至本资源库（支持跨设备 `resource_key` 收敛）。
@@ -449,10 +275,53 @@ impl ResPack {
         let verified = Self::open_or_create(staged_path, key)?;
         let staged_inner = verified.inner.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent() && !parent.as_os_str().is_empty() {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(staged_path, &self.path)?;
+        rename_with_retry(staged_path, &self.path)?;
+        *inner = staged_inner;
+        Ok(())
+    }
+
+    /// 带代际与期望文件 SHA-256 守卫的原子热切换（防后台同步覆盖同步窗口内用户写入或旧会话）。
+    pub fn swap_from_staged_if_unchanged(
+        &self,
+        staged_path: &Path,
+        key: [u8; 32],
+        expected_sha: Option<&str>,
+        expected_epoch: u64,
+    ) -> Result<(), CoreError> {
+        if self.epoch() != expected_epoch {
+            return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
+        }
+        let verified = Self::open_or_create(staged_path, key)?;
+        let staged_inner = verified.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch() != expected_epoch {
+            return Err(CoreError::Conflict("资源库会话已变更，已取消覆盖本地 .kvres".into()));
+        }
+        let current_sha = if inner.exists || self.path.exists() {
+            match sha256_file(&self.path) {
+                Ok(s) => Some(s),
+                Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        if current_sha.as_deref() != expected_sha {
+            return Err(CoreError::Conflict(
+                "本地资源库在同步期间被修改，已保留本地写入，请再次同步".into(),
+            ));
+        }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        rename_with_retry(staged_path, &self.path)?;
         *inner = staged_inner;
         Ok(())
     }
@@ -545,7 +414,7 @@ impl ResPack {
                 let new_len = write_index_and_footer(&mut file, cursor, 0, &entries, &inner.index_key)?;
                 file.sync_all()?;
                 drop(file);
-                fs::rename(&tmp, &self.path)?;
+                rename_with_retry(&tmp, &self.path)?;
                 Ok((cursor, new_len, entries))
             })();
             match res {
@@ -733,7 +602,7 @@ impl ResPack {
             dst.sync_all()?;
             drop(dst);
             drop(src);
-            fs::rename(&tmp, &self.path)?;
+            rename_with_retry(&tmp, &self.path)?;
             Ok((cursor, new_len, new_entries))
         })();
         match res {

@@ -257,7 +257,7 @@ pub(crate) fn s3_put(client: &Client, url: &Url, cfg: &RemoteSyncConfig, bytes: 
         r.body(bytes.to_vec())
     })?;
     if resp.status() == StatusCode::PRECONDITION_FAILED {
-        return Err(CoreError::Other("远端 S3 对象已被其他设备更新（HTTP 412），请重新同步合并".into()));
+        return Err(CoreError::Conflict("远端 S3 对象已被其他设备更新（HTTP 412），请重新同步合并".into()));
     }
     if !resp.status().is_success() {
         return Err(s3_status_error("S3 上传失败", resp.status()));

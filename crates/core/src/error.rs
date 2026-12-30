@@ -54,6 +54,10 @@ pub enum CoreError {
     #[error("暂不支持: {0}")]
     Unsupported(String),
 
+    /// 并发冲突（HTTP 412 / 本地资源库并发修改 / 会话代际变更）。
+    #[error("{0}")]
+    Conflict(String),
+
     /// 其他错误。
     #[error("{0}")]
     Other(String),
