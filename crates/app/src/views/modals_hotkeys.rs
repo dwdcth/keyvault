@@ -23,7 +23,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         ui.separator();
         section_title(ui, tr("窗口与全局导航"));
-        let kh_nav = key_hint("1–6");
+        let kh_nav = key_hint("1–7");
         let kh_k = key_hint("K");
         let kh_n = key_hint("N");
         let kh_l = key_hint("L");

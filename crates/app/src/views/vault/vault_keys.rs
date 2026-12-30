@@ -41,7 +41,7 @@ pub(super) fn handle(
         )
     {
         if app.vault_selected.as_deref() != Some(next_id.as_str()) {
-            app.vault_reveal_pw = false;
+            app.set_reveal_pw(false);
         }
         app.vault_selected = Some(next_id);
         page_state.page = next_page;

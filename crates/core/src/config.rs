@@ -301,6 +301,20 @@ pub struct AppConfig {
     /// Auto-Type 执行前始终弹窗展示未展开模板供确认（默认关闭）。
     #[serde(default)]
     pub auto_type_always_confirm: bool,
+    /// 详情明文展开后自动重新遮蔽的秒数（默认 30；0 表示关闭）。
+    #[serde(default = "default_auto_remask_secs")]
+    pub auto_remask_secs: u32,
+    /// 解锁后默认打开的页面（`""` / `"vault"` → 密码库；`"totp"` → 二次验证码）。
+    #[serde(default)]
+    pub unlock_landing: String,
+    /// Linux Wayland XDG RemoteDesktop Portal 持久授权令牌。
+    #[serde(default)]
+    pub wayland_portal_token: String,
+}
+
+/// 明文自动遮蔽默认秒数（30 秒）。
+const fn default_auto_remask_secs() -> u32 {
+    30
 }
 
 /// 附件上限默认值（16 MiB）。
@@ -467,6 +481,9 @@ impl Default for AppConfig {
             clipboard_keep_alive: false,
             auto_type_direct_match: false,
             auto_type_always_confirm: false,
+            auto_remask_secs: default_auto_remask_secs(),
+            unlock_landing: String::new(),
+            wayland_portal_token: String::new(),
         }
     }
 }

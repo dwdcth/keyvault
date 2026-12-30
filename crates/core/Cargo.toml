@@ -37,6 +37,8 @@ data-encoding = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 csv = { workspace = true }
+# Keeva Wave 2：1Password .1pux 导入（纯 Rust zlib-rs deflate）。
+zip = { workspace = true }
 # Wave 4：URL 匹配模式 Regex（url_match.rs）。
 regex = { workspace = true }
 # Wave 1：云端同步与在线安全情报（Bitwarden 真实同步 + HIBP + Sends）。

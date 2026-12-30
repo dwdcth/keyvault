@@ -105,8 +105,8 @@ pub(crate) fn toggle_row_reveal(item_id: &str, label: &str) {
     });
 }
 
-/// 清空全部行内显隐（锁定 / 切条目）。
-fn clear_row_reveals() {
+/// 清空全部行内显隐（锁定 / 切条目 / 自动重新遮蔽）。
+pub(crate) fn clear_row_reveals() {
     REVEALED_ROWS.with(|rows| rows.borrow_mut().clear());
 }
 
@@ -301,7 +301,7 @@ fn g_clear_pending() {
 /// 验证通过后执行原敏感动作（值先克隆快照，避免与 `&mut app` 借用交叉）。
 fn execute(app: &mut KeyVaultApp, item_id: &str, action: &PendingSecret) {
     match action {
-        PendingSecret::Reveal => app.vault_reveal_pw = true,
+        PendingSecret::Reveal => app.set_reveal_pw(true),
         PendingSecret::CopyPassword => {
             let pw = app
                 .item(Some(item_id))
@@ -326,7 +326,12 @@ fn execute(app: &mut KeyVaultApp, item_id: &str, action: &PendingSecret) {
                 app.copy_secret(&pw, tr("历史密码"));
             }
         }
-        PendingSecret::RevealRow(label) => toggle_row_reveal(item_id, label),
+        PendingSecret::RevealRow(label) => {
+            toggle_row_reveal(item_id, label);
+            if row_revealed(item_id, label) {
+                app.arm_reveal_deadline();
+            }
+        }
         PendingSecret::CopyField { label, value } => {
             // 展开安全占位符后复制（与 `detail_fields::copy_expanding` 同语义；
             // 经 `vault` 模块 re-export 访问）。

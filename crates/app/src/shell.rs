@@ -86,7 +86,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let scan_tip = if is_en() { format!("Re-run check ({})", key_hint("R")) } else { format!("重新体检（{}）", key_hint("R")) };
             let save_tip = if is_en() { format!("Save settings ({})", key_hint("S")) } else { format!("保存设置（{}）", key_hint("S")) };
             match app.tab {
-                Tab::Vault => {
+                Tab::Vault | Tab::Totp => {
                     if ui
                         .button(tr("新建条目"))
                         .primary()
@@ -175,6 +175,7 @@ fn render_header(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn render_body(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     match app.tab {
         Tab::Vault => views::vault::render(app, ui),
+        Tab::Totp => views::totp::render(app, ui),
         Tab::Generator => views::generator::render(app, ui),
         Tab::Watchtower => views::watchtower::render(app, ui),
         Tab::Sends => views::sends::render(app, ui),
@@ -209,9 +210,16 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
             divider_h(ui, border2);
 
-            // 导航列表（栈数组：6 项定长，免每帧堆分配）。
-            let nav: [(Tab, IconName, usize); 6] = [
+            // 快捷分类 2×2 磁贴（全部 / 收藏 / 验证码 / 通行密钥）。
+            render_quick_tiles(app, ui);
+
+            // 导航列表（栈数组：7 项定长，免每帧堆分配）。
+            let totp_n = app.vault.as_ref().map_or(0, |v| {
+                v.items.iter().filter(|i| !i.deleted && i.has_totp()).count()
+            });
+            let nav: [(Tab, IconName, usize); 7] = [
                 (Tab::Vault, IconName::ShieldCheck, app.vault.as_ref().map_or(0, |v| v.alive_count())),
+                (Tab::Totp, IconName::Clock, totp_n),
                 (Tab::Generator, IconName::Key, 0),
                 (Tab::Watchtower, IconName::Warning, app
                     .wt_report
@@ -433,4 +441,85 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             });
         });
     let _ = (border,);
+}
+
+/// 侧边栏 2×2 快捷分类磁贴（全部 / 收藏 / 验证码 / 通行密钥）。
+fn render_quick_tiles(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
+    let (all_n, fav_n, totp_n, pk_n) = app.vault.as_ref().map_or((0, 0, 0, 0), |v| {
+        let mut all = 0_usize;
+        let mut fav = 0_usize;
+        let mut totp = 0_usize;
+        for i in &v.items {
+            if !i.deleted {
+                all += 1;
+                if i.favorite { fav += 1; }
+                if i.has_totp() { totp += 1; }
+            }
+        }
+        (all, fav, totp, v.passkeys.len())
+    });
+    let t = ui.theme();
+    let (muted_bg, accent, warning, success, border, radius) = (
+        t.muted, t.accent, t.warning, t.success, t.border, t.radius,
+    );
+    let mut act: Option<u8> = None;
+    let tile = |ui: &mut Ui<'_>, icon: IconName, label: &str, count: usize, col: Color, id: u8, act: &mut Option<u8>| {
+        let (_, resp) = ui
+            .container(
+                Style::column()
+                    .w_fill()
+                    .p(8)
+                    .gap(4)
+                    .bg(muted_bg)
+                    .border(1, border)
+                    .rounded(radius),
+            )
+            .children_with_response(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.container(
+                        Style::row()
+                            .w(20)
+                            .h(20)
+                            .rounded(5)
+                            .bg(col.alpha(0.16))
+                            .items_center()
+                            .justify_center(),
+                    )
+                    .children(|ui| {
+                        ui.icon(icon).size(12).text_color(col);
+                    });
+                    ui.text(count.to_string()).text_size(12).font_semibold().mono();
+                });
+                ui.text(label).text_size(11).muted().truncate();
+            });
+        if resp.clicked() {
+            *act = Some(id);
+        }
+    };
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row().w_fill().gap(6).children(|ui| {
+            tile(ui, IconName::ShieldCheck, tr("全部"), all_n, accent, 0, &mut act);
+            tile(ui, IconName::Star, tr("收藏"), fav_n, warning, 1, &mut act);
+        });
+        ui.row().w_fill().gap(6).children(|ui| {
+            tile(ui, IconName::Clock, tr("验证码"), totp_n, success, 2, &mut act);
+            tile(ui, IconName::LockKeyhole, tr("通行密钥"), pk_n, success, 3, &mut act);
+        });
+    });
+    match act {
+        Some(0) => {
+            app.tab = Tab::Vault;
+            views::vault::rows_cache::queue_quick_view(views::vault::rows_cache::QuickView::All);
+        }
+        Some(1) => {
+            app.tab = Tab::Vault;
+            views::vault::rows_cache::queue_quick_view(views::vault::rows_cache::QuickView::Favorites);
+        }
+        Some(2) => app.tab = Tab::Totp,
+        Some(3) => {
+            app.tab = Tab::Vault;
+            views::vault::rows_cache::queue_quick_view(views::vault::rows_cache::QuickView::Passkeys);
+        }
+        _ => {}
+    }
 }

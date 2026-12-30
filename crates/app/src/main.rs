@@ -40,6 +40,7 @@ mod shell;
 mod ssh_agent_ui;
 mod theme;
 mod toast_state;
+mod totp_qr;
 mod views;
 mod webauthn_2fa;
 mod window_privacy;

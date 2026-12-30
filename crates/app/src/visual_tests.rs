@@ -55,6 +55,9 @@ fn demo_cfg() -> AppConfig {
     clipboard_keep_alive: false,
     auto_type_direct_match: false,
     auto_type_always_confirm: false,
+    auto_remask_secs: 30,
+    unlock_landing: String::new(),
+    wayland_portal_token: String::new(),
     }
 }
 

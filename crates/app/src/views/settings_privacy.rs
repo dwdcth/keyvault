@@ -135,6 +135,28 @@ fn render_sleep_and_clipboard(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
             });
         });
+
+        let mut remask_val = app.cfg.auto_remask_secs.to_string();
+        let remask_opts = [
+            ("0".to_owned(), tr("关闭（不自动遮蔽）").to_owned()),
+            ("15".to_owned(), if is_en() { "15 seconds".to_owned() } else { "15 秒".to_owned() }),
+            ("30".to_owned(), if is_en() { "30 seconds".to_owned() } else { "30 秒".to_owned() }),
+            ("60".to_owned(), if is_en() { "60 seconds".to_owned() } else { "60 秒".to_owned() }),
+            ("120".to_owned(), if is_en() { "2 minutes".to_owned() } else { "2 分钟".to_owned() }),
+        ];
+        form_row(ui, tr("明文自动遮蔽"), |ui| {
+            if ui.select(&mut remask_val, &remask_opts).w(200).changed()
+                && let Ok(secs) = remask_val.parse::<u32>()
+            {
+                app.cfg.auto_remask_secs = secs;
+                if secs == 0 {
+                    app.reveal_deadline = None;
+                } else if app.vault_reveal_pw {
+                    app.arm_reveal_deadline();
+                }
+                app.save_cfg();
+            }
+        });
     });
 
     if toggle_sleep {

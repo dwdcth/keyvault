@@ -84,6 +84,7 @@ pub fn render_all(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // 文件对话框结果须每帧无条件轮询（不可置于 ui.dialog 闭包内）。
     modals_edit_extra::poll_file_dialog(app, ui);
+    crate::totp_qr::poll_edit_qr_dialog(app, ui);
     let title = if app.edit_draft.editing_id.is_some() {
         tr("编辑条目")
     } else {
@@ -218,13 +219,29 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             }
             field(ui, tr("TOTP 密钥"), |ui| {
-                submitted |= ui
-                    .text_input(&mut app.edit_draft.totp)
-                    .placeholder(tr("Base32 或 otpauth:// URI"))
-                    .w_fill()
-                    .mono()
-                    .response()
-                    .submitted();
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    submitted |= ui
+                        .text_input(&mut app.edit_draft.totp)
+                        .placeholder(tr("Base32 或 otpauth:// URI"))
+                        .w_fill()
+                        .mono()
+                        .response()
+                        .submitted();
+                    if ui.button("").outline().small().icon_only().icon(IconName::Image).tooltip(tr("从图片识别二维码")).clicked() {
+                        ui.show_file_dialog(
+                            "pick_totp_qr",
+                            FileDialog::open_file()
+                                .title(tr("选择包含 TOTP 二维码的图片"))
+                                .filter(tr("图片文件"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]),
+                        );
+                    }
+                    if ui.button("").outline().small().icon_only().icon(IconName::Clipboard).tooltip(tr("从剪贴板图片识别二维码")).clicked() {
+                        match crate::totp_qr::decode_totp_from_clipboard() {
+                            Ok(uri) => crate::totp_qr::apply_uri_to_draft(app, &uri),
+                            Err(e) => app.toast_err(tr("二维码识别失败"), e),
+                        }
+                    }
+                });
             });
         }
         field(ui, tr("标签"), |ui| {

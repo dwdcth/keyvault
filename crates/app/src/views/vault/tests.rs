@@ -155,6 +155,7 @@ fn make_table_harness(deleted_row0: bool, reprompt_row1: bool) -> (cpui::Offscre
             url: "https://example.com".to_owned(),
             has_username: true,
             has_password: true,
+            has_totp: false,
             favorite: false,
             reprompt: i == 1 && reprompt_row1,
             star_color: theme.muted_foreground,

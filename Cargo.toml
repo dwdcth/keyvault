@@ -66,6 +66,11 @@ cpui-desktop = "0.4.3"
 cpui-notify = "0.4.3"
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 png = "0.18.1"
+# Keeva Wave 2：纯 Rust 二维码解码（TOTP 图片/剪贴板扫码）与 1Password .1pux ZIP 解析。
+# 严格关闭默认特性，避免拉入 C 压缩库或重复版本依赖。
+rqrr = { version = "0.11", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # 浏览器桥接（KeePassXC-Browser 协议兼容，NaCl crypto_box）
 crypto_box = { version = "0.9.1", features = ["salsa20", "std"] }

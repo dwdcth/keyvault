@@ -31,6 +31,8 @@ pub use crate::toast_state::{ToastMsg, ToastTone};
 pub enum Tab {
     /// 密码库。
     Vault,
+    /// 二次验证码（TOTP 专属视图）。
+    Totp,
     /// 生成器。
     Generator,
     /// 安全体检。
@@ -48,6 +50,7 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Vault => crate::i18n::tr("密码库"),
+            Self::Totp => crate::i18n::tr("二次验证码"),
             Self::Generator => crate::i18n::tr("生成器"),
             Self::Watchtower => crate::i18n::tr("安全体检"),
             Self::Sends => crate::i18n::tr("安全发送"),
@@ -60,6 +63,7 @@ impl Tab {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Vault => crate::i18n::tr("统一密码库 · 跨账户合并视图"),
+            Self::Totp => crate::i18n::tr("实时动态验证码 · 收藏置顶 · 临期预警"),
             Self::Generator => crate::i18n::tr("密码 · 助记词 · PIN · SSH 密钥"),
             Self::Watchtower => crate::i18n::tr("14 项安全风险体检"),
             Self::Sends => crate::i18n::tr("加密临时分享草稿"),
@@ -136,6 +140,8 @@ pub struct KeyVaultApp {
     pub vault_selected: Option<String>,
     /// 详情面板是否显示明文密码。
     pub vault_reveal_pw: bool,
+    /// 明文自动重新遮蔽截止时刻（`None` = 未计时）。
+    pub reveal_deadline: Option<Instant>,
     /// 快速搜索面板一次性触发器（全局热键 / 页头入口置位，`quick_search.rs` 消费）。
     pub quick_search_trigger: bool,
 
@@ -329,6 +335,8 @@ impl KeyVaultApp {
         vault_path: PathBuf,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(target_os = "linux")]
+        crate::autotype::wayland::seed_portal_token(&cfg.wayland_portal_token);
         let mut app = Self {
             locked: true,
             unlock_busy: false,
@@ -354,6 +362,7 @@ impl KeyVaultApp {
             vault_folder: None,
             vault_selected: None,
             vault_reveal_pw: false,
+            reveal_deadline: None,
             quick_search_trigger: false,
             gen_tab: GenTab::Password,
             gen_pw_opts: keyvault_core::generator::PasswordOptions::default(),
@@ -648,11 +657,52 @@ impl KeyVaultApp {
         self.edit_draft = draft;
         self.modal_edit_open = true;
     }
+
+    /// 统一切换明文显隐开关并同步自动重新遮蔽倒计时。
+    pub fn set_reveal_pw(&mut self, reveal: bool) {
+        self.vault_reveal_pw = reveal;
+        if reveal {
+            self.arm_reveal_deadline();
+        } else {
+            self.reveal_deadline = None;
+        }
+    }
+
+    /// 刷新明文自动重新遮蔽截止时刻（配置为 0 时关闭）。
+    pub fn arm_reveal_deadline(&mut self) {
+        let secs = self.cfg.auto_remask_secs;
+        self.reveal_deadline = (secs > 0)
+            .then(|| Instant::now() + std::time::Duration::from_secs(u64::from(secs)));
+    }
+
+    /// 若自动重新遮蔽倒计时已到期，立即隐藏全部明文密码与行内机密。
+    pub fn tick_auto_remask(&mut self) {
+        if let Some(deadline) = self.reveal_deadline
+            && Instant::now() >= deadline
+        {
+            self.vault_reveal_pw = false;
+            self.reveal_deadline = None;
+            crate::views::modals_reprompt::clear_row_reveals();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_remask_hides_revealed_secret_after_deadline() {
+        let mut app = crate::visual_tests::make_demo_app(Tab::Vault, false);
+        app.cfg.auto_remask_secs = 30;
+        app.set_reveal_pw(true);
+        assert!(app.vault_reveal_pw);
+        assert!(app.reveal_deadline.is_some());
+        app.reveal_deadline = Some(Instant::now() - std::time::Duration::from_secs(1));
+        app.tick_auto_remask();
+        assert!(!app.vault_reveal_pw);
+        assert!(app.reveal_deadline.is_none());
+    }
 
     #[test]
     fn delete_item_keeps_attachment_in_trash_and_cleans_on_purge() {

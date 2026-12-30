@@ -173,6 +173,7 @@ impl KeyVaultApp {
         self.vault = None;
         self.vault_selected = None;
         self.vault_reveal_pw = false;
+        self.reveal_deadline = None;
         self.vault_folder = None;
         self.vault_search.clear();
         self.vault_filter_kind = keyvault_core::model::ItemKindTag::All;

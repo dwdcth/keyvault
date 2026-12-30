@@ -160,7 +160,7 @@ pub(crate) fn handle_shell_shortcuts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     }
     if ui.shortcut_pressed(Shortcut::command('n')) {
         match app.tab {
-            Tab::Vault => app.open_edit(None),
+            Tab::Vault | Tab::Totp => app.open_edit(None),
             Tab::Accounts => {
                 app.modal_add_account = Some(AddAccountDraft {
                     label: String::new(),
@@ -193,13 +193,14 @@ pub(crate) fn handle_shell_shortcuts(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         app.copy_secret(&value, "生成结果");
         return;
     }
-    const TABS: [(char, Tab); 6] = [
+    const TABS: [(char, Tab); 7] = [
         ('1', Tab::Vault),
-        ('2', Tab::Generator),
-        ('3', Tab::Watchtower),
-        ('4', Tab::Sends),
-        ('5', Tab::Accounts),
-        ('6', Tab::Settings),
+        ('2', Tab::Totp),
+        ('3', Tab::Generator),
+        ('4', Tab::Watchtower),
+        ('5', Tab::Sends),
+        ('6', Tab::Accounts),
+        ('7', Tab::Settings),
     ];
     for (ch, tab) in TABS {
         if ui.shortcut_pressed(Shortcut::command(ch)) {

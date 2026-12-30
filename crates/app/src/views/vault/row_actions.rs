@@ -22,6 +22,8 @@ pub(super) enum RowAction {
     CopyUsername(String),
     /// 快捷复制密码（受 reprompt 门控）。
     CopyPassword { id: String, reprompt: bool },
+    /// 快捷复制 TOTP 验证码（受 reprompt 门控）。
+    CopyTotp { id: String, reprompt: bool },
     /// 快捷编辑条目（受 reprompt 门控）。
     Edit { id: String, reprompt: bool },
     /// 移入回收站（经确认弹窗）。
@@ -60,7 +62,7 @@ pub(crate) fn open_duplicate(app: &mut KeyVaultApp, item_id: &str) {
 }
 
 /// 切换条目收藏并落盘（表格行与详情面板共用，保证 `updated_at` 与 `mark_dirty` 一致）。
-pub(super) fn toggle_favorite_and_save(app: &mut KeyVaultApp, id: &str) {
+pub(crate) fn toggle_favorite_and_save(app: &mut KeyVaultApp, id: &str) {
     let before = app.item(Some(id)).cloned();
     if apply_toggle_favorite(app, id) {
         let after = app.item(Some(id)).cloned();
@@ -100,7 +102,7 @@ pub(super) fn dispatch(
     match action {
         RowAction::Select(id) => {
             app.vault_selected = Some(id);
-            app.vault_reveal_pw = false;
+            app.set_reveal_pw(false);
         }
         RowAction::ToggleBulk(id) => match bulk_sel.iter().position(|x| *x == id) {
             Some(pos) => {
@@ -125,6 +127,18 @@ pub(super) fn dispatch(
                     .map(|it| it.password.as_str().to_owned());
                 if let Some(pw) = pw {
                     app.copy_secret(&pw, tr("密码"));
+                }
+            }
+        }
+        RowAction::CopyTotp { id, reprompt } => {
+            if guard(ui, app, &id, reprompt, PendingSecret::CopyTotp) {
+                let now = chrono::Utc::now().timestamp().max(0) as u64;
+                let code = app
+                    .item(Some(id.as_str()))
+                    .and_then(|it| it.totp.as_ref())
+                    .map(|cfg| keyvault_core::totp::code(cfg, now));
+                if let Some(code) = code {
+                    app.copy_secret(&code, tr("动态验证码"));
                 }
             }
         }

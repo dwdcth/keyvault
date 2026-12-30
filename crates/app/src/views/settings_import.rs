@@ -12,6 +12,9 @@
 //! - 全程不 panic：读文件 / 解析 / 保存任一失败 Toast 报错；
 //! - 锁定态（`app.locked` 或无保险库）导入按钮禁用。
 
+#[path = "settings_import_1pux.rs"]
+mod onepux;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -138,6 +141,7 @@ const SOURCES: [SourceSpec; 11] = [
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     // ===== 文件对话框轮询（每帧、无条件、任何按钮分支之前）=====
     poll_file_dialogs(app, ui);
+    onepux::poll_file_dialog(app, ui);
     poll_restore_dialogs(app, ui);
     super::settings_pass_import::poll_file_dialog(app, ui);
 
@@ -146,6 +150,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let locked = app.locked || app.vault.is_none();
     // 点击收集（卡片闭包外派发，见下方 show_file_dialog）。
     let mut picked: Option<&'static SourceSpec> = None;
+    let mut picked_1pux = false;
     ui.container(card).children(|ui| {
         ui.heading(tr("从其他密码管理器导入"));
         ui.text(tr("选择对应产品的导出文件，条目与文件夹将合并到主账户（文件夹按名称去重，不产生重复）。"))
@@ -179,6 +184,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 });
             });
         }
+        if onepux::render_row(ui, locked) {
+            picked_1pux = true;
+        }
 
         if locked {
             ui.text(tr("保险库未解锁：解锁后即可导入。")).text_sm().muted();
@@ -194,6 +202,9 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .title(tr(source.title))
                 .filter(tr(filter_name), extensions),
         );
+    }
+    if picked_1pux {
+        onepux::open_dialog(ui);
     }
 
     // ===== 灾备恢复 + CSV 导出（Wave 10）=====

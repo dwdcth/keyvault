@@ -10,7 +10,6 @@
 use cpui::{Align, IconName, Style, TableColumn, Ui};
 
 use keyvault_core::model::{ItemKindTag, Vault, VaultItem};
-use keyvault_core::watchtower::Check;
 
 use crate::app::{KeyVaultApp, Tab};
 use crate::i18n::{is_en, tr};
@@ -26,7 +25,7 @@ mod env_io;
 mod pagination;
 mod passkeys;
 mod row_actions;
-mod rows_cache;
+pub(crate) mod rows_cache;
 mod search_ac;
 mod vault_keys;
 mod vault_sort;
@@ -34,7 +33,10 @@ mod vault_toolbar;
 
 pub(crate) use attachments::clear_preview;
 pub(crate) use attachments::preview as attachments_preview;
+pub(crate) use detail::DetailJump;
+pub(crate) use detail::render as render_detail;
 pub(crate) use row_actions::open_duplicate;
+pub(crate) use row_actions::toggle_favorite_and_save;
 pub(crate) use rows_cache::clear_rows_cache;
 pub(crate) use vault_toolbar::queue_account_filter;
 use pagination::PageState;
@@ -108,10 +110,22 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let accent = t.accent;
     let danger = t.danger;
 
-    let kpis = kpi_snapshot(vault, app.wt_report.as_ref());
+    let kpis = rows_cache::kpi_snapshot(vault, app.wt_report.as_ref());
     // 标签 / 账户下拉与分页状态（均在 render 最外层 local_mut 承载，宽窄屏共享同槽）。
     let mut pickers: VaultFilters =
         ui.local_mut("vault_filter_local", VaultFilters::default, |s| s.clone());
+    // 消费侧边栏快捷磁贴跳转指令，同层写回。
+    if let Some(qv) = rows_cache::take_quick_view() {
+        app.vault_show_trash = false;
+        app.vault_filter_kind = ItemKindTag::All;
+        app.vault_folder = None;
+        pickers.wt_filter.clear();
+        app.vault_favorites_only = qv == rows_cache::QuickView::Favorites;
+        pickers.passkey_only = qv == rows_cache::QuickView::Passkeys;
+        pickers.totp_only = false;
+        let snapshot = pickers.clone();
+        ui.local_mut("vault_filter_local", VaultFilters::default, |s| *s = snapshot);
+    }
     // 消费跨视图（账户页）跳转的账户筛选请求，同层写回。
     if let Some(acct_id) = vault_toolbar::take_account_filter() {
         pickers.account = acct_id;
@@ -209,7 +223,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     Some(RowView {
                         id: id.clone(),
                         name: item.name.clone(),
-                        icon: kind_icon(item.kind_tag()),
+                        icon: rows_cache::kind_icon(item.kind_tag()),
                         icon_color: if item.deleted { danger } else { muted_fg },
                         favicon: crate::brand_icons::resolve_icon(app, item, waker.clone()),
                         kind_label: item.kind_tag().label(),
@@ -221,6 +235,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                         url: item.primary_url().unwrap_or("—").to_owned(),
                         has_username: !item.username.is_empty(),
                         has_password: !item.password.as_str().is_empty(),
+                        has_totp: item.has_totp(),
                         favorite: item.favorite,
                         reprompt: item.reprompt,
                         star_color: if item.favorite { accent } else { muted_fg },
@@ -433,22 +448,25 @@ fn item_table_hl(
     let cols_full = [
         TableColumn::new("").w(34).align(Align::Center),
         TableColumn::new(tr("名称")).w_fill(),
-        TableColumn::new(tr("类型")).w(78),
-        TableColumn::new(tr("用户名")).w(136),
-        TableColumn::new("URL").w(190),
-        TableColumn::new(tr("收藏")).w(44).align(Align::Center),
-        TableColumn::new(tr("更新")).w(88),
-        TableColumn::new(tr("操作")).w(128).align(Align::Center),
+        TableColumn::new(tr("类型")).w(72),
+        TableColumn::new(tr("用户名")).w(122),
+        TableColumn::new("URL").w(150),
+        TableColumn::new(tr("验证码")).w(136),
+        TableColumn::new(tr("收藏")).w(42).align(Align::Center),
+        TableColumn::new(tr("更新")).w(80),
+        TableColumn::new(tr("操作")).w(126).align(Align::Center),
     ];
     let cols_split = [
         TableColumn::new("").w(34).align(Align::Center),
         TableColumn::new(tr("名称")).w_fill(),
-        TableColumn::new(tr("用户名")).w(116),
-        TableColumn::new(tr("收藏")).w(42).align(Align::Center),
-        TableColumn::new(tr("操作")).w(124).align(Align::Center),
+        TableColumn::new(tr("用户名")).w(108),
+        TableColumn::new(tr("收藏")).w(40).align(Align::Center),
+        TableColumn::new(tr("操作")).w(148).align(Align::Center),
     ];
     let cols: &[TableColumn] = if split_open { &cols_split } else { &cols_full };
     let table_h = ((rows.len() as f32) * row_h + 40.0).clamp(220.0, 340.0);
+    let page_keys: Vec<(&str, bool, bool)> = rows.iter().map(|r| (r.id.as_str(), r.has_totp, r.reprompt)).collect();
+    let page_totps = crate::views::totp_ring::compute_page_totps(app.vault.as_ref(), &page_keys);
 
     let selected_id = app.vault_selected.clone();
     let mut row_selected = selected_id
@@ -495,6 +513,22 @@ fn item_table_hl(
         row.cell(|ui| rows_cache::render_highlighted(ui, r.username.as_str(), highlight_terms, fg, accent, false, false));
         if !split_open {
             row.cell(|ui| rows_cache::render_highlighted(ui, r.url.as_str(), highlight_terms, muted_fg, accent, true, false));
+            row.cell(|ui| {
+                if let Some((ref code, rem, period)) = page_totps[idx] {
+                    let cc = crate::views::totp_ring::code_color(&ui.theme(), rem);
+                    ui.key(("row_totp", r.id.as_str()), |ui| {
+                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                            ui.text(code.as_str()).text_size(12).mono().text_color(cc).truncate();
+                            crate::views::totp_ring::render_ring(ui, rem, period, 22.0);
+                            if ui.button("").ghost().small().icon_only().icon(IconName::Copy).tooltip(tr("复制验证码")).clicked() {
+                                pending_action = Some(RowAction::CopyTotp { id: r.id.clone(), reprompt: r.reprompt });
+                            }
+                        });
+                    });
+                } else {
+                    ui.text("—").text_sm().muted();
+                }
+            });
         }
         row.cell(|ui| {
             ui.key(("row_star", r.id.as_str()), |ui| {
@@ -530,6 +564,13 @@ fn item_table_hl(
                         pending_action = Some(RowAction::CopyPassword { id: r.id.clone(), reprompt: r.reprompt });
                     }
                 });
+                if split_open && r.has_totp {
+                    ui.key(("row_cp_totp", r.id.as_str()), |ui| {
+                        if ui.button("").ghost().small().icon_only().icon(IconName::Clock).tooltip(tr("复制验证码")).clicked() {
+                            pending_action = Some(RowAction::CopyTotp { id: r.id.clone(), reprompt: r.reprompt });
+                        }
+                    });
+                }
                 ui.key(("row_del", r.id.as_str()), |ui| {
                     let (icon, tip) = if r.deleted { (IconName::Refresh, tr("恢复条目")) } else { (IconName::Trash, tr("移入回收站")) };
                     if ui.button("").ghost().small().icon_only().icon(icon).tooltip(tip).clicked() {
@@ -546,7 +587,7 @@ fn item_table_hl(
     {
         if app.vault_selected.as_deref() != Some(r.id.as_str()) {
             app.vault_selected = Some(r.id.clone());
-            app.vault_reveal_pw = false;
+            app.set_reveal_pw(false);
         }
         if !r.deleted {
             row_actions::dispatch(
@@ -561,60 +602,6 @@ fn item_table_hl(
         && let Some(r) = rows.get(idx)
     {
         row_actions::dispatch(app, ui, RowAction::Select(r.id.clone()), bulk_sel);
-    }
-}
-
-/// KPI 数值快照。
-struct Kpis {
-    /// 条目总数文本。
-    total: String,
-    /// 收藏数文本。
-    favorites: String,
-    /// 回收站数文本。
-    trash: String,
-    /// 弱密码数文本（无报告时为 —）。
-    weak: String,
-}
-
-/// KPI 快照（条目总数 / 收藏 / 回收站 / 弱密码）。
-/// KPI 数值快照：**单次遍历**同时统计存活 / 收藏 / 回收站（取代三遍独立全表扫描）。
-fn kpi_snapshot(vault: &Vault, wt_report: Option<&keyvault_core::watchtower::WatchtowerReport>) -> Kpis {
-    let (mut total, mut favorites, mut trash) = (0usize, 0usize, 0usize);
-    for item in &vault.items {
-        if item.deleted {
-            trash += 1;
-        } else {
-            total += 1;
-            if item.favorite {
-                favorites += 1;
-            }
-        }
-    }
-    Kpis {
-        total: total.to_string(),
-        favorites: favorites.to_string(),
-        trash: trash.to_string(),
-        weak: wt_report
-            .map(|r| r.count(Check::WeakPassword).to_string())
-            .unwrap_or_else(|| "—".to_owned()),
-    }
-}
-
-/// 类型标签 → 图标。
-fn kind_icon(tag: ItemKindTag) -> IconName {
-    match tag {
-        ItemKindTag::All => IconName::ShieldCheck,
-        ItemKindTag::Login => IconName::Key,
-        ItemKindTag::Card => IconName::Card,
-        ItemKindTag::Identity => IconName::User,
-        ItemKindTag::Note => IconName::FileText,
-        ItemKindTag::SshKey => IconName::Terminal,
-        ItemKindTag::Env => IconName::Braces,
-        // Wave 10 新类型图标（Track C 视觉打磨可再调）。
-        ItemKindTag::BankAccount => IconName::Card,
-        ItemKindTag::DriversLicense => IconName::User,
-        ItemKindTag::Passport => IconName::User,
-        ItemKindTag::GpgKey => IconName::Key,
     }
 }
 

@@ -95,6 +95,11 @@ impl KeyVaultApp {
         self.vault_rev += 1;
         self.master_password = Some(data.master_password);
         self.locked = false;
+        self.tab = if self.cfg.unlock_landing == "totp" {
+            crate::app::Tab::Totp
+        } else {
+            crate::app::Tab::Vault
+        };
         if let (Some(vault), Some(vf), Some(mk)) =
             (self.vault.as_mut(), self.vault_file.as_mut(), self.cached_master_key.as_ref())
         {

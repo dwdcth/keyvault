@@ -347,9 +347,12 @@ pub(super) fn secret_row(
                 // 行内显隐：过门控后（含验证通过的动作重放）切换本行。
                 if guard(ui, app, &d.id, true, PendingSecret::RevealRow(label.to_owned())) {
                     crate::views::modals_reprompt::toggle_row_reveal(&d.id, label);
+                    if crate::views::modals_reprompt::row_revealed(&d.id, label) {
+                        app.arm_reveal_deadline();
+                    }
                 }
             } else {
-                app.vault_reveal_pw = !app.vault_reveal_pw;
+                app.set_reveal_pw(!app.vault_reveal_pw);
             }
         }
         if ui

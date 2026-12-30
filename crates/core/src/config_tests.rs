@@ -84,6 +84,9 @@ fn example_config() -> AppConfig {
     clipboard_keep_alive: true,
     auto_type_direct_match: true,
     auto_type_always_confirm: true,
+    auto_remask_secs: 45,
+    unlock_landing: "totp".to_owned(),
+    wayland_portal_token: "tok-demo".to_owned(),
     }
 }
 

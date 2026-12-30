@@ -110,6 +110,26 @@ pub fn render_desktop_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             }
         });
 
+        let mut landing_val = if app.cfg.unlock_landing == "totp" {
+            "totp".to_owned()
+        } else {
+            "vault".to_owned()
+        };
+        let landing_opts = [
+            ("vault".to_owned(), tr("密码库").to_owned()),
+            ("totp".to_owned(), tr("二次验证码").to_owned()),
+        ];
+        form_row(ui, tr("解锁默认页面"), |ui| {
+            if ui.select(&mut landing_val, &landing_opts).w(200).changed() {
+                app.cfg.unlock_landing = if landing_val == "totp" {
+                    "totp".to_owned()
+                } else {
+                    String::new()
+                };
+                app.save_cfg();
+            }
+        });
+
         // 更新检查（默认不联网；仅按钮显式触发）。
         let state = update_check::snapshot();
         let mut check_clicked = false;
@@ -258,6 +278,47 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     }
                 });
             });
+        }
+
+        #[cfg(target_os = "linux")]
+        if crate::autotype::is_wayland_session() {
+            let has_tok = crate::autotype::wayland::has_portal_token();
+            let mut want_auth = false;
+            let mut want_reset = false;
+            form_row(ui, tr("Wayland 输入授权"), |ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if has_tok {
+                        ui.badge(tr("已授权")).success();
+                    } else {
+                        ui.badge(tr("未授权")).warning();
+                    }
+                    if ui.button(tr("授权 Wayland 输入")).outline().small().clicked() {
+                        want_auth = true;
+                    }
+                    if has_tok && ui.button(tr("重置授权")).ghost().small().clicked() {
+                        want_reset = true;
+                    }
+                });
+            });
+            if want_auth {
+                let waker = ui.waker();
+                app.push_toast(
+                    crate::app::ToastTone::Info,
+                    tr("正在请求 Wayland 授权"),
+                    tr("请在系统弹出的 RemoteDesktop 授权框中允许键盘控制"),
+                );
+                std::thread::spawn(move || {
+                    let res = crate::autotype::wayland::authorize_interactive();
+                    crate::autotype::wayland::store_auth_result(res);
+                    waker.wake();
+                });
+            }
+            if want_reset {
+                crate::autotype::wayland::clear_portal_token();
+                app.cfg.wayland_portal_token.clear();
+                app.save_cfg();
+                app.toast_ok(tr("授权已重置"), tr("下次自动输入将重新请求 Wayland 权限"));
+            }
         }
 
         ui.text(tr("按下热键时会先记录当前活动窗口；启用直接输入且存在唯一非重验匹配时直接键入，否则唤起快速搜索并按窗口标题置顶排序。条目级序列在条目详情 / 编辑弹窗的「自动输入序列」下拉配置。"))

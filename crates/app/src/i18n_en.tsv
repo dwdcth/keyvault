@@ -1772,3 +1772,35 @@ AES-256-GCM（NIST 256位对称 · 硬件加速 · 抗量子）	AES-256-GCM (NIS
 已授权	Granted
 未授权	Not granted
 请求辅助功能权限	Request Accessibility Permission
+二次验证码	One-Time Codes
+实时动态验证码 · 收藏置顶 · 临期预警	Live TOTP codes · pinned favorites · expiry alerts
+验证码	Codes
+二维码识别失败	QR scan failed
+已导入 TOTP	TOTP imported
+已从二维码填充动态验证码配置	Populated TOTP settings from QR code
+从图片识别二维码	Scan QR code from image
+选择包含 TOTP 二维码的图片	Select an image containing a TOTP QR code
+图片文件	Image files
+从剪贴板图片识别二维码	Scan QR code from clipboard image
+解锁默认页面	Default page on unlock
+Wayland 输入授权	Wayland input permission
+授权 Wayland 输入	Authorize Wayland Input
+重置授权	Reset Permission
+正在请求 Wayland 授权	Requesting Wayland permission
+请在系统弹出的 RemoteDesktop 授权框中允许键盘控制	Allow keyboard control in the system RemoteDesktop prompt
+授权已重置	Permission reset
+下次自动输入将重新请求 Wayland 权限	Next Auto-Type will re-request Wayland permission
+1Password 8 .1pux 导出（ZIP，含附件 / TOTP / 历史）	1Password 8 .1pux export (ZIP with attachments / TOTP / history)
+选择 1Password .1pux 导出文件	Select 1Password .1pux export file
+1Password 导出	1Password export
+关闭（不自动遮蔽）	Off (do not auto-remask)
+明文自动遮蔽	Auto re-mask secrets
+仅验证码	OTP only
+搜索二次验证码…	Search one-time codes…
+暂无匹配的动态验证码	No matching one-time codes
+已收藏	Pinned Favorites
+Wayland 输入已授权（持久有效）	Wayland input authorized (persistent)
+已保存 Portal 授权令牌	Saved Portal restore token
+Wayland 会话已确认	Wayland session confirmed
+桌面环境未返回持久令牌，后续仍可能提示授权	Compositor returned no persistent token; future prompts may occur
+Wayland 授权失败	Wayland authorization failed

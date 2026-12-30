@@ -16,6 +16,7 @@ mod bitwarden;
 mod csv_sources;
 mod extra_sources;
 mod extra_sources_json;
+mod onepassword_1pux;
 
 use chrono::Utc;
 
@@ -29,6 +30,9 @@ pub use extra_sources::{
 };
 pub use extra_sources_json::{
     import_dashlane_json, import_enpass_json, import_keeper_json, import_protonpass_json,
+};
+pub use onepassword_1pux::{
+    Import1puxResult, PendingImportAttachment, import_1pux_bytes, import_1pux_file,
 };
 
 /// 一次导入的结果：条目 + 重建的文件夹。

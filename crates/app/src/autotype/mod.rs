@@ -17,6 +17,8 @@ pub mod window;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
@@ -131,6 +133,19 @@ pub fn is_accessibility_trusted() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         true
+    }
+}
+
+/// 当前是否为 Linux Wayland 会话。
+#[allow(dead_code)]
+pub fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 

@@ -44,5 +44,7 @@ pub mod settings_pass_import;
 pub mod settings_rules;
 pub mod settings_security;
 pub mod settings_service;
+pub mod totp;
+pub mod totp_ring;
 pub mod vault;
 pub mod watchtower;

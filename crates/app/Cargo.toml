@@ -43,6 +43,9 @@ zeroize = { workspace = true }
 reqwest = { workspace = true }
 # Favicon BMP-in-ICO 帧转码为 PNG 缓存文件（与 dev-dependencies 共用 workspace 锁版本）。
 png = { workspace = true }
+# Keeva Wave 2：纯 Rust TOTP 二维码解码（文件与剪贴板图片）。
+rqrr = { workspace = true }
+image = { workspace = true }
 
 # 系统生物识别解锁（复用 Cargo.lock 已有版本，零新增外部 crate 下载）。
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -55,6 +58,8 @@ windows = { version = "0.62", default-features = false, features = ["Foundation"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
+# Wayland XDG Desktop Portal RemoteDesktop 原生 Auto-Type（纯 Rust D-Bus，零 libdbus）。
+zbus = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

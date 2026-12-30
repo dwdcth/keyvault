@@ -19,10 +19,10 @@ use super::detail_fields::{
     KindView, LABEL_W, build, copy_expanding, custom_fields, expiry_row, kind_fields,
     labeled_copy_row, mask_secret, notes_row, plain_row, tags_row, DetailView,
 };
-use super::kind_icon;
+use super::rows_cache::kind_icon;
 
 /// 详情面板内可点击的筛选跳转动作（在 `vault::render` 顶层写回 `vault_filter_local`）。
-pub(super) enum DetailJump {
+pub(crate) enum DetailJump {
     /// 按标签筛选。
     Tag(String),
     /// 按文件夹 ID 筛选。
@@ -32,7 +32,7 @@ pub(super) enum DetailJump {
 }
 
 /// 详情面板渲染（`app.vault_selected` 为 `Some` 时由 `vault::render` 调用）。
-pub(super) fn render(
+pub(crate) fn render(
     app: &mut KeyVaultApp,
     ui: &mut Ui<'_>,
     jump: &mut Option<DetailJump>,
@@ -222,7 +222,7 @@ fn password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
             .clicked()
             && guard(ui, app, &d.id, d.reprompt, PendingSecret::Reveal)
         {
-            app.vault_reveal_pw = !app.vault_reveal_pw;
+            app.set_reveal_pw(!app.vault_reveal_pw);
         }
         // 复制 / 编辑。
         if ui
@@ -417,55 +417,59 @@ fn clickable_meta_row(
     });
 }
 
-/// 格式化动态验证码展示（6 位拆为 `123 456`，8 位拆为 `1234 5678`；复制仍用原串）。
-fn format_totp_display(code: &str) -> String {
-    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
-        format!("{} {}", &code[..3], &code[3..])
-    } else if code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()) {
-        format!("{} {}", &code[..4], &code[4..])
-    } else {
-        code.to_owned()
-    }
-}
-
-/// 动态验证码行：分段高亮码（点击即复制）+ 进度条 + 剩余秒（≤5s 警示色）+ 复制按钮。
+/// 动态验证码卡片：标题（周期）+ 分段大号码（≤5s 变红，点击复制）+ 环形倒计时 + 复制按钮。
 ///
-/// 每秒重绘由 `app_run` 的 `request_repaint_after(1s)` 驱动。
+/// 每秒重绘由 `app_run` 配合 `totp_ring::should_tick_totp` 驱动。
 fn totp_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     let Some(cfg) = &d.totp else {
         return;
     };
     let now: u64 = chrono::Utc::now().timestamp().max(0) as u64;
     let code = keyvault_core::totp::code(cfg, now);
-    let display_code = format_totp_display(&code);
+    let display_code = crate::views::totp_ring::format_code(&code);
     let remaining = keyvault_core::totp::remaining_secs(cfg, now);
-    let period = cfg.period.max(1) as f64;
-    let rem_color = if remaining <= 5 {
-        ui.theme().danger
+    let period = cfg.period.max(1);
+    let t = ui.theme();
+    let (surface, border, muted_fg, radius) = (t.surface, t.border, t.muted_foreground, t.radius);
+    let code_color = crate::views::totp_ring::code_color(&t, remaining);
+    let caption = if is_en() {
+        format!("One-time code · {period}s refresh")
     } else {
-        ui.theme().muted_foreground
+        format!("验证码 · {period} 秒刷新")
     };
     let mut want_copy = false;
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text(tr("动态验证码")).text_sm().muted().w(LABEL_W);
+    ui.container(
+        Style::row()
+            .w_fill()
+            .px(12)
+            .py(10)
+            .gap(10)
+            .items_center()
+            .bg(surface)
+            .border(1, border)
+            .rounded(radius),
+    )
+    .children(|ui| {
+        ui.icon(IconName::Clock).size(16).text_color(muted_fg);
         let (_, resp) = ui
-            .container(Style::row().w_fill().px(4).py(1).rounded(4))
+            .container(Style::column().w_fill().gap(2))
             .children_with_response(|ui| {
-                ui.text(&display_code).text_size(22).font_bold().mono();
+                ui.text(caption).text_size(11).muted();
+                ui.text(&display_code)
+                    .text_size(22)
+                    .font_bold()
+                    .mono()
+                    .text_color(code_color);
             });
         ui.tooltip(&resp, tr("点击复制验证码"));
         if resp.clicked() {
             want_copy = true;
         }
-        ui.progress((remaining as f64 / period).min(1.0)).w(64);
-        ui.text(if is_en() { format!("{remaining}s left") } else { format!("剩余 {remaining} 秒") })
-            .text_sm()
-            .text_color(rem_color);
+        crate::views::totp_ring::render_ring(ui, remaining, period, 32.0);
         if ui
-            .button("")
-            .ghost()
+            .button(tr("复制"))
+            .outline()
             .small()
-            .icon_only()
             .icon(IconName::Copy)
             .tooltip(tr("复制验证码"))
             .clicked()
@@ -602,7 +606,7 @@ pub(crate) fn spawn_browser_default(_url: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_totp_display;
+    use crate::views::totp_ring::format_code as format_totp_display;
 
     #[test]
     fn format_totp_display_groups_6_and_8_digit_codes() {

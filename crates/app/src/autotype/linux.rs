@@ -24,7 +24,9 @@ fn is_wayland_session() -> bool {
 
 pub fn probe_backend() -> &'static str {
     if is_wayland_session() {
-        if crate::platform::probe_tool(&["ydotool"]).is_some() {
+        if super::wayland::portal_available() {
+            "Wayland Portal"
+        } else if crate::platform::probe_tool(&["ydotool"]).is_some() {
             "ydotool"
         } else if crate::platform::probe_tool(&["wtype"]).is_some() {
             "wtype"
@@ -43,7 +45,7 @@ pub fn probe_backend() -> &'static str {
 pub fn preflight() -> Result<(), String> {
     match probe_backend() {
         "wayland-unavailable" => {
-            Err("检测到 Wayland 会话，请安装 ydotool（并启动 ydotoold）或 wtype 后重试".to_owned())
+            Err("检测到 Wayland 会话且未提供 RemoteDesktop Portal，请安装 ydotool（并启动 ydotoold）或 wtype 后重试".to_owned())
         }
         "x11-unavailable" => Err("未检测到 libX11/libXtst 或 xdotool，请安装后重试".to_owned()),
         _ => Ok(()),
@@ -52,7 +54,7 @@ pub fn preflight() -> Result<(), String> {
 
 pub fn capture_foreground() -> Option<WindowTarget> {
     if is_wayland_session() {
-        return None;
+        return super::wayland::capture_foreground();
     }
     if let Some(target) = x11::capture_foreground() {
         return Some(target);
@@ -66,11 +68,27 @@ pub fn execute_with_guards(
     epoch: u64,
 ) -> Result<(), String> {
     if is_wayland_session() {
-        let bin_name = probe_backend();
-        return match bin_name {
-            "ydotool" => execute_wayland("ydotool", steps, true, epoch),
-            "wtype" => execute_wayland("wtype", steps, false, epoch),
-            _ => preflight(),
+        if super::wayland::portal_available() {
+            match super::wayland::execute_portal(steps, target, epoch) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.starts_with(super::wayland::ERR_USER_CANCELLED) => return Err(e),
+                Err(portal_err) => {
+                    if crate::platform::probe_tool(&["ydotool"]).is_some() {
+                        return execute_wayland("ydotool", steps, true, epoch);
+                    }
+                    if crate::platform::probe_tool(&["wtype"]).is_some() {
+                        return execute_wayland("wtype", steps, false, epoch);
+                    }
+                    return Err(portal_err);
+                }
+            }
+        }
+        return if crate::platform::probe_tool(&["ydotool"]).is_some() {
+            execute_wayland("ydotool", steps, true, epoch)
+        } else if crate::platform::probe_tool(&["wtype"]).is_some() {
+            execute_wayland("wtype", steps, false, epoch)
+        } else {
+            preflight()
         };
     }
     if x11::can_load() {

@@ -33,6 +33,8 @@ pub(super) struct RowView {
     pub(super) has_username: bool,
     /// 是否含密码（仅非敏感布尔位，绝不缓存明文密码）。
     pub(super) has_password: bool,
+    /// 是否含 TOTP 动态验证码（仅非敏感布尔位，绝不缓存密钥或当前码）。
+    pub(super) has_totp: bool,
     /// 是否收藏（驱动星标按钮提示文案）。
     pub(super) favorite: bool,
     /// 是否开启主密码重验（驱动快捷操作门控）。
@@ -172,6 +174,75 @@ pub(super) fn render_highlighted(
 /// 锁定清理钩子（由 `app_security::lock_now` 调用）：释放全部缓存条目明文元数据。
 pub(crate) fn clear_rows_cache() {
     *ROWS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 侧边栏快捷磁贴跳转到密码库的一次性筛选指令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickView {
+    All,
+    Favorites,
+    Passkeys,
+}
+
+static PENDING_QUICK_VIEW: Mutex<Option<QuickView>> = Mutex::new(None);
+
+pub(crate) fn queue_quick_view(view: QuickView) {
+    *PENDING_QUICK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+}
+
+pub(super) fn take_quick_view() -> Option<QuickView> {
+    PENDING_QUICK_VIEW.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// KPI 数值快照（自 `vault/mod.rs` 拆出，守行数红线）。
+pub(super) struct Kpis {
+    pub(super) total: String,
+    pub(super) favorites: String,
+    pub(super) trash: String,
+    pub(super) weak: String,
+}
+
+/// 单次遍历统计存活 / 收藏 / 回收站 / 弱密码数。
+pub(super) fn kpi_snapshot(
+    vault: &keyvault_core::model::Vault,
+    wt_report: Option<&keyvault_core::watchtower::WatchtowerReport>,
+) -> Kpis {
+    let (mut total, mut favorites, mut trash) = (0usize, 0usize, 0usize);
+    for item in &vault.items {
+        if item.deleted {
+            trash += 1;
+        } else {
+            total += 1;
+            if item.favorite {
+                favorites += 1;
+            }
+        }
+    }
+    Kpis {
+        total: total.to_string(),
+        favorites: favorites.to_string(),
+        trash: trash.to_string(),
+        weak: wt_report
+            .map(|r| r.count(keyvault_core::watchtower::Check::WeakPassword).to_string())
+            .unwrap_or_else(|| "—".to_owned()),
+    }
+}
+
+/// 类型标签 → 图标。
+pub(super) fn kind_icon(tag: ItemKindTag) -> IconName {
+    match tag {
+        ItemKindTag::All => IconName::ShieldCheck,
+        ItemKindTag::Login => IconName::Key,
+        ItemKindTag::Card => IconName::Card,
+        ItemKindTag::Identity => IconName::User,
+        ItemKindTag::Note => IconName::FileText,
+        ItemKindTag::SshKey => IconName::Terminal,
+        ItemKindTag::Env => IconName::Braces,
+        ItemKindTag::BankAccount => IconName::Card,
+        ItemKindTag::DriversLicense => IconName::User,
+        ItemKindTag::Passport => IconName::User,
+        ItemKindTag::GpgKey => IconName::Key,
+    }
 }
 
 #[cfg(test)]

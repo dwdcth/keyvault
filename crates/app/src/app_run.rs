@@ -124,11 +124,14 @@ impl App for KeyVaultApp {
             drop(ui.toast(toast.title).description(toast.body).tone(tone));
         }
 
-        // TOTP 倒计时或剪贴板自动清空倒计时进行中时每秒重绘（否则侧栏计数静止）；
+        // 明文自动重新遮蔽（到期立即收起密码与行内机密）。
+        self.tick_auto_remask();
+        #[cfg(target_os = "linux")]
+        crate::autotype::wayland::poll_ui(self);
+        // TOTP 倒计时、明文自动遮蔽倒计时或剪贴板自动清空进行中时每秒重绘；
         // 开启了定时 Bitwarden 自动同步时每 60 秒唤醒一次（不会重置自动锁定计时）。
-        let totp_tick = !self.locked
-            && self.item(self.vault_selected.as_deref()).is_some_and(|i| i.has_totp());
-        if totp_tick || self.clipboard_deadline.is_some() {
+        let totp_tick = crate::views::totp_ring::should_tick_totp(self);
+        if totp_tick || self.reveal_deadline.is_some() || self.clipboard_deadline.is_some() {
             ui.request_repaint_after(std::time::Duration::from_secs(1));
         } else if crate::bw_auto_sync::has_pending_push(self) {
             ui.request_repaint_after(std::time::Duration::from_secs(5));
