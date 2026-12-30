@@ -7,7 +7,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${KEYVAULT_VERSION:-0.1.0}"
+DEFAULT_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)".*/\1/p;}' "$REPO_ROOT/Cargo.toml" | head -n 1)"
+VERSION="${KEYVAULT_VERSION:-${DEFAULT_VERSION:-1.0.0}}"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*$ ]]; then
   echo "错误：KEYVAULT_VERSION 格式非法：$VERSION" >&2
   exit 1

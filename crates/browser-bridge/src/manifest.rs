@@ -186,6 +186,7 @@ pub fn manifest_backup_path(kind: BrowserKind, home_dir: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn is_keyvault_manifest_content(content: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(content)
         .ok()
@@ -193,6 +194,7 @@ fn is_keyvault_manifest_content(content: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(any(not(windows), test))]
 fn is_keyvault_manifest_file(path: &Path) -> bool {
     fs::read_to_string(path)
         .ok()

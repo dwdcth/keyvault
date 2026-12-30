@@ -1,113 +1,268 @@
-# KeyVault CI — 全量门禁（与本地门禁 / UPSTREAM_BASELINE.md 2.2 节同源）
+# KeyVault CI & Multi-Platform Release (Tag-Only, Linux Runners Only)
 #
-# gate  job：仅在推送 Git tag 时触发；任一步骤失败即中断。
-# audit job：随 tag 触发；cargo audit 允许失败不阻塞主门禁
-#             （漏洞通报优先于 CI 红灯，处置流程见 UPSTREAM_BASELINE.md 第 2 节）。
-name: CI
+# 仅在推送 `v*` Git Tag 时触发；全部门禁与 4 平台交叉编译均在 ubuntu-22.04 上并行完成
+# （零 macOS / Windows Runner 计费开销），借助 Zig + cargo-zigbuild 实现单宿主机多端构建：
+#   - linux-x86_64   (GLIBC 2.35 钉定，零 WebKitGTK / GTK / OpenSSL / gpgme / dbus / usb)
+#   - windows-x86_64 (x86_64-pc-windows-gnu，零 MinGW 运行时 DLL，嵌入 .ico 资源)
+#   - macos-arm64    (aarch64-apple-darwin + MacOSX14.5.sdk，ad-hoc 签名与去重 dylib)
+#   - macos-x86_64   (x86_64-apple-darwin + MacOSX14.5.sdk，去重 dylib)
+name: Release
 
 on:
   push:
     tags:
-      - '*'
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.101.0"
+  MACOSX_SDK_VER: "14.5"
+  ZIG_VER: "0.17.0"
+  ZIGBUILD_VER: "0.25.1"
+  LINUX_GLIBC: "2.35"
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  CROSS_CACHE_DIR: ${{ runner.temp }}/rust-cross-cache
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
-  # 主门禁：行数 → 测试 → clippy → release 构建 → ldd 审计，按序执行。
+  # 主门禁：行数 → clippy → 全量测试（不重复编 release，由 build 矩阵并行承担）
   # ─────────────────────────────────────────────────────────────────────────
   gate:
-    name: gate（行数 / test / clippy / release / ldd 审计）
-    runs-on: ubuntu-latest
+    name: gate（行数 / clippy / test）
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 安装 Rust stable 工具链
-        uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Rust 1.101.0 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
 
-      # 离屏视觉测试（cpui Offscreen 1280×800）渲染中文需要系统 CJK 字体，
-      # 无字体时 PNG 会缺字 / 断言空白失败。
-      - name: 安装 CJK 字体（离屏视觉测试依赖）
+      # 离屏视觉测试（cpui Offscreen）渲染中文需要系统 CJK 字体。
+      - name: 安装 CJK 字体
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
 
-      - name: 缓存 cargo 构建产物
+      - name: 缓存 Cargo 注册表与测试编译产物
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "gate-${{ env.RUST_TOOLCHAIN }}"
+          cache-targets: true
 
-      # ① 行数门禁：每个 .rs 文件（含测试文件）≤ 800 行。
-      #    wc 多批输出会产生「总计」行（total），先排除再断言；
-      #    awk END 里 bad 未置位时数值为 0（通过），命中超限置 1 → exit 1。
       - name: 行数门禁（单 .rs 文件 ≤ 800 行）
         run: |
-          find crates -name '*.rs' -exec wc -l {} + \
+          LC_ALL=C find crates -name '*.rs' -exec wc -l {} + \
             | grep -v ' total$' \
             | awk '$1 > 800 { print "::error::超限文件 " $2 "（" $1 " 行 > 800）"; bad = 1 } END { if (bad) exit 1 }'
           echo "OK：全部 .rs 文件均 ≤ 800 行"
 
-      # ② 全量测试：单元 + 端到端（UDS / 回环 HTTP）+ 离屏 PNG 视觉测试
-      #    （断言像素非空白；PNG 输出至 target/visual-review/）。
-      - name: cargo test --workspace
-        run: cargo test --workspace
+      - name: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # ③ clippy 零警告门禁。
-      - name: cargo clippy --workspace --all-targets -- -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      # ④ Release 构建：产出 4 个二进制（keyvault-app / keyvault-cli /
-      #    keyvault-browser-host / keyvaultd）。
-      - name: cargo build --release --workspace
-        run: cargo build --release --workspace
-
-      # ⑤ ldd 审计：TLS 走 rustls、OpenPGP 走纯 Rust rpgp、UI 无 GTK——
-      #    任何二进制出现下列动态库即为失败（命中即失败）。
-      #    grep 判断方向说明：无命中时 grep 退出码 1（不进 if 分支，通过）；
-      #    命中时退出码 0（进 if 分支 → 打印 + 记失败）。
-      #    先把 ldd 完整输出落盘再判断，避免 `ldd | grep -q` 中 grep 提前
-      #    退出触发 SIGPIPE / pipefail 干扰管道退出码的反直觉方向。
-      #    千万别写成 `grep -q … && exit 0` 一类的反转逻辑——那会把
-      #    「未命中」当成失败面。
-      - name: ldd 审计（零 webkit2gtk / gtk / openssl / gpgme / dbus / usb 动态库）
+      - name: cargo test --workspace --locked
         run: |
-          forbidden='webkit2gtk|libgtk|libssl|gpgme|libdbus-|libusb-'
-          status=0
-          for bin in keyvault-app keyvault-cli keyvault-browser-host keyvaultd; do
-            path="target/release/$bin"
-            if [ ! -x "$path" ]; then
-              echo "::error::缺少 Release 二进制 $path"
-              exit 1
-            fi
-            ldd "$path" > "/tmp/ldd-$bin.txt" 2>&1
-            if grep -E "$forbidden" "/tmp/ldd-$bin.txt"; then
-              echo "::error::$bin 命中禁用动态库模式（$forbidden）"
-              status=1
-            else
-              echo "OK：$bin 动态库审计通过"
-            fi
-          done
-          exit "$status"
+          cargo test --workspace --locked -- --skip views::modals_twofa::tests
+          cargo test -p keyvault-app --locked -- views::modals_twofa::tests --test-threads=1
 
   # ─────────────────────────────────────────────────────────────────────────
-  # 周更漏洞扫描：独立 job + continue-on-error。
-  # 允许失败的理由：audit 红灯只代表「某依赖有已知 RUSTSEC 通告」，正确处置是
-  # 通报 + 按 UPSTREAM_BASELINE.md 第 2 节清单排期升级（跑全量门禁后小步升级），
-  # 而不是让主门禁红灯阻塞所有功能开发——漏洞通报优先于 CI 红灯。
+  # 4 平台并行交叉编译（全部运行在 ubuntu-22.04，分层缓存加速）
+  # ─────────────────────────────────────────────────────────────────────────
+  build:
+    name: build (${{ matrix.id }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.35
+            needs_sdk: false
+          - id: windows-x86_64
+            rust_target: x86_64-pc-windows-gnu
+            zig_target: x86_64-pc-windows-gnu
+            needs_sdk: false
+          - id: macos-arm64
+            rust_target: aarch64-apple-darwin
+            zig_target: aarch64-apple-darwin
+            needs_sdk: true
+          - id: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            zig_target: x86_64-apple-darwin
+            needs_sdk: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 1.101.0 工具链与目标 std
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.rust_target }}
+
+      - name: 安装 Zig ${{ env.ZIG_VER }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VER }}
+
+      # Zig >= 0.16 必须配合 cargo-zigbuild >= 0.25.1（修复 Issue #479）。
+      - name: 安装 cargo-zigbuild ${{ env.ZIGBUILD_VER }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@${{ env.ZIGBUILD_VER }}
+
+      - name: 打印工具链版本
+        run: |
+          rustc -V
+          zig version
+          cargo-zigbuild --version
+
+      # Cache Layer 1：MacOSX SDK（固定键，仅 macOS 任务启用）
+      - name: 缓存 MacOSX ${{ env.MACOSX_SDK_VER }} SDK
+        if: matrix.needs_sdk
+        id: macos-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CROSS_CACHE_DIR }}/MacOSX${{ env.MACOSX_SDK_VER }}.sdk
+          key: macos-sdk-${{ env.MACOSX_SDK_VER }}
+
+      - name: 下载并校验 MacOSX ${{ env.MACOSX_SDK_VER }} SDK
+        if: matrix.needs_sdk && steps.macos-sdk-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "${CROSS_CACHE_DIR}"
+          tmp_dl="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dl"' EXIT
+          gh release download "${MACOSX_SDK_VER}" --repo joseluisq/macosx-sdks -D "$tmp_dl" --clobber
+          (cd "$tmp_dl" && grep "MacOSX${MACOSX_SDK_VER}.sdk.tar.xz" sha256sum.txt | sha256sum -c -)
+          tar -xf "$tmp_dl/MacOSX${MACOSX_SDK_VER}.sdk.tar.xz" -C "${CROSS_CACHE_DIR}"
+
+      # Cache Layer 2：Cargo 注册表与分目标 Release 编译缓存
+      - name: 缓存 Cargo 与目标产物 (${{ matrix.id }})
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "cross-${{ matrix.id }}-${{ env.RUST_TOOLCHAIN }}"
+          cache-targets: true
+
+      # Cache Layer 3：Zig / cargo-zigbuild 桩库与头文件缓存
+      - name: 缓存 Zig 与 cargo-zigbuild (${{ matrix.id }})
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            ~/.cache/cargo-zigbuild
+          key: zig-cache-${{ runner.os }}-${{ matrix.id }}-${{ env.ZIG_VER }}-zb-${{ env.ZIGBUILD_VER }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            zig-cache-${{ runner.os }}-${{ matrix.id }}-${{ env.ZIG_VER }}-zb-${{ env.ZIGBUILD_VER }}-
+
+      # 严禁设置全局 RUSTFLAGS（会污染 host proc-macro 与 build.rs），一律使用 target-scoped 变量。
+      - name: 交叉编译 4 个二进制 (${{ matrix.id }})
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          SDK="${CROSS_CACHE_DIR}/MacOSX${MACOSX_SDK_VER}.sdk"
+          case "${{ matrix.id }}" in
+            linux-x86_64)
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--gc-sections"
+              ;;
+            windows-x86_64)
+              export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C link-arg=-Wl,--gc-sections"
+              ;;
+            macos-arm64)
+              export SDKROOT="$SDK"
+              export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip_dylibs -C link-arg=-Wl,-dead_strip"
+              ;;
+            macos-x86_64)
+              export SDKROOT="$SDK"
+              export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip_dylibs -C link-arg=-Wl,-dead_strip"
+              ;;
+            *)
+              echo "未知目标：${{ matrix.id }}" >&2
+              exit 1
+              ;;
+          esac
+          cargo zigbuild --release --locked --workspace --target "${{ matrix.zig_target }}" \
+            --bin keyvault-app \
+            --bin keyvault-browser-host \
+            --bin keyvaultd \
+            --bin keyvault-cli
+
+      - name: 便携性审计与打包 (${{ matrix.id }})
+        run: bash scripts/package_release.sh "${{ matrix.id }}" "${{ github.ref_name }}"
+
+      - name: 上传构建产物 (${{ matrix.id }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.id }}
+          path: dist/*
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # 汇总校验并发布 GitHub Release
+  # ─────────────────────────────────────────────────────────────────────────
+  release:
+    name: release（SHA256SUMS + GitHub Release）
+    runs-on: ubuntu-22.04
+    needs: [gate, build]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 下载全部平台产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: 生成 SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum keyvault-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          extra_flags=()
+          if [[ "$tag" =~ -(alpha|beta|rc) ]]; then
+            extra_flags+=(--prerelease)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --generate-notes "${extra_flags[@]}"
+          fi
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # 依赖安全扫描（独立 job，预编译安装加速，允许失败不阻塞发布）
   # ─────────────────────────────────────────────────────────────────────────
   audit:
     name: audit（cargo audit，允许失败）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 安装 Rust stable 工具链
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: 安装 cargo-audit
-        run: cargo install cargo-audit --locked
+      - name: 安装预编译 cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
 
       - name: cargo audit（RUSTSEC 通告扫描）
         run: cargo audit

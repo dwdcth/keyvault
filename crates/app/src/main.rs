@@ -3,6 +3,8 @@
 //! `.desktop` 安装提示：Wayland 全局热键（Portal）要求
 //! `~/.local/share/applications/keyvault.desktop` 存在且文件名与 `APP_ID` 一致。
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod app_run;
 mod app_run_poll;
