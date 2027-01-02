@@ -33,7 +33,11 @@ impl SessionHandler for FakeHandler {
             name: "name".to_owned(),
             uuid: "uuid".to_owned(),
             group: "g".to_owned(),
-            string_fields: vec![],
+            totp: Some("654321".to_owned()),
+            string_fields: vec![crate::protocol::StringField {
+                key: "KPH: pin".to_owned(),
+                value: "2468".to_owned(),
+            }],
             expired: None,
         }]
     }
@@ -363,6 +367,7 @@ fn associate_and_test_associate() {
     // 命中。
     let r = rig.call("test-associate", json!({"id": "client-1", "key": "perm-key-b64"}));
     assert_eq!(r["success"], "true");
+    assert_eq!(r["id"], "client-1");
     // 未命中（key 不对）。
     let r = rig.call("test-associate", json!({"id": "client-1", "key": "wrong"}));
     assert_eq!(r["success"], "false");
@@ -386,6 +391,8 @@ fn get_logins_association_gating() {
     assert_eq!(r["count"], 1);
     assert_eq!(r["entries"][0]["login"], "user");
     assert_eq!(r["entries"][0]["password"], "pass");
+    assert_eq!(r["entries"][0]["totp"], "654321");
+    assert_eq!(r["entries"][0]["stringFields"][0]["KPH: pin"], "2468");
     // keys 无已配对 → 错误响应。
     let r = rig.call(
         "get-logins",
@@ -406,7 +413,8 @@ fn totp_password_and_set_login() {
     assert_eq!(r["success"], "true");
     assert_eq!(r["totp"], "654321");
     let r = rig.call("get-totp", json!({"uuid": "no-such-uuid"}));
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
+    assert_eq!(r["totp"], "");
     let r = rig.call("generate-password", json!({}));
     assert_eq!(r["success"], "true");
     assert_eq!(r["password"], "GEN-PASSWORD");
@@ -418,9 +426,11 @@ fn totp_password_and_set_login() {
             "login": "u",
             "password": "p",
             "group": "g",
+            "uuid": "",
         }),
     );
     assert_eq!(r["success"], "true");
+    assert_eq!(r["error"], "success");
 }
 
 /// lock-database：回调 lock() 被触发（用 locked 翻转观测）。

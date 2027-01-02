@@ -162,6 +162,7 @@ impl SessionHandler for FakeVault {
                 name: it.name.clone(),
                 uuid: it.id.clone(),
                 group: it.folder_id.clone().unwrap_or_default(),
+                totp: it.has_totp().then(|| FAKE_TOTP.to_owned()),
                 string_fields: vec![],
                 expired: None,
             })
@@ -442,7 +443,8 @@ fn full_browser_session_flow() {
     assert_eq!(r["success"], "true");
     assert_eq!(r["totp"], FAKE_TOTP);
     let r = client.transact("get-totp", json!({"uuid": "uuid-other"}));
-    assert_eq!(r["success"], "false");
+    assert_eq!(r["success"], "true");
+    assert_eq!(r["totp"], "");
 
     // ---- 8. generate-password ----
     let r = client.transact("generate-password", json!({}));
@@ -458,9 +460,11 @@ fn full_browser_session_flow() {
             "login": "newuser",
             "password": "new-pw",
             "group": "Internet",
+            "uuid": "",
         }),
     );
     assert_eq!(r["success"], "true");
+    assert_eq!(r["error"], "success");
     let records = vault.set_logins.lock().unwrap();
     assert_eq!(records.len(), 1);
     let rec = &records[0];

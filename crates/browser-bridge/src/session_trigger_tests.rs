@@ -51,6 +51,7 @@ impl SessionHandler for UnlockableHandler {
             name: "site".to_owned(),
             uuid: "u1".to_owned(),
             group: "g".to_owned(),
+            totp: None,
             string_fields: vec![],
             expired: None,
         }]
@@ -187,7 +188,8 @@ fn trigger_unlock_wakes_and_continues_on_supported_actions() {
     let mut rig = TestRig::new(UnlockableHandler::new(true, true));
     let r = rig.call("get-totp", json!({ "uuid": "u1", "triggerUnlock": true }));
     assert_eq!(rig.handler.calls(), 1);
-    assert_eq!(r["error"], "no TOTP available");
+    assert_eq!(r["success"], "true");
+    assert_eq!(r["totp"], "");
     let mut rig = TestRig::new(UnlockableHandler::new(true, true));
     let r = rig.call(
         "set-login",
@@ -200,6 +202,7 @@ fn trigger_unlock_wakes_and_continues_on_supported_actions() {
     );
     assert_eq!(rig.handler.calls(), 1);
     assert_eq!(r["success"], "true");
+    assert_eq!(r["error"], "success");
 
     // 双检：trigger_unlock 返回 true 但 locked() 仍为 true 时仍回错误码 1。
     let mut rig = TestRig::new(LyingUnlockHandler);

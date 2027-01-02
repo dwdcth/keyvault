@@ -318,6 +318,7 @@ fn dispatch(
             let associated = handler.is_associated(&id, &key);
             if associated {
                 *session_associated = true;
+                resp.id = Some(id);
             }
             resp.hash = Some(handler.database_hash());
             resp.success = Some(bool_str(associated).to_owned());
@@ -368,20 +369,19 @@ fn dispatch(
         }
 
         // 按条目 UUID 取当前 TOTP；锁定 → 错误码 1（带 triggerUnlock 时先唤醒等待解锁）。
+        // 对齐官方 KeePassXC BrowserAction::handleGetTotp：无 TOTP 时返回
+        // success:"true" 与 totp:""，防止 keepassxc-browser 的 verifyResponse()
+        // 因 success !== "true" 清空 associated.hash 并中断后续保存弹窗。
         "get-totp" => {
             if !ensure_unlocked(trigger_unlock, handler, false) {
                 return Some(locked_error(action, nonce_incr_b64));
             }
-            match handler.get_totp(inner.uuid.as_deref().unwrap_or_default()) {
-                Some(totp) => {
-                    resp.totp = Some(totp);
-                    resp.success = Some("true".to_owned());
-                }
-                None => {
-                    resp.error = Some("no TOTP available".to_owned());
-                    resp.success = Some("false".to_owned());
-                }
-            }
+            resp.totp = Some(
+                handler
+                    .get_totp(inner.uuid.as_deref().unwrap_or_default())
+                    .unwrap_or_default(),
+            );
+            resp.success = Some("true".to_owned());
         }
 
         // 生成强密码：不查锁定。
@@ -403,11 +403,20 @@ fn dispatch(
                 group: inner.group.clone().unwrap_or_default(),
                 group_uuid: inner.group_uuid.clone(),
                 name: inner.name.clone(),
-                uuid: inner.uuid.clone(),
+                uuid: inner
+                    .uuid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
             };
             match handler.set_login(&request) {
                 Ok(()) => {
                     resp.hash = Some(handler.database_hash());
+                    // 对齐官方 KeePassXC BrowserAction::handleSetLogin 与
+                    // keepass.js::updateCredentials：必须回传 error:"success"，
+                    // 否则扩展返回 undefined 并误报「数据库已关闭」。
+                    resp.error = Some("success".to_owned());
                     resp.success = Some("true".to_owned());
                 }
                 Err(err) => {

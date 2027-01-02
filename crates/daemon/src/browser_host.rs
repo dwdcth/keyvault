@@ -263,6 +263,10 @@ impl SessionHandler for DaemonBridgeHandler {
                         name: item.name.clone(),
                         uuid: item.id.clone(),
                         group,
+                        totp: item
+                            .totp
+                            .as_ref()
+                            .map(|cfg| keyvault_core::totp::code(cfg, unix_now())),
                         string_fields: item
                             .fields
                             .iter()
@@ -640,6 +644,9 @@ mod tests {
         });
         let (_state, handler) = setup(vault.clone());
         assert!(handler.get_totp("item-login").is_some());
+        let logins = handler.get_logins("https://example.com", None);
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0].totp.as_deref(), handler.get_totp("item-login").as_deref());
         let hash_before = handler.database_hash();
         handler
             .set_login(&set_login_req("https://example.com", "u2", "p2", Some("item-login")))

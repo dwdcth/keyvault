@@ -558,6 +558,10 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
                 name: item.name.clone(),
                 uuid: item.id.clone(),
                 group,
+                totp: item
+                    .totp
+                    .as_ref()
+                    .map(|cfg| keyvault_core::totp::code(cfg, unix_now())),
                 string_fields: item
                     .fields
                     .iter()

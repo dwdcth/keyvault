@@ -4,8 +4,8 @@
 //!
 //! 本文件是**冻结契约**：字段名与 serde 重命名必须与公开的
 //! KeePassXC-Browser 协议规范逐字对应（`clientID` / `submitUrl` / `idKey`
-//! / `stringFields` / `Key` / `Value` 均为协议原文大小写），修改会破坏
-//! 与官方扩展的互操作性，请保持稳定。
+//! / `stringFields` / `totp` 均为协议原文大小写），修改会破坏与官方扩展
+//! 的互操作性，请保持稳定。
 //!
 //! 协议规则速览（由 `session` 状态机实现，此处仅定义数据形态）：
 //! - `change-public-keys` 为**明文**消息，其余 action 一律经
@@ -204,7 +204,11 @@ pub struct LoginEntry {
     /// 分组路径。
     #[serde(default)]
     pub group: String,
-    /// 自定义字符串字段（KeePassXC 形态：`{"Key": k, "Value": v}` 数组）。
+    /// 当前 TOTP 验证码（官方 KeePassXC `BrowserService::prepareEntry` 契约：
+    /// 扩展据此判定 `entryHasTotp(entry)` 并启用 TOTP 自动补全与 `get-totp` 刷新）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    /// 自定义字符串字段（KeePassXC 2.7.x 形态：`{"<key>": "<value>"}` 单键值对象数组）。
     #[serde(rename = "stringFields", default, skip_serializing_if = "Vec::is_empty")]
     pub string_fields: Vec<StringField>,
     /// 2.7.10：条目是否已过期（协议原文为字符串 `"true"`；仅过期时序列化）。
@@ -212,15 +216,52 @@ pub struct LoginEntry {
     pub expired: Option<String>,
 }
 
-/// 自定义字符串字段（协议原文大写键名）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 自定义字符串字段（官方 KeePassXC-Browser 线形态为单键值对象 `{"KPH: ...": "..."}`，
+/// 反序列化同时兼容遗留 `{"Key": "...", "Value": "..."}`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringField {
     /// 字段名。
-    #[serde(rename = "Key")]
     pub key: String,
     /// 字段值。
-    #[serde(rename = "Value")]
     pub value: String,
+}
+
+impl Serialize for StringField {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(&self.key, &self.value)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StringField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::Map::deserialize(deserializer)?;
+        if map.len() == 2
+            && let (Some(k), Some(v)) = (
+                map.get("Key").and_then(serde_json::Value::as_str),
+                map.get("Value").and_then(serde_json::Value::as_str),
+            )
+        {
+            return Ok(StringField {
+                key: k.to_owned(),
+                value: v.to_owned(),
+            });
+        }
+        if let Some((k, v)) = map.iter_mut().next() {
+            let value = match v.take() {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            return Ok(StringField {
+                key: k.clone(),
+                value,
+            });
+        }
+        Err(serde::de::Error::custom("empty stringField object"))
+    }
 }
 
 /// `get-logins` 请求携带的已配对浏览器密钥对。
@@ -320,4 +361,32 @@ pub enum FrameError {
     /// 非 UTF-8 JSON 文本。
     #[error("帧不是 UTF-8 文本")]
     NotUtf8(std::string::FromUtf8Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_field_official_and_legacy_serde() {
+        let sf = StringField {
+            key: "KPH: {TOTP}".to_owned(),
+            value: "123456".to_owned(),
+        };
+        let v = serde_json::to_value(&sf).expect("serialize");
+        assert_eq!(v, serde_json::json!({ "KPH: {TOTP}": "123456" }));
+        let back: StringField = serde_json::from_value(v).expect("deserialize official");
+        assert_eq!(back, sf);
+
+        let legacy: StringField =
+            serde_json::from_value(serde_json::json!({ "Key": "PIN", "Value": "9999" }))
+                .expect("deserialize legacy");
+        assert_eq!(
+            legacy,
+            StringField {
+                key: "PIN".to_owned(),
+                value: "9999".to_owned(),
+            }
+        );
+    }
 }
