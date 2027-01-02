@@ -286,6 +286,11 @@ impl UserKey {
         String::from_utf8(raw).map_err(|_| CoreError::Crypto("EncString 明文不是合法 UTF-8".into()))
     }
 
+    /// 兼容旧版无 MAC 二进制附件（EncBuffer `0x00 || iv || ct`）的 AES-256-CBC 解密。
+    pub(crate) fn decrypt_legacy_cbc(&self, iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>, CoreError> {
+        aes256_cbc_decrypt(&self.enc_key, iv, data)
+    }
+
     /// 加密明文字节：随机 IV → `2.` 形态（AES-256-CBC-PKCS7 + HMAC-SHA256）。
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<EncString, CoreError> {
         let mut iv = [0u8; 16];

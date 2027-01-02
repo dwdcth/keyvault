@@ -636,7 +636,7 @@ fn output_box(ui: &mut Ui<'_>, text: &str) {
     let h = (text.lines().count() as f32 * 18.0).clamp(56.0, 150.0);
     let box_style = Style::column().w_fill().p(10).gap(4).bg(t.muted).border(1, t.border).rounded(t.radius_sm);
     ui.container(box_style).children(|ui| {
-        ui.scroll().w_fill().h(h).children(|ui| {
+        ui.scroll().w_fill().h(h).scrollbar_gutter().pr(8).children(|ui| {
             ui.text(text).text_sm().mono().w_fill().selectable();
         });
     });

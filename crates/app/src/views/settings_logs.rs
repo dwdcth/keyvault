@@ -168,7 +168,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         // 等宽滚动日志区（固定高度 240px，最新条目置顶）。
         ui.container(box_style).children(|ui| {
-            ui.scroll().w_fill().h(240.0).gap(4).children(|ui| {
+            ui.scroll().w_fill().h(240.0).scrollbar_gutter().pr(8).gap(4).children(|ui| {
                 if entries.is_empty() {
                     let hint = tr(if total == 0 {
                         "暂无日志记录"

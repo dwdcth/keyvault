@@ -100,11 +100,12 @@ pub(crate) fn render(
                 plain_row(ui, tr("账户"), &d.account_label);
             }
         }
+        render_org_meta_row(app, ui, &d);
         plain_row(ui, tr("更新时间"), &d.updated_disp);
         if let Some((disp, expired)) = &d.expires_disp {
             expiry_row(ui, disp, *expired);
         }
-        notes_row(ui, &d);
+        notes_row(app, ui, &d);
         // 附件区块（Wave 3：上传 / 下载 / 删除 / 预览，独立文件实现）。
         // Wave 10 Track E：Auto-Type 序列模板行。
         crate::autotype_ui::render_detail_row(app, ui, &id);
@@ -613,6 +614,63 @@ pub(crate) fn spawn_browser_default(_url: &str) -> std::io::Result<()> {
         std::io::ErrorKind::Other,
         crate::i18n::tr("当前平台未实现外部打开"),
     ))
+}
+
+/// 若条目归属 Bitwarden 组织/集合，渲染「组织 / 集合」元信息行与只读徽章。
+fn render_org_meta_row(app: &KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
+    let Some(vault) = app.vault.as_ref() else {
+        return;
+    };
+    let Some(mapping) = vault.item_mapping(&d.account_id, &d.id) else {
+        return;
+    };
+    let Some((org_id, col_ids)) = vault
+        .sync_state
+        .cipher_org_meta
+        .get(&d.account_id)
+        .and_then(|m| m.get(&mapping.cipher_id))
+    else {
+        return;
+    };
+    let org_name = vault
+        .sync_state
+        .synced_org_names
+        .get(&d.account_id)
+        .and_then(|m| m.get(org_id))
+        .map(String::as_str)
+        .unwrap_or(org_id.as_str());
+    let col_names: Vec<&str> = vault
+        .sync_state
+        .synced_collections
+        .get(&d.account_id)
+        .map(|list| {
+            col_ids
+                .iter()
+                .filter_map(|cid| {
+                    list.iter()
+                        .find(|c| c.id == *cid && !c.name.is_empty())
+                        .map(|c| c.name.as_str())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let label = if col_names.is_empty() {
+        org_name.to_owned()
+    } else {
+        format!("{org_name} / {}", col_names.join(", "))
+    };
+    let is_read_only = vault
+        .sync_state
+        .read_only_ciphers
+        .get(&d.account_id)
+        .is_some_and(|set| set.contains(&mapping.cipher_id));
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.text(tr("组织 / 集合")).text_sm().muted().w(LABEL_W);
+        ui.text(&label).text_sm().truncate().w_fill();
+        if is_read_only {
+            ui.badge(tr("只读")).warning();
+        }
+    });
 }
 
 #[cfg(test)]

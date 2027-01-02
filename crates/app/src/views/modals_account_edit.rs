@@ -117,7 +117,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.dialog(DIALOG_ID).title(tr("修改账户")).children(|ui| {
             let mut submitted = false;
             let mut kind_invalid = false;
-            ui.scroll().w_fill().h(300.0).gap(10).children(|ui| {
+            ui.scroll().w_fill().h(300.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
             field(ui, tr("显示名称"), |ui| {
                 submitted |= ui
                     .text_input(&mut draft.label)

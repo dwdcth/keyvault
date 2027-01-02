@@ -6,6 +6,7 @@ use crate::app::{KeyVaultApp, ToastTone};
 pub(crate) fn tick(app: &mut KeyVaultApp) {
     crate::bw_auto_sync::poll(app);
     crate::views::accounts_sync::poll_remote_op_toast(app);
+    crate::views::accounts_sync::drain_attachment_events(app);
     crate::remote_sync_ui::poll(app);
     crate::views::modals_kdbx::poll_runtime(app);
     app.poll_clipboard_keep_alive();

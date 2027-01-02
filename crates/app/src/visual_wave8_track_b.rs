@@ -79,11 +79,12 @@ fn wave8b_modal_edit_ssh_textarea() {
             app.set_accent,
             app.set_compact,
         ));
-        // 首帧消费 modal_edit_open 触发器；等 500ms 跳过淡入半透明帧。
+        // 推进足够帧使 sheet 滑入动画完全到位（shown = 1.0）。
         let _ = ctx.frame(&mut target, &mut app);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let _ = ctx.frame(&mut target, &mut app);
-        let _ = ctx.frame(&mut target, &mut app);
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = ctx.frame(&mut target, &mut app);
+        }
         save_png(target.snapshot(), &out.join(name));
     }
 }

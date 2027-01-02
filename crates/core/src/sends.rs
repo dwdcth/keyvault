@@ -162,6 +162,15 @@ pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, Core
             .cloned()
             .ok_or_else(|| CoreError::Format("GET /api/sends 响应非 list 信封或数组".into()))?,
     };
+    Ok(decrypt_send_values(&array, user_key, Some(private_key)))
+}
+
+/// 解密 Sends 原始 JSON 数组（供 `list_remote_sends` 与主 `/api/sync` 共用）。
+pub(crate) fn decrypt_send_values(
+    array: &[serde_json::Value],
+    user_key: &UserKey,
+    private_key: Option<&rsa::PrivateKey>,
+) -> Vec<SendItem> {
     let dtos: Vec<SendDto> = array
         .iter()
         .filter_map(|v| serde_json::from_value(v.clone()).ok())
@@ -169,7 +178,10 @@ pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, Core
 
     let mut sends = Vec::with_capacity(dtos.len());
     for dto in dtos {
-        let key = decrypt_send_key(dto.key.as_deref(), private_key, user_key);
+        let key = match private_key {
+            Some(pk) => decrypt_send_key(dto.key.as_deref(), pk, user_key),
+            None => std::borrow::Cow::Borrowed(user_key),
+        };
         let Some(name) = decrypt_field(&key, &dto.name) else {
             continue;
         };
@@ -233,7 +245,7 @@ pub fn list_remote_sends(client: &BitwardenClient) -> Result<Vec<SendItem>, Core
             disabled: dto.disabled,
         });
     }
-    Ok(sends)
+    sends
 }
 
 /// 删除云端 Send：`DELETE /api/sends/{id}`。

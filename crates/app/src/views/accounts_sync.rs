@@ -22,10 +22,17 @@ use super::accounts::CardKind;
 // P0-1 / P1-7：`refresh_token` 持久化、远端回收站 / 还原 / 永久删除与提示轮询。
 #[path = "accounts_sync_ops.rs"]
 mod ops;
+#[path = "accounts_sync_attachments.rs"]
+mod bw_attachments;
 
+pub use bw_attachments::{drain_attachment_events, handle_bw_push_done, handle_bw_sync_done};
 pub use ops::{
-    persist_refresh_token, poll_remote_op_toast, queue_remote_restore, queue_remote_trash,
+    poll_remote_op_toast, queue_remote_restore, queue_remote_trash,
 };
+#[cfg(test)]
+pub use ops::persist_refresh_token;
+#[cfg(not(test))]
+pub(super) use ops::persist_refresh_token;
 pub(crate) use ops::{
     prepare_remote_purge, prepare_remote_trash, push_remote_op_toast, record_rotated_session,
 };
@@ -49,6 +56,64 @@ pub(crate) fn matches_passkey(
         })
 }
 
+/// 精确计算某条登录条目应当归属的 Passkeys（防同域多账号重复串挂）：
+/// 1. 已记录 `owner_cid` 的 Passkey 仅绑定到对应 `cipher_id` 的条目；
+/// 2. 未记录归属的本地 Passkey 若用户名均非空则要求大小写不敏感相等；
+///    否则仅归属到首个同域登录条目。
+fn matching_passkeys_for_item(
+    vault: &Vault,
+    account_id: &str,
+    item: &VaultItem,
+    passkeys: &[keyvault_core::passkeys::PasskeyCredential],
+) -> Vec<keyvault_core::passkeys::PasskeyCredential> {
+    if !matches!(item.kind, keyvault_core::model::ItemKind::Login(_)) {
+        return Vec::new();
+    }
+    let my_cid = vault.item_mapping(account_id, &item.id).map(|m| m.cipher_id.as_str());
+    let owners = vault.sync_state.passkey_cipher_owners.get(account_id);
+    let mut out = Vec::new();
+    for pk in passkeys {
+        if !item
+            .urls
+            .iter()
+            .any(|url| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
+        {
+            continue;
+        }
+        if let Some(owner_cid) = owners.and_then(|m| m.get(&pk.id)) {
+            if my_cid == Some(owner_cid.as_str()) {
+                out.push(pk.clone());
+            }
+            continue;
+        }
+        // 未记录归属的本地 Passkey：按用户名精确匹配，无用户名时只挂首个匹配条目。
+        let item_user = item.username.trim();
+        let pk_user = pk.user_name.trim();
+        if !pk_user.is_empty() && !item_user.is_empty() {
+            if item_user.eq_ignore_ascii_case(pk_user) {
+                out.push(pk.clone());
+            }
+        } else {
+            let first_id = vault.items.iter().find(|cand| {
+                !cand.deleted
+                    && matches!(cand.kind, keyvault_core::model::ItemKind::Login(_))
+                    && cand
+                        .urls
+                        .iter()
+                        .any(|url| keyvault_core::passkeys::rp_id_matches(&pk.rp_id, url))
+                    && (pk_user.is_empty()
+                        || cand.username.trim().is_empty()
+                        || cand.username.trim().eq_ignore_ascii_case(pk_user))
+            }).map(|cand| cand.id.as_str());
+            if first_id == Some(item.id.as_str()) {
+                out.push(pk.clone());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn matching_passkeys(
     item: &VaultItem,
     passkeys: &[keyvault_core::passkeys::PasskeyCredential],
@@ -70,11 +135,9 @@ fn matching_passkeys(
 /// 收集某 Bitwarden 账户待推送的安全条目批（手动与双向自动推送共用）。
 ///
 /// - `ReadOnly`（单向只读）：始终返回空批次，绝不向远端推送；
-/// - `Bidirectional`（双向同步）：遍历**本软件全部未删除条目**（含其他账户与本地条目），
-///   按该账户独立的映射（`vault.item_mapping`）拆分脏条目更新与未映射条目新增。
-///   Wave A P1-22：关联 Passkey 的登录条目不再整条跳过，交由推送 worker 调用
-///   `*_with_passkeys_reported` 回写 ES256 凭据（仅非 ES256 / 不可编码项跳过并提示）；
-///   仅跳过未映射远端载荷的 5 类本地专属类型。
+/// - `Bidirectional`（双向同步）：遍历**本软件全部未删除条目**（含全部 10 类条目——
+///   5 类玄钥专属类型以 `SecureNote` + `kv:type` 自定义字段无损编码）；
+///   跳过远端只读组织条目（`edit == false`）。
 pub fn collect_push_batch(
     vault: &Vault,
     account_id: &str,
@@ -83,7 +146,8 @@ pub fn collect_push_batch(
     if vault.sync_mode(account_id) == SyncMode::ReadOnly {
         return (Vec::new(), Vec::new(), 0, 0);
     }
-    let mut skipped_unsupported = 0_usize;
+    let read_only = vault.sync_state.read_only_ciphers.get(account_id);
+    let mut skipped_readonly = 0_usize;
     let skipped_passkey = 0_usize;
     let mut dirty = Vec::new();
     let mut unmapped = Vec::new();
@@ -92,54 +156,45 @@ pub fn collect_push_batch(
             continue;
         }
         match vault.item_mapping(account_id, &item.id) {
-            Some(mapping) if mapping.dirty => {
-                dirty.push((item.clone(), mapping.cipher_id.clone()));
-            }
-            Some(_) => {}
-            None => {
-                if matches!(
-                    item.kind,
-                    keyvault_core::model::ItemKind::Env(_)
-                        | keyvault_core::model::ItemKind::BankAccount(_)
-                        | keyvault_core::model::ItemKind::DriversLicense(_)
-                        | keyvault_core::model::ItemKind::Passport(_)
-                        | keyvault_core::model::ItemKind::GpgKey(_)
-                ) {
-                    skipped_unsupported += 1;
-                    continue;
+            Some(mapping) => {
+                let needs_push = mapping.dirty
+                    || bw_attachments::has_pending_attachment_sync(vault, account_id, item);
+                if needs_push {
+                    if read_only.is_some_and(|set| set.contains(&mapping.cipher_id)) {
+                        skipped_readonly += 1;
+                        continue;
+                    }
+                    dirty.push((item.clone(), mapping.cipher_id.clone()));
                 }
+            }
+            None => {
                 unmapped.push(item.clone());
             }
         }
     }
-    (dirty, unmapped, skipped_unsupported, skipped_passkey)
+    (dirty, unmapped, skipped_readonly, skipped_passkey)
 }
 
-/// 推送跳过原因文案（P1-15 / P1-22：本地专属类型跳过提示 + 非 ES256 Passkey 跳过提示）；
-/// `None` = 无跳过不提示。
-fn push_skip_warning(skipped_unsupported: usize, skipped_passkey: usize) -> Option<String> {
-    if skipped_unsupported == 0 && skipped_passkey == 0 {
+/// 推送跳过原因文案（只读组织条目跳过 + 不可编码 Passkey 跳过）；`None` = 无跳过。
+fn push_skip_warning(skipped_readonly: usize, skipped_passkey: usize) -> Option<String> {
+    if skipped_readonly == 0 && skipped_passkey == 0 {
         return None;
     }
     let mut reasons = Vec::new();
     if is_en() {
-        if skipped_unsupported > 0 {
-            reasons.push(format!("{skipped_unsupported} unsupported type(s) (Env/Bank/Driver's License/Passport/GPG)"));
+        if skipped_readonly > 0 {
+            reasons.push(format!("{skipped_readonly} read-only org item(s)"));
         }
         if skipped_passkey > 0 {
-            reasons.push(format!("{skipped_passkey} non-ES256 / unencodable passkey(s) (other fields pushed normally)"));
+            reasons.push(format!("{skipped_passkey} unencodable passkey(s) (other fields pushed normally)"));
         }
         return Some(format!("Push skipped {}", reasons.join(", ")));
     }
-    if skipped_unsupported > 0 {
-        reasons.push(format!(
-            "{skipped_unsupported} 条暂不支持的类型（环境变量/银行/驾照/护照/GPG）"
-        ));
+    if skipped_readonly > 0 {
+        reasons.push(format!("{skipped_readonly} 条只读组织条目"));
     }
     if skipped_passkey > 0 {
-        reasons.push(format!(
-            "{skipped_passkey} 个非 ES256 / 不可编码 Passkey（其余字段已正常推送）"
-        ));
+        reasons.push(format!("{skipped_passkey} 个不可编码 Passkey（其余字段已正常推送）"));
     }
     Some(format!("推送跳过 {}", reasons.join("、")))
 }
@@ -174,7 +229,12 @@ pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool
     if dirty.is_empty() && unmapped.is_empty() {
         return false;
     }
-    let passkeys = vault.passkeys.clone();
+    let mut client = client;
+    if let Some(meta) = vault.sync_state.cipher_org_meta.get(account_id) {
+        client.seed_org_metadata(meta);
+    }
+    let passkeys_map = build_item_passkeys_map(vault, account_id, &dirty, &unmapped);
+    let att_plan = bw_attachments::prepare_push_attachments(app, account_id, &dirty, &unmapped);
     crate::bw_auto_sync::clear_push_due(account_id);
     app.sync_busy = true;
     start_push_worker(
@@ -184,9 +244,32 @@ pub fn start_auto_push_if_ready(app: &mut KeyVaultApp, account_id: &str) -> bool
         client,
         dirty,
         unmapped,
-        passkeys,
+        passkeys_map,
+        att_plan,
     );
     true
+}
+
+fn build_item_passkeys_map(
+    vault: &Vault,
+    account_id: &str,
+    dirty: &[(VaultItem, String)],
+    unmapped: &[VaultItem],
+) -> std::collections::BTreeMap<String, Vec<keyvault_core::passkeys::PasskeyCredential>> {
+    let mut map = std::collections::BTreeMap::new();
+    for (item, _) in dirty {
+        let pks = matching_passkeys_for_item(vault, account_id, item, &vault.passkeys);
+        if !pks.is_empty() {
+            map.insert(item.id.clone(), pks);
+        }
+    }
+    for item in unmapped {
+        let pks = matching_passkeys_for_item(vault, account_id, item, &vault.passkeys);
+        if !pks.is_empty() {
+            map.insert(item.id.clone(), pks);
+        }
+    }
+    map
 }
 
 /// 同步按钮：按账户类型派发——Bitwarden 打开同步口令弹窗（`modals_sync`
@@ -330,14 +413,25 @@ pub(super) fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKin
             }
             continue;
         }
-        let passkeys = app
+        let (passkeys_map, att_plan, org_meta) = app
             .vault
             .as_ref()
-            .map(|vault| vault.passkeys.clone())
+            .map(|vault| {
+                (
+                    build_item_passkeys_map(vault, &id, &dirty, &unmapped),
+                    bw_attachments::prepare_push_attachments(app, &id, &dirty, &unmapped),
+                    vault.sync_state.cipher_org_meta.get(&id).cloned(),
+                )
+            })
             .unwrap_or_default();
+        att_plan.warn_missing_if_any(app);
+        let mut client = client;
+        if let Some(meta) = org_meta.as_ref() {
+            client.seed_org_metadata(meta);
+        }
         crate::bw_auto_sync::clear_push_due(&id);
         app.sync_busy = true;
-        start_push_worker(&bus, app.lock_epoch, id, client, dirty, unmapped, passkeys);
+        start_push_worker(&bus, app.lock_epoch, id, client, dirty, unmapped, passkeys_map, att_plan);
     }
 }
 
@@ -468,7 +562,8 @@ fn sync_worker_body(server_url: &str, email: &str, password: &str) -> Result<Syn
 }
 
 /// 推送 worker：已映射脏条目 `update_cipher_with_passkeys_reported` + 未映射条目
-/// `create_cipher_with_passkeys_reported` → acks（`BitwardenPushDone`；映射推进由 UI 层完成）。
+/// `create_cipher_with_passkeys_reported` + 附件上传/删除 → acks。
+#[allow(clippy::too_many_arguments)]
 fn start_push_worker(
     bus: &UiBus,
     epoch: u64,
@@ -476,20 +571,21 @@ fn start_push_worker(
     mut client: BitwardenClient,
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
-    passkeys: Vec<keyvault_core::passkeys::PasskeyCredential>,
+    passkeys_map: std::collections::BTreeMap<String, Vec<keyvault_core::passkeys::PasskeyCredential>>,
+    mut att_plan: bw_attachments::PreparedPushAttachments,
 ) {
     bus.spawn(move |bus| {
         let initial_refresh = client.refresh_token().map(str::to_owned);
         let (result, skipped_passkeys) =
-            push_worker_body(&mut client, dirty, unmapped, &passkeys);
+            push_worker_body(&mut client, epoch, &account_id, dirty, unmapped, &passkeys_map, &mut att_plan);
         if client.refresh_token() != initial_refresh.as_deref() {
             record_rotated_session(epoch, account_id.clone(), client);
         }
         if skipped_passkeys > 0 {
             let msg = if is_en() {
-                format!("Skipped {skipped_passkeys} non-ES256 / unencodable passkey(s) (other fields pushed normally)")
+                format!("Skipped {skipped_passkeys} unencodable passkey(s) (other fields pushed normally)")
             } else {
-                format!("已跳过 {skipped_passkeys} 个非 ES256 / 不可编码 Passkey（其余字段已正常推送）")
+                format!("已跳过 {skipped_passkeys} 个不可编码 Passkey（其余字段已正常推送）")
             };
             push_remote_op_toast(ToastTone::Warning, tr("部分 Passkey 未同步"), msg);
         }
@@ -497,22 +593,24 @@ fn start_push_worker(
     });
 }
 
-/// 推送 worker 主体：逐条更新 / 创建（含 ES256 Passkey 回写与 401 续期重试）；
-/// 任一失败**不回滚已成功条目**——Wave 8：`Err` 载荷携带已确认的部分 ack。
+/// 推送 worker 主体：逐条更新 / 创建（含 ES256/Ed25519 Passkey 回写、附件同步与 401 续期重试）。
 fn push_worker_body(
     client: &mut BitwardenClient,
+    epoch: u64,
+    account_id: &str,
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
-    passkeys: &[keyvault_core::passkeys::PasskeyCredential],
+    passkeys_map: &std::collections::BTreeMap<String, Vec<keyvault_core::passkeys::PasskeyCredential>>,
+    att_plan: &mut bw_attachments::PreparedPushAttachments,
 ) -> (Result<crate::bus::PushAcks, (crate::bus::PushAcks, String)>, usize) {
     let mut acks = Vec::new();
     let mut skipped_passkeys = 0_usize;
-    // 已映射脏条目 → PUT 更新（cipher UUID 已在映射中）。
     for (item, cipher_id) in dirty {
-        let item_pks = matching_passkeys(&item, passkeys);
-        match client.retry_on_401(|c| c.update_cipher_with_passkeys_reported(&cipher_id, &item, &item_pks)) {
+        let item_pks = passkeys_map.get(&item.id).map(Vec::as_slice).unwrap_or(&[]);
+        match client.retry_on_401(|c| c.update_cipher_with_passkeys_reported(&cipher_id, &item, item_pks)) {
             Ok(skipped) => {
                 skipped_passkeys += skipped;
+                bw_attachments::execute_push_attachments(client, epoch, account_id, &item.id, &cipher_id, att_plan);
                 acks.push((item.id, cipher_id));
             }
             Err(e) => {
@@ -521,12 +619,12 @@ fn push_worker_body(
             }
         }
     }
-    // 未映射条目 → POST 创建（新 cipher UUID 回填映射）。
     for item in unmapped {
-        let item_pks = matching_passkeys(&item, passkeys);
-        match client.retry_on_401(|c| c.create_cipher_with_passkeys_reported(&item, &item_pks)) {
+        let item_pks = passkeys_map.get(&item.id).map(Vec::as_slice).unwrap_or(&[]);
+        match client.retry_on_401(|c| c.create_cipher_with_passkeys_reported(&item, item_pks)) {
             Ok((cipher_id, skipped)) => {
                 skipped_passkeys += skipped;
+                bw_attachments::execute_push_attachments(client, epoch, account_id, &item.id, &cipher_id, att_plan);
                 acks.push((item.id, cipher_id));
             }
             Err(e) => {
@@ -542,18 +640,14 @@ mod tests {
     use super::*;
     use keyvault_core::model::{ItemKind, VaultItem};
 
-    /// P1-15 回归：跳过警示文案与 `collect_push_batch` 实际跳过的类型一致。
+    /// 回归：全部 10 类条目均参与推送，仅跳过只读组织条目；同域多账号 Passkey 精准归属。
     #[test]
     fn push_skip_warning_matches_actual_skips() {
-        // 无跳过 → 不提示。
         assert!(push_skip_warning(0, 0).is_none());
-        // 两类都有 → 一条合并文案。
         let text = push_skip_warning(2, 1).expect("应提示");
-        assert!(text.contains("2 条暂不支持的类型"), "{text}");
-        assert!(text.contains("1 个非 ES256"), "{text}");
+        assert!(text.contains("2 条只读组织条目"), "{text}");
+        assert!(text.contains("1 个不可编码"), "{text}");
 
-        // 行为对照：构造账户 + 各类型条目，SSH / 卡片 / 身份可推送，
-        // Env / 银行 / 驾照 / 护照 / GPG 被跳过——文案不得再声称前三者不支持。
         let mut vault = Vault::default();
         vault.accounts.push(keyvault_core::model::Account {
             id: "acc".to_owned(),
@@ -604,39 +698,61 @@ mod tests {
         vault.items.push(mk(ItemKind::DriversLicense(Default::default()), "dl"));
         vault.items.push(mk(ItemKind::Passport(Default::default()), "pp"));
         vault.items.push(mk(ItemKind::GpgKey(Default::default()), "gpg"));
-        let (dirty, unmapped, unsupported, passkey) =
-            collect_push_batch(&vault, "acc", &Default::default());
-        assert_eq!((unsupported, passkey), (5, 0), "Env/Bank/驾照/护照/GPG 共 5 条");
-        let pushed: Vec<&str> = dirty
-            .iter()
-            .map(|(it, _)| it.id.as_str())
-            .chain(unmapped.iter().map(|it| it.id.as_str()))
-            .collect();
-        for expect in ["ssh", "card", "id"] {
-            assert!(
-                pushed.contains(&expect),
-                "{expect} 应可推送（Wave 10 起解除跳过）"
-            );
-        }
-        // 文案不再声称 SSH / 支付卡 / 身份不支持。
-        let text = push_skip_warning(unsupported, passkey).expect("应提示");
-        assert!(!text.contains("SSH"), "旧文案误导：{text}");
-        assert!(!text.contains("支付卡"), "旧文案误导：{text}");
-        assert!(!text.contains("身份"), "旧文案误导：{text}");
-        assert!(text.contains("环境变量"), "应列出环境变量：{text}");
+        let mut ro_item = mk(ItemKind::Login(Default::default()), "ro-org");
+        ro_item.urls = vec!["https://example.com".to_owned()];
+        vault.items.push(ro_item);
+        vault.set_item_mapping(
+            "acc",
+            "ro-org",
+            keyvault_core::model::CipherMapping {
+                cipher_id: "cipher-ro".to_owned(),
+                revision_date: chrono::Utc::now(),
+                dirty: true,
+            },
+        );
+        vault.sync_state.read_only_ciphers.insert("acc".to_owned(), ["cipher-ro".to_owned()].into_iter().collect());
 
-        // 跨账户条目在 Bidirectional 模式下同样被收集；ReadOnly 模式不收集任何条目。
-        let mut other_item = mk(ItemKind::Login(Default::default()), "local-extra");
-        other_item.account_id = "local-acc".to_owned();
-        other_item.urls = vec!["https://example.com".to_owned()];
-        vault.items.push(other_item);
-        // P1-22 回归：匹配 Passkey 的登录条目不再被 collect_push_batch 跳过。
+        let (dirty, unmapped, skipped_ro, passkey) =
+            collect_push_batch(&vault, "acc", &Default::default());
+        assert_eq!((skipped_ro, passkey), (1, 0), "仅跳过 1 条只读组织条目");
+        assert!(dirty.is_empty());
+        let pushed: Vec<&str> = unmapped.iter().map(|it| it.id.as_str()).collect();
+        for expect in ["ssh", "card", "id", "env", "bank", "dl", "pp", "gpg"] {
+            assert!(pushed.contains(&expect), "{expect} 应全部纳入推送批次");
+        }
+
+        // 同域多账号 Passkey 精准归属。
+        let mut a1 = mk(ItemKind::Login(Default::default()), "gh-a1");
+        a1.username = "alice".to_owned();
+        a1.urls = vec!["https://github.com".to_owned()];
+        let mut a2 = mk(ItemKind::Login(Default::default()), "gh-a2");
+        a2.username = "bob".to_owned();
+        a2.urls = vec!["https://github.com".to_owned()];
+        vault.items.extend([a1.clone(), a2.clone()]);
+        vault.set_item_mapping(
+            "acc",
+            "gh-a1",
+            keyvault_core::model::CipherMapping {
+                cipher_id: "c-gh-a1".to_owned(),
+                revision_date: chrono::Utc::now(),
+                dirty: false,
+            },
+        );
+        vault.set_item_mapping(
+            "acc",
+            "gh-a2",
+            keyvault_core::model::CipherMapping {
+                cipher_id: "c-gh-a2".to_owned(),
+                revision_date: chrono::Utc::now(),
+                dirty: false,
+            },
+        );
         vault.passkeys.push(keyvault_core::passkeys::PasskeyCredential {
-            id: "pk-1".to_owned(),
+            id: "pk-bob".to_owned(),
             raw_id: vec![1, 2, 3],
-            rp_id: "example.com".to_owned(),
-            user_name: "u@example.com".to_owned(),
-            user_display_name: "User".to_owned(),
+            rp_id: "github.com".to_owned(),
+            user_name: "bob".to_owned(),
+            user_display_name: "Bob".to_owned(),
             user_id: vec![1],
             alg: keyvault_core::passkeys::PasskeyAlg::Es256,
             private_key: keyvault_core::model::SecretString::new("pem"),
@@ -644,18 +760,11 @@ mod tests {
             sign_count: 0,
             created_at: chrono::Utc::now(),
         });
-        let (_, unmapped_bi, _, skipped_pk) =
-            collect_push_batch(&vault, "acc", &Default::default());
-        assert_eq!(skipped_pk, 0, "P1-22 起关联 Passkey 的登录条目应正常进入推送批次");
-        assert!(unmapped_bi.iter().any(|i| i.id == "local-extra"), "双向应推送全部未删除条目");
-        assert_eq!(
-            matching_passkeys(
-                unmapped_bi.iter().find(|i| i.id == "local-extra").unwrap(),
-                &vault.passkeys
-            )
-            .len(),
-            1
-        );
+        vault.sync_state.passkey_cipher_owners.insert("acc".to_owned(), [("pk-bob".to_owned(), "c-gh-a2".to_owned())].into_iter().collect());
+        assert!(matching_passkeys_for_item(&vault, "acc", &a1, &vault.passkeys).is_empty());
+        assert_eq!(matching_passkeys_for_item(&vault, "acc", &a2, &vault.passkeys).len(), 1);
+        assert_eq!(matching_passkeys(&a2, &vault.passkeys).len(), 1);
+
         vault.set_sync_mode("acc", SyncMode::ReadOnly);
         let (d_ro, u_ro, _, _) = collect_push_batch(&vault, "acc", &Default::default());
         assert!(d_ro.is_empty() && u_ro.is_empty(), "单向只读不得推送");

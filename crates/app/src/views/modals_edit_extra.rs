@@ -252,6 +252,14 @@ pub fn flush_pending_attachments(app: &mut KeyVaultApp, item_id: &str) {
             uploaded.push(meta);
         }
     }
+    if !uploaded.is_empty()
+        && let Some(vault) = app.vault.as_mut()
+    {
+        if let Some(item) = vault.item_mut(item_id) {
+            item.updated_at = chrono::Utc::now();
+        }
+        keyvault_core::bitwarden::sync::mark_dirty(vault, item_id);
+    }
     if uploaded.is_empty() {
         return;
     }
@@ -358,8 +366,12 @@ fn upload_immediately(app: &mut KeyVaultApp, item_id: &str, path: &Path) {
     else {
         return;
     };
-    if let Some(item) = app.item_mut(item_id) {
-        item.attachments.push(meta.clone());
+    if let Some(vault) = app.vault.as_mut() {
+        if let Some(item) = vault.item_mut(item_id) {
+            item.attachments.push(meta.clone());
+            item.updated_at = chrono::Utc::now();
+        }
+        keyvault_core::bitwarden::sync::mark_dirty(vault, item_id);
     }
     match app.save_vault() {
         Ok(()) => app.toast_ok(
@@ -438,8 +450,12 @@ fn upload_file_to_store(
 
 /// 删除已有附件：先移元数据并落盘，成功后再删除密文文件（可恢复顺序）。
 fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, meta: &AttachmentMeta) {
-    if let Some(item) = app.item_mut(item_id) {
-        item.attachments.retain(|a| a.id != meta.id);
+    if let Some(vault) = app.vault.as_mut() {
+        if let Some(item) = vault.item_mut(item_id) {
+            item.attachments.retain(|a| a.id != meta.id);
+            item.updated_at = chrono::Utc::now();
+        }
+        keyvault_core::bitwarden::sync::mark_dirty(vault, item_id);
     }
     if let Err(e) = app.save_vault() {
         if let Some(item) = app.item_mut(item_id) {

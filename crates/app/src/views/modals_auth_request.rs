@@ -335,7 +335,7 @@ fn render_body(
             );
             return;
         }
-        ui.scroll().w_fill().min_w(0.0).h_fill().gap(10).children(|ui| {
+        ui.scroll().w_fill().min_w(0.0).h_fill().scrollbar_gutter().pr(10).gap(10).children(|ui| {
             for req in requests {
                 let is_confirming = confirm.target_id.as_deref() == Some(req.id.as_str());
                 let card_busy = busy && busy_request_id == Some(req.id.as_str());

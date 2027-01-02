@@ -226,7 +226,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 .text_sm()
                 .muted();
         } else {
-            ui.scroll().w_fill().h(320.0).gap(8).children(|ui| {
+            ui.scroll().w_fill().h(320.0).scrollbar_gutter().pr(10).gap(8).children(|ui| {
                 for (idx, p) in presets.iter().enumerate() {
                     ui.key(("preset_row", idx, p.name.as_str()), |ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {

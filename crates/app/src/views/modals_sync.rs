@@ -230,7 +230,7 @@ fn render_bw_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         .children(|ui| {
             let mut submitted = false;
             let mut forget_saved = false;
-            ui.scroll().w_fill().h(300.0).gap(10).children(|ui| {
+            ui.scroll().w_fill().h(300.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
                 ui.text(tr("登录 Bitwarden 拉取云端条目并建立同步映射（推送本地修改需先完成登录）。"))
                     .text_sm()
                     .muted();

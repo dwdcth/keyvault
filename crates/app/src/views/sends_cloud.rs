@@ -363,7 +363,7 @@ fn render_edit_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>, target: Option<Str
     let mut remove_pw = false;
     let mut cancel = false;
     ui.dialog("cloud_send_edit").title(tr("编辑云端 Send")).children(|ui| {
-        ui.scroll().w_fill().h(420.0).gap(10).children(|ui| {
+        ui.scroll().w_fill().h(420.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
         crate::views::modals::field(ui, tr("名称"), |ui| {
             ui.text_input(&mut draft.name).w_fill();
         });

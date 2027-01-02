@@ -112,6 +112,7 @@ impl Default for TotpConfig {
 /// 下游 `crate::model::Xxx` 路径不变。
 mod kinds;
 pub mod linked_id;
+mod sync_meta;
 
 pub use kinds::{
     BankAccountData, CardData, DriversLicenseData, EnvData, EnvVar, FieldKind, GpgKeyData,
@@ -119,6 +120,7 @@ pub use kinds::{
     all_linked_targets, linked_id_label, linked_targets_for_kind, linked_targets_for_tag,
     normalize_linked_id, resolve_linked_field,
 };
+pub use sync_meta::{AttachmentSyncRef, SyncedCollectionInfo};
 
 /// 自定义字段（Wave 10：`kind` 对齐 Bitwarden 字段类型；旧库仅 `hidden`
 /// 布尔——反序列化后经 [`FieldKind::normalized`] 归一读取）。
@@ -573,6 +575,41 @@ pub struct SyncState {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_mappings:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, CipherMapping>>,
+    /// 账户 ID →（本地附件 ID → 远端附件锚点）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attachment_mappings:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, AttachmentSyncRef>>,
+    /// 账户 ID → 上次 sync 见过的远端文件夹 ID 集合（仅清理来自该账户且已删除的文件夹）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub synced_folder_ids:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// 账户 ID → 上次 sync 见过的远端 Passkey ID 集合。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub synced_passkey_ids:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// 账户 ID →（Passkey ID → 所属 cipher UUID），防止同域多账号串挂。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub passkey_cipher_owners:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// 账户 ID → 远端只读组织条目 cipher ID 集合（`edit == false`）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub read_only_ciphers:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// 账户 ID →（cipher UUID → (org_id, collection_ids)），用于恢复会话时保留组织元信息。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cipher_org_meta:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, Vec<String>)>>,
+    /// 账户 ID → 同步下来的组织集合元信息。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub synced_collections:
+        std::collections::BTreeMap<String, Vec<SyncedCollectionInfo>>,
+    /// 账户 ID →（组织 ID → 组织名称）。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub synced_org_names:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// 最近同步缓存的云端 Sends（离线可见，随 `.kvlt` 整体加密落盘）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_cloud_sends: Vec<SendItem>,
 }
 
 /// 加密保存在 `.kvlt` 内的生成器历史记录（Wave C P2-8；仅在用户开启持久化时写入）。

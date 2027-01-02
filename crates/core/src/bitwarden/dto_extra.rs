@@ -186,3 +186,49 @@ pub struct DomainsDto {
     #[serde(default)]
     pub global_equivalent_domains: Vec<GlobalEquivalentDomainDto>,
 }
+
+/// 安全笔记载荷（cipher type 2 的 `secureNote` 对象；`type: 0` = Generic）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecureNoteDto {
+    /// 笔记子类型（官方恒为 `0`）。
+    #[serde(rename = "type", default)]
+    pub note_type: u8,
+}
+
+/// Bitwarden 附件元数据 DTO（`ciphers[].attachments[]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDto {
+    /// 远端附件 ID。
+    pub id: String,
+    /// 文件名（EncString 密文）。
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// 可选附件级对称密钥（64B EncString 密文）。
+    #[serde(default)]
+    pub key: Option<String>,
+    /// 字节大小（兼容整数与字符串 `"1234"`）。
+    #[serde(default, deserialize_with = "super::models::deserialize_opt_u64_lossy")]
+    pub size: Option<u64>,
+    /// 人类可读大小。
+    #[serde(default)]
+    pub size_name: Option<String>,
+    /// 下载 URL（相对路径或预签名 SAS URL）。
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// 已解密的远端附件描述符（供 `DecryptedSync` 与下载层使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAttachment {
+    /// 远端附件 ID。
+    pub id: String,
+    /// 已解密文件名。
+    pub name: String,
+    /// 远端记录的字节数（可能含密文填充，下载后以实际明文为准）。
+    pub size_bytes: u64,
+    /// 附件级密钥密文（`None` 时回退 cipher 有效密钥）。
+    pub key_enc: Option<String>,
+    /// 下载 URL（`None` 时需先调 `GET /api/ciphers/{cid}/attachment/{aid}` 获取）。
+    pub url: Option<String>,
+}

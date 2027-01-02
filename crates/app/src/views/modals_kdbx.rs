@@ -463,7 +463,7 @@ fn render_export(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         ui.dialog("kdbx_export").title(tr("导出 .kdbx4")).children(|ui| {
             let mut submitted = false;
             let mut auth_ok = false;
-            ui.scroll().w_fill().h(320.0).gap(10).children(|ui| {
+            ui.scroll().w_fill().h(320.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
                 let desc = if is_en() { format!("Export all items of \"{}\" (incl. Trash, history, and attachments) to .kdbx4.", draft.account_label) } else { format!("将账户「{}」的全部条目（含回收站、历史与附件）导出为 .kdbx4。", draft.account_label) };
                 ui.text(desc).text_sm().muted();
                 field(ui, tr("导出路径"), |ui| {
@@ -610,7 +610,7 @@ fn render_sync(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let Some(draft) = slot.as_mut() else { return };
         ui.dialog("kdbx_sync").title(tr("同步 KeePass 账户")).children(|ui| {
             let (mut submitted, mut auth_ok) = (false, false);
-            ui.scroll().w_fill().h(380.0).gap(10).children(|ui| {
+            ui.scroll().w_fill().h(380.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
                 let desc = if is_en() { format!("Sync \"{account_label}\": 3-way merge, conflict detection, attachments & password history.") } else { format!("同步「{account_label}」：支持锚点 3-way 合并、冲突检测、附件与密码历史回写。") };
                 ui.text(desc).text_sm().muted();
                 // 存储源切换：本地文件 / WebDAV / S3。

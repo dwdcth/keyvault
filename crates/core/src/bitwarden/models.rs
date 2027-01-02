@@ -111,6 +111,9 @@ pub struct LoginDto {
     /// WebAuthn Passkeys（FIDO2 凭据数组；敏感字段为 EncString 密文，逐元素容错）。
     #[serde(default, deserialize_with = "deserialize_fido2_credentials_lossy")]
     pub fido2_credentials: Option<Vec<Fido2CredentialDto>>,
+    /// 密码最近修改时间（明文 ISO-8601）。
+    #[serde(default, deserialize_with = "deserialize_opt_datetime_lossy")]
+    pub password_revision_date: Option<DateTime<Utc>>,
 }
 
 /// 逐元素容错反序列化 `login.uris`：单元素结构异常时跳过该项，
@@ -192,7 +195,7 @@ pub struct Fido2CredentialDto {
 }
 
 /// 容错反序列化可选时间（接受 RFC3339 与无 `Z` 的 naive ISO-8601，异常值返回 `None`）。
-fn deserialize_opt_datetime_lossy<'de, D>(
+pub(crate) fn deserialize_opt_datetime_lossy<'de, D>(
     deserializer: D,
 ) -> Result<Option<DateTime<Utc>>, D::Error>
 where
@@ -215,6 +218,21 @@ where
         return Ok(Some(naive.and_utc()));
     }
     Ok(None)
+}
+
+/// 容错反序列化可选无符号整数（支持 JSON 整数与数字字符串 `"1234"`）。
+pub(crate) fn deserialize_opt_u64_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
 }
 
 /// 容错反序列化可选字符串或非负整数（`0` → `Some("0")`，其他异常类型 → `None`）。
@@ -279,11 +297,14 @@ pub struct CipherDto {
     /// 防更新组织条目时丢 collection）。
     #[serde(default)]
     pub collection_ids: Option<Vec<String>>,
+    /// 远端创建时间（ISO-8601，兼容缺省或无时区后缀）。
+    #[serde(default, deserialize_with = "deserialize_opt_datetime_lossy")]
+    pub creation_date: Option<DateTime<Utc>>,
     /// 远端最后修订时间（冲突解决基准）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_datetime_lossy")]
     pub revision_date: Option<DateTime<Utc>>,
     /// 进回收站时间（`is_some()` 即已软删除）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_datetime_lossy")]
     pub deleted_date: Option<DateTime<Utc>>,
     /// 是否在回收站（官方部分实现只带该布尔位而不带 `deletedDate`）。
     #[serde(default)]
@@ -293,6 +314,9 @@ pub struct CipherDto {
     /// Wave 10.1 P0-3：单元素异常跳过该项，不打挂整份 sync）。
     #[serde(default, deserialize_with = "deserialize_fields_lossy")]
     pub fields: Option<Vec<crate::bitwarden::dto_extra::FieldDto>>,
+    /// 安全笔记载荷（cipher type 2）。
+    #[serde(default)]
+    pub secure_note: Option<crate::bitwarden::dto_extra::SecureNoteDto>,
     /// 支付卡载荷（cipher type 3）。
     #[serde(default)]
     pub card: Option<crate::bitwarden::dto_extra::CardDto>,
@@ -302,11 +326,20 @@ pub struct CipherDto {
     /// SSH 密钥载荷（cipher type 5）。
     #[serde(default)]
     pub ssh_key: Option<crate::bitwarden::dto_extra::SshKeyDto>,
+    /// 附件元数据列表（逐元素容错）。
+    #[serde(default, deserialize_with = "deserialize_attachments_lossy")]
+    pub attachments: Option<Vec<crate::bitwarden::dto_extra::AttachmentDto>>,
+    /// 组织条目编辑权限位（`Some(false)` = 只读）。
+    #[serde(default)]
+    pub edit: Option<bool>,
+    /// 组织条目查看密码权限位。
+    #[serde(default)]
+    pub view_password: Option<bool>,
     /// 敏感操作前二次验证（`0` 无 / `1` 密码）。
     #[serde(default)]
     pub reprompt: Option<u8>,
     /// 归档时间（`is_some()` 即归档态）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_datetime_lossy")]
     pub archived_date: Option<chrono::DateTime<chrono::Utc>>,
     /// 密码历史（Wave 10 纠偏：官方 `CipherResponseModel.PasswordHistory`
     /// 位于 **cipher 顶层**（与 fields / reprompt 同级），不在 login 内；
@@ -357,28 +390,67 @@ where
     Ok(Some(parsed))
 }
 
+/// 逐元素容错反序列化 `attachments`。
+fn deserialize_attachments_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::bitwarden::dto_extra::AttachmentDto>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let parsed = items
+        .into_iter()
+        .filter_map(|item| {
+            serde_json::from_value::<crate::bitwarden::dto_extra::AttachmentDto>(item).ok()
+        })
+        .collect();
+    Ok(Some(parsed))
+}
+
+/// 容错反序列化 `sends`（非数组时返回空 Vec）。
+fn deserialize_sends_lossy<'de, D>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Array(items)) => items,
+        _ => Vec::new(),
+    })
+}
+
 /// 组织（sync 响应的 `organizations` 数组元素）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrganizationDto {
     /// 组织 ID（UUID）。
     pub id: String,
+    /// 组织名称（明文）。
+    #[serde(default)]
+    pub name: Option<String>,
     /// 组织对称密钥（64B 的 `4.` RSA-OAEP 包装，EncString 密文）。
     #[serde(default)]
     pub key: Option<String>,
 }
 
 /// 集合（sync 响应的 `collections` 数组元素）。
-///
-/// Wave 1 只解析不映射 UI（`name` 为 EncString 密文）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionDto {
     /// 集合 ID（UUID）。
     pub id: String,
+    /// 所属组织 ID（UUID）。
+    #[serde(default)]
+    pub organization_id: Option<String>,
     /// 集合名（EncString 密文）。
     #[serde(default)]
     pub name: Option<String>,
+    /// 是否只读集合。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// sync 响应（`GET /api/sync`）。
@@ -396,13 +468,16 @@ pub struct SyncResponse {
     /// 组织列表（`key` 为 `4.` 形态 RSA 包装的组织对称密钥）。
     #[serde(default)]
     pub organizations: Vec<OrganizationDto>,
-    /// 集合列表（Wave 1 只解析不映射 UI）。
+    /// 集合列表（`name` 为 EncString 密文）。
     #[serde(default)]
     pub collections: Vec<CollectionDto>,
     /// 等价域名（Wave 10：用户自定义 + 全局组，供 URL 匹配扩展；Wave 10.1
     /// P0-3 lossy——结构异常时置 `None`，不打挂整份 sync）。
     #[serde(default, deserialize_with = "deserialize_domains_lossy")]
     pub domains: Option<crate::bitwarden::dto_extra::DomainsDto>,
+    /// 随主 sync 下发的 Sends 原始数组（lossy）。
+    #[serde(default, deserialize_with = "deserialize_sends_lossy")]
+    pub sends: Vec<serde_json::Value>,
 }
 
 /// lossy 反序列化 `domains`（Wave 10.1 P0-3）：整体 / 单元素结构异常时
@@ -559,6 +634,21 @@ impl HttpTransport {
     /// 包装 `{"cipher": ..., "collectionIds": [...]}`）。
     pub fn cipher_create_admin_url(&self) -> String {
         self.url("api/ciphers/create")
+    }
+
+    /// 单个附件端点：`{base}/api/ciphers/{cipher_id}/attachment/{attachment_id}`。
+    pub fn cipher_attachment_url(&self, cipher_id: &str, attachment_id: &str) -> String {
+        self.url(&format!("api/ciphers/{cipher_id}/attachment/{attachment_id}"))
+    }
+
+    /// 附件 v2 上传初始化端点：`{base}/api/ciphers/{cipher_id}/attachment/v2`。
+    pub fn cipher_attachment_v2_url(&self, cipher_id: &str) -> String {
+        self.url(&format!("api/ciphers/{cipher_id}/attachment/v2"))
+    }
+
+    /// 旧版一步附件上传端点：`{base}/api/ciphers/{cipher_id}/attachment`。
+    pub fn cipher_attachment_legacy_url(&self, cipher_id: &str) -> String {
+        self.url(&format!("api/ciphers/{cipher_id}/attachment"))
     }
 
     /// 单个 Send 端点：`{base}/api/sends/{id}`（PUT 编辑用）。

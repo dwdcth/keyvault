@@ -380,8 +380,12 @@ fn handle_upload_chosen(app: &mut KeyVaultApp, chosen: Option<PathBuf>) {
             return;
         }
     };
-    if let Some(item) = app.item_mut(&item_id) {
-        item.attachments.push(meta.clone());
+    if let Some(vault) = app.vault.as_mut() {
+        if let Some(item) = vault.item_mut(&item_id) {
+            item.attachments.push(meta.clone());
+            item.updated_at = chrono::Utc::now();
+        }
+        keyvault_core::bitwarden::sync::mark_dirty(vault, &item_id);
     }
     match app.save_vault() {
         Ok(()) => app.toast_ok(
@@ -541,8 +545,12 @@ fn delete_attachment(app: &mut KeyVaultApp, item_id: &str, attachment_id: &str) 
         return;
     };
     // 1) 先移除元数据（保留克隆以便保存失败时回滚）。
-    if let Some(item) = app.item_mut(item_id) {
-        item.attachments.retain(|a| a.id != attachment_id);
+    if let Some(vault) = app.vault.as_mut() {
+        if let Some(item) = vault.item_mut(item_id) {
+            item.attachments.retain(|a| a.id != attachment_id);
+            item.updated_at = chrono::Utc::now();
+        }
+        keyvault_core::bitwarden::sync::mark_dirty(vault, item_id);
     }
     if let Err(e) = app.save_vault() {
         // 回滚元数据，恢复删除前状态（密文未动）。

@@ -193,6 +193,9 @@ pub(crate) struct CipherRequest {
     /// 自定义字段（Wave 10；name / value 为 EncString）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fields: Option<Vec<super::dto_extra::FieldDto>>,
+    /// 安全笔记载荷（cipher type 2 必备 `{"type": 0}`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) secure_note: Option<super::dto_extra::SecureNoteDto>,
     /// 支付卡载荷（cipher type 3；Wave 10）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) card: Option<super::dto_extra::CardDto>,
@@ -498,7 +501,15 @@ impl BitwardenClient {
             CoreError::Other("未登录 Bitwarden 账户（缺少用户密钥）".into())
         })?;
 
-        Ok(decrypt_sync(&sync_response, user_key, &self.org_keys))
+        let mut decrypted = decrypt_sync(&sync_response, user_key, &self.org_keys);
+        if !sync_response.sends.is_empty() {
+            decrypted.sends = crate::sends::decrypt_send_values(
+                &sync_response.sends,
+                user_key,
+                self.private_key.as_ref(),
+            );
+        }
+        Ok(decrypted)
     }
 
     // `create_cipher` / `update_cipher`（含组织条目写回守卫与组织密钥分支）

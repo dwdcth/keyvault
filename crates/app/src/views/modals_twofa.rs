@@ -422,7 +422,7 @@ pub fn render(ui: &mut Ui<'_>) {
     let mut resend = false;
     let mut start_webauthn = false;
     ui.dialog("bw_2fa").title(tr("两步验证")).children(|ui| {
-        ui.scroll().w_fill().h(320.0).gap(10).children(|ui| {
+        ui.scroll().w_fill().h(320.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
         if available.len() > 1 {
             ui.segmented(&mut active_provider).children(|group| {
                 for &p in &available {

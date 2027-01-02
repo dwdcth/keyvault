@@ -16,7 +16,6 @@
 //! - **Sends（P1-21）**：见 `send_extra.rs`（hideEmail / PUT 编辑 /
 //!   removePassword / 文件 v2 + multipart）。
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64_URL, Engine as _};
 use serde::Deserialize;
 
 use crate::error::CoreError;
@@ -24,7 +23,7 @@ use crate::model::{
     CardData, CustomField, FieldKind, IdentityData, ItemKind, PasswordHistoryEntry, SecretString,
     SshKeyData, VaultItem,
 };
-use crate::passkeys::{PasskeyAlg, PasskeyCredential};
+use crate::passkeys::PasskeyCredential;
 use crate::totp::to_otpauth_url;
 
 use super::client::{
@@ -32,10 +31,11 @@ use super::client::{
     ensure_success, io_err,
 };
 use super::dto_extra::{
-    CardDto, FieldDto, IdentityDto, PasswordHistoryDto, SshKeyDto, FIELD_TYPE_BOOLEAN,
-    FIELD_TYPE_HIDDEN, FIELD_TYPE_LINKED, FIELD_TYPE_TEXT,
+    CardDto, FieldDto, IdentityDto, PasswordHistoryDto, SecureNoteDto, SshKeyDto,
+    FIELD_TYPE_BOOLEAN, FIELD_TYPE_HIDDEN, FIELD_TYPE_LINKED, FIELD_TYPE_TEXT,
 };
 use super::enc::{MasterKey, UserKey};
+use super::fido2_encode::encode_fido2_credentials;
 use super::models::{
     CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE,
     CIPHER_TYPE_SSH_KEY, Fido2CredentialDto, PreloginResponse,
@@ -61,31 +61,60 @@ pub(crate) fn cipher_request_payload(
     passkeys: &[PasskeyCredential],
     fido2_passthrough: Option<&[Fido2CredentialDto]>,
 ) -> Result<(CipherRequest, usize), CoreError> {
-    let (cipher_type, card, identity, ssh_key) = match &item.kind {
-        ItemKind::Login(_) => (CIPHER_TYPE_LOGIN, None, None, None),
-        ItemKind::Note => (CIPHER_TYPE_NOTE, None, None, None),
-        ItemKind::Card(data) => {
-            (CIPHER_TYPE_CARD, Some(encode_card(key, data)?), None, None)
-        }
-        ItemKind::Identity(data) => {
-            (CIPHER_TYPE_IDENTITY, None, Some(encode_identity(key, data)?), None)
-        }
-        ItemKind::SshKey(data) => {
-            (CIPHER_TYPE_SSH_KEY, None, None, Some(encode_ssh_key(key, data)?))
-        }
+    let (cipher_type, secure_note, card, identity, ssh_key, encoded_fields) = match &item.kind {
+        ItemKind::Login(_) => (CIPHER_TYPE_LOGIN, None, None, None, None, None),
+        ItemKind::Note => (
+            CIPHER_TYPE_NOTE,
+            Some(SecureNoteDto { note_type: 0 }),
+            None,
+            None,
+            None,
+            None,
+        ),
+        ItemKind::Card(data) => (
+            CIPHER_TYPE_CARD,
+            None,
+            Some(encode_card(key, data)?),
+            None,
+            None,
+            None,
+        ),
+        ItemKind::Identity(data) => (
+            CIPHER_TYPE_IDENTITY,
+            None,
+            None,
+            Some(encode_identity(key, data)?),
+            None,
+            None,
+        ),
+        ItemKind::SshKey(data) => (
+            CIPHER_TYPE_SSH_KEY,
+            None,
+            None,
+            None,
+            Some(encode_ssh_key(key, data)?),
+            None,
+        ),
         ItemKind::Env(_)
         | ItemKind::BankAccount(_)
         | ItemKind::DriversLicense(_)
         | ItemKind::Passport(_)
         | ItemKind::GpgKey(_) => {
-            return Err(CoreError::Other(
-                "该条目类型不支持 Bitwarden 云端同步（未建模远端载荷）".into(),
-            ));
+            let packed = super::sync_local_kinds::encode_local_kind_fields(&item.kind, &item.fields);
+            (
+                CIPHER_TYPE_NOTE,
+                Some(SecureNoteDto { note_type: 0 }),
+                None,
+                None,
+                None,
+                packed,
+            )
         }
     };
     let name = key.encrypt_str(&item.name)?.to_ciphertext();
     let notes = optional_encrypt_str(key, &item.notes)?;
-    let fields = encode_fields(key, &item.fields)?;
+    let source_fields = encoded_fields.as_deref().unwrap_or(&item.fields);
+    let fields = encode_fields(key, source_fields)?;
     let password_history = encode_password_history(key, &item.password_history)?;
     let (login, skipped_passkeys) = if cipher_type == CIPHER_TYPE_LOGIN {
         Some(login_request(key, item, passkeys, fido2_passthrough)?)
@@ -106,7 +135,8 @@ pub(crate) fn cipher_request_payload(
             // 组织归属由调用方按组织分支填充（个人路径保持 None）。
             organization_id: None,
             collection_ids: None,
-            fields: (!item.fields.is_empty()).then_some(fields),
+            fields: (!source_fields.is_empty()).then_some(fields),
+            secure_note,
             card,
             identity,
             ssh_key,
@@ -299,82 +329,7 @@ fn encode_password_history(
         .collect()
 }
 
-// ===== Passkey 反向编码（P1-22） =====
-
-/// 本地 Passkey → Bitwarden `login.fido2Credentials` 反向编码。
-///
-/// 仅 **ES256**（ECDSA + P-256）完整双向；EdDsa 等其他算法或私钥不可解析的
-/// 凭据**跳过**（P1-22 守卫：宁缺勿错，防止半编码载荷覆盖远端）。
-/// 返回 `(编码结果, 跳过数)`——空列表 → `(None, 0)`；跳过数由调用方提示。
-pub fn encode_fido2_credentials(
-    key: &UserKey,
-    credentials: &[PasskeyCredential],
-) -> Result<(Option<Vec<Fido2CredentialDto>>, usize), CoreError> {
-    use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
-    if credentials.is_empty() {
-        return Ok((None, 0));
-    }
-    let mut encoded = Vec::with_capacity(credentials.len());
-    let mut skipped = 0_usize;
-    for cred in credentials {
-        if cred.alg != PasskeyAlg::Es256 {
-            skipped += 1;
-            continue;
-        }
-        let signing_key = match p256::ecdsa::SigningKey::from_pkcs8_pem(cred.private_key.as_str())
-            .ok()
-            .or_else(|| {
-                // 兼容 SEC1 PEM 形态（`-----BEGIN EC PRIVATE KEY-----`）。
-                p256::SecretKey::from_sec1_pem(cred.private_key.as_str())
-                    .ok()
-                    .map(p256::ecdsa::SigningKey::from)
-            }) {
-            Some(signing_key) => signing_key,
-            None => {
-                skipped += 1;
-                continue;
-            }
-        };
-        let der = match signing_key.to_pkcs8_der() {
-            Ok(der) => der,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        let credential_id = if cred.raw_id.is_empty() {
-            cred.id.clone()
-        } else {
-            // Wave 10.1 P1-7：保留本地 `id` 的原样字符串形态（解密侧对
-            // 非 `b64.` 前缀的值按 UUID / 原文字节兜底），保证往返幂等——
-            // 重编成 `b64.` 前缀会让下次 sync 视作新凭据（重复 / 墓碑）。
-            // 仅当本地 id 为空（不应发生）才回退 raw_id 编码。
-            if cred.id.is_empty() {
-                format!("b64.{}", B64_URL.encode(&cred.raw_id))
-            } else {
-                cred.id.clone()
-            }
-        };
-        encoded.push(Fido2CredentialDto {
-            credential_id: Some(key.encrypt_str(&credential_id)?.to_ciphertext()),
-            key_type: Some(key.encrypt_str("public-key")?.to_ciphertext()),
-            key_algorithm: Some(key.encrypt_str("ECDSA")?.to_ciphertext()),
-            key_curve: Some(key.encrypt_str("P-256")?.to_ciphertext()),
-            key_value: Some(key.encrypt_str(&B64_URL.encode(der.as_bytes()))?.to_ciphertext()),
-            rp_id: Some(key.encrypt_str(&cred.rp_id)?.to_ciphertext()),
-            rp_name: None,
-            user_handle: (!cred.user_id.is_empty())
-                .then(|| key.encrypt_str(&B64_URL.encode(&cred.user_id)))
-                .transpose()?
-                .map(|enc| enc.to_ciphertext()),
-            user_name: optional_encrypt_str(key, &cred.user_name)?,
-            user_display_name: optional_encrypt_str(key, &cred.user_display_name)?,
-            counter: Some(key.encrypt_str(&cred.sign_count.to_string())?.to_ciphertext()),
-            creation_date: Some(cred.created_at),
-        });
-    }
-    Ok(((!encoded.is_empty()).then_some(encoded), skipped))
-}
+// Passkey 反向编码实现已移至 `fido2_encode.rs`（ES256 + Ed25519；控行数红线）。
 
 // ===== cipher 写回方法（impl 块跨模块拆分；个人 / 组织双路径） =====
 

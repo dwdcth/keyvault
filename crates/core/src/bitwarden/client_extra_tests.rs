@@ -606,7 +606,7 @@ fn cipher_payload_roundtrip_card_identity_ssh_key() {
     assert_eq!(decoded.public_key, "ssh-ed25519 AAAAC3 test");
     assert_eq!(decoded.fingerprint, "SHA256:xyz");
 
-    // 未建模类型守卫：Env / 新本地类型拒绝（防推空载荷覆盖远端）。
+    // 本地专属 5 类类型：编码为 SecureNote (type 2) + secureNote + kv:type 字段。
     for kind in [
         ItemKind::Env(crate::model::EnvData::default()),
         ItemKind::BankAccount(crate::model::BankAccountData::default()),
@@ -614,10 +614,11 @@ fn cipher_payload_roundtrip_card_identity_ssh_key() {
         ItemKind::Passport(crate::model::PassportData::default()),
         ItemKind::GpgKey(crate::model::GpgKeyData::default()),
     ] {
-        let mut bad = base_item("守卫条目");
-        bad.kind = kind;
-        let err = cipher_request_payload(&key, &bad, &[], None).unwrap_err();
-        assert!(matches!(err, CoreError::Other(_)), "实际: {err:?}");
+        let mut item = base_item("本地扩展条目");
+        item.kind = kind;
+        let (p, _) = cipher_request_payload(&key, &item, &[], None).expect("应编码为 SecureNote");
+        assert_eq!(p.cipher_type, 2);
+        assert!(p.secure_note.is_some());
     }
 }
 
@@ -715,26 +716,13 @@ fn folder_crud_restore_and_purge_roundtrip() {
 
 #[test]
 fn fido2_credentials_roundtrip_es256_and_eddsa_skipped() {
-    let es = crate::passkeys::generate(
-        PasskeyAlg::Es256,
-        "github.com",
-        "alice",
-        "Alice W",
-        b"user-handle-9".to_vec(),
-    )
-    .expect("生成 ES256 凭据失败");
-    let ed = crate::passkeys::generate(
-        PasskeyAlg::EdDsa,
-        "ed.example.com",
-        "bob",
-        "Bob",
-        b"bob-handle".to_vec(),
-    )
-    .expect("生成 EdDSA 凭据失败");
+    let es = crate::passkeys::generate(PasskeyAlg::Es256, "github.com", "alice", "Alice W", b"user-handle-9".to_vec()).expect("生成 ES256 凭据失败");
+    let ed = crate::passkeys::generate(PasskeyAlg::EdDsa, "ed.example.com", "bob", "Bob", b"bob-handle".to_vec()).expect("生成 EdDSA 凭据失败");
     let key = test_key();
     let (encoded, skipped) = encode_fido2_credentials(&key, &[es.clone(), ed]).expect("编码失败");
-    assert_eq!(skipped, 1, "EdDSA 应跳过");
-    let dtos = encoded.expect("ES256 应编码");
+    assert_eq!(skipped, 0, "ES256 与 EdDSA 均应编码");
+    let dtos = encoded.expect("ES256 与 EdDSA 应编码");
+    assert_eq!(dtos.len(), 2);
 
     // 反向：编码产物进 sync 响应 → decrypt_sync 还原回 PasskeyCredential。
     let enc = |plain: &str| key.encrypt_str(plain).expect("加密失败").to_ciphertext();

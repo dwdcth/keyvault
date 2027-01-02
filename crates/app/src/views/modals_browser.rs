@@ -148,7 +148,7 @@ pub fn render_passkey(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             key_row(ui, tr("来源 (Origin)"), &origin);
 
             if candidates.len() > 4 {
-                ui.scroll().w_fill().h(180.0).gap(6).children(|ui| {
+                ui.scroll().w_fill().h(180.0).scrollbar_gutter().pr(10).gap(6).children(|ui| {
                     render_candidates(ui, &candidates, selected, &mut picked);
                 });
             } else {

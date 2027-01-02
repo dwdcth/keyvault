@@ -157,7 +157,7 @@ fn render_sidebar(ui: &mut Ui<'_>, rows: &[SidebarRow], selected_idx: usize) -> 
     ui.container(panel).children(|ui| {
         let list_hdr = if is_en() { format!("Pending ({})", rows.len()) } else { format!("待处理列表（{}）", rows.len()) };
         ui.text(list_hdr).text_sm().font_semibold().muted();
-        ui.scroll().w_fill().h_fill().gap(6).children(|ui| {
+        ui.scroll().w_fill().h_fill().scrollbar_gutter().pr(8).gap(6).children(|ui| {
             for entry in rows {
                 let sel = entry.idx == selected_idx;
                 let row_key = format!("{}-{}", entry.local_id, entry.idx);
@@ -213,7 +213,7 @@ fn render_diff_panel(
             ui.text(tr("远端版本")).text_sm().font_semibold().w_fill().truncate();
             ui.container(Style::row().w(STATUS_W).items_center()).children(|_| {});
         });
-        ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
+        ui.scroll().w_fill().h_fill().scrollbar_gutter().pr(10).gap(8).children(|ui| {
             for row in rows { ui.key(row.label, |ui| diff_row(ui, row)); }
         });
         divider_h(ui, border);
@@ -268,7 +268,7 @@ fn diff_row(ui: &mut Ui<'_>, row: &DiffRowData) {
 
 fn diff_cell(ui: &mut Ui<'_>, value: &str, mono: bool, scrollable: bool, bg: cpui::Color, r: f32) {
     ui.container(Style::column().w_fill().min_w(0.0).p(6).bg(bg).rounded(r)).children(|ui| {
-        if scrollable { ui.scroll().w_fill().h(72).children(|ui| draw_value(ui, value, mono, false)); }
+        if scrollable { ui.scroll().w_fill().h(72).scrollbar_gutter().pr(8).children(|ui| draw_value(ui, value, mono, false)); }
         else { draw_value(ui, value, mono, true); }
     });
 }

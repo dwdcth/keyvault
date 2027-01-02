@@ -188,13 +188,15 @@ fn cipher_request_payload_non_login_kinds() {
     assert_eq!(payload.cipher_type, CIPHER_TYPE_SSH_KEY);
     assert!(payload.login.is_none());
     assert!(payload.ssh_key.is_some());
-    // 环境变量 / 新本地类型：不支持（未建模远端载荷）。
+    // 环境变量 / 新本地类型：编码为 SecureNote (type 2) + kv:type 字段。
     item.kind = crate::model::ItemKind::Env(crate::model::EnvData::default());
-    let err = cipher_request_payload(&key, &item, &[], None).unwrap_err();
-    assert!(matches!(err, CoreError::Other(_)), "实际: {err:?}");
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("Env 应编码为 SecureNote");
+    assert_eq!(payload.cipher_type, CIPHER_TYPE_NOTE);
+    assert!(payload.secure_note.is_some());
     item.kind = crate::model::ItemKind::GpgKey(crate::model::GpgKeyData::default());
-    let err = cipher_request_payload(&key, &item, &[], None).unwrap_err();
-    assert!(matches!(err, CoreError::Other(_)), "实际: {err:?}");
+    let (payload, _skipped) = cipher_request_payload(&key, &item, &[], None).expect("GpgKey 应编码为 SecureNote");
+    assert_eq!(payload.cipher_type, CIPHER_TYPE_NOTE);
+    assert!(payload.secure_note.is_some());
 }
 
 #[test]

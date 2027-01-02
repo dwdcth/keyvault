@@ -91,6 +91,7 @@ impl KeyVaultApp {
         let master_arr = *data.master_key.as_array();
         self.cached_master_key = Some(data.master_key);
         self.vault_file = Some(data.vault_file);
+        self.cloud_sends = data.vault.sync_state.cached_cloud_sends.clone();
         self.vault = Some(data.vault);
         self.vault_rev += 1;
         self.master_password = Some(data.master_password);

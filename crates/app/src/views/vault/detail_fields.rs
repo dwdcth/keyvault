@@ -107,19 +107,11 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             comment,
             certificate,
         } => {
-            // 公钥（截断展示 + 复制）。
-            ui.row().w_fill().gap(10).items_center().children(|ui| {
+            // 公钥（完整自动换行展示 + 复制）。
+            ui.row().w_fill().gap(10).items_start().children(|ui| {
                 ui.text(tr("公钥")).text_sm().muted().w(LABEL_W);
-                ui.text(public_key).text_sm().mono().w_fill().line_clamp(2);
-                if ui
-                    .button("")
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .icon(IconName::Copy)
-                    .tooltip(tr("复制公钥"))
-                    .clicked()
-                {
+                ui.text(public_key).text_sm().mono().w_fill().selectable();
+                if ui.button("").ghost().small().icon_only().icon(IconName::Copy).tooltip(tr("复制公钥")).clicked() {
                     app.copy_secret(public_key, tr("SSH 公钥"));
                 }
             });
@@ -127,15 +119,12 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             if !comment.is_empty() {
                 labeled_copy_row(app, ui, d, tr("注释"), comment, tr("密钥注释"));
             }
-            // 私钥（Wave 8：已显露时改可滚动等宽区——多行 PEM 不再被单行
-            // 截断挤压；遮蔽 / 复制 / 显隐切换语义与其他机密行一致）。
-            // P0-4：reprompt 条目按行内显隐态判定（不随全局开关泄露）。
             secret_row(app, ui, d, "私钥", "SSH 私钥", private_key);
             if row_visible(app, d, "私钥") {
                 mono_scroll_box(ui, private_key);
             }
             if !certificate.is_empty() {
-                labeled_copy_row(app, ui, d, tr("证书"), certificate, tr("SSH 证书"));
+                pem_block_row(app, ui, tr("证书"), tr("SSH 证书"), certificate);
             }
         }
         KindView::BankAccount(rows)
@@ -149,7 +138,9 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             for r in rows {
                 render_kind_row(app, ui, d, r);
             }
-            labeled_copy_row(app, ui, d, tr("公钥 Armor"), public_pem, tr("GPG 公钥"));
+            if !public_pem.is_empty() {
+                pem_block_row(app, ui, tr("公钥 Armor"), tr("GPG 公钥"), public_pem);
+            }
             secret_row(app, ui, d, "私钥 Armor", "GPG 私钥", private_pem);
             if row_visible(app, d, "私钥 Armor") {
                 mono_scroll_box(ui, private_pem);
@@ -239,21 +230,49 @@ pub(super) fn tags_row(
     });
 }
 
-/// 备注行（最多 3 行）。
-pub(super) fn notes_row(ui: &mut Ui<'_>, d: &DetailView) {
+/// 备注行：短文本自动换行完整显示；长文本 / 多行 / 笔记类型进入可滚动阅读区（附复制按钮）。
+pub(super) fn notes_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView) {
     if d.notes.is_empty() {
         return;
     }
-    ui.row().w_fill().gap(10).items_start().children(|ui| {
+    let use_scroll = d.tag == ItemKindTag::Note || d.notes.contains('\n') || d.notes.chars().count() > 80;
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text(tr("备注")).text_sm().muted().w(LABEL_W);
-        ui.text(&d.notes).text_sm().muted().line_clamp(3).w_fill();
+        if use_scroll {
+            ui.spacer();
+        } else {
+            ui.text(&d.notes).text_sm().muted().w_fill().selectable();
+        }
+        if ui.button("").ghost().small().icon_only().icon(IconName::Copy).tooltip(tr("复制备注")).clicked() {
+            app.copy_secret(&d.notes, tr("备注"));
+        }
     });
+    if use_scroll {
+        let t = ui.theme();
+        let h = (d.notes.lines().count().max(d.notes.chars().count() / 48 + 1) as f32 * 20.0).clamp(72.0, 260.0);
+        let style = Style::column().w_fill().p(10).bg(t.muted).border(1, t.border).rounded(t.radius_sm);
+        ui.container(style).children(|ui| {
+            ui.scroll().w_fill().h(h).scrollbar_gutter().pr(8).children(|ui| {
+                ui.text(&d.notes).text_sm().w_fill().selectable();
+            });
+        });
+    }
 }
 
-/// 「label + 值 + 复制」只读行（值含 `{` 时先展开安全占位符）。
-///
-/// P0-4：reprompt 条目上含安全占位符（`{PASSWORD}` / `{TOTP}` 等）的值，
-/// 复制前先过门控——展开动作本身就会把明文带出；纯文本值不拦。
+/// 标题行（含复制按钮）+ 可滚动等宽块（SSH 证书 / GPG 公钥 Armor 用）。
+fn pem_block_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, label: &str, copy_label: &str, text: &str) {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.text(label).text_sm().muted().w(LABEL_W);
+        ui.spacer();
+        if ui.button("").ghost().small().icon_only().icon(IconName::Copy)
+            .tooltip(if is_en() { format!("Copy {copy_label}") } else { format!("复制{copy_label}") }).clicked() {
+            app.copy_secret(text, copy_label);
+        }
+    });
+    mono_scroll_box(ui, text);
+}
+
+/// 「label + 值 + 复制」只读行（长文本/多行自动换行，超过 3 行进滚动区）。
 pub(super) fn labeled_copy_row(
     app: &mut KeyVaultApp,
     ui: &mut Ui<'_>,
@@ -263,55 +282,45 @@ pub(super) fn labeled_copy_row(
     copy_label: &str,
 ) {
     let gate_placeholder = d.reprompt && value.contains('{');
+    let is_multiline = value.lines().count() > 3;
+    let is_long = value.contains('\n') || value.chars().count() > 56;
     let mut want_copy = false;
     let tip = if is_en() { format!("Click to copy {copy_label}") } else { format!("点击复制{copy_label}") };
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
+    ui.row().w_fill().gap(10).items_start().children(|ui| {
         ui.text(label).text_sm().muted().w(LABEL_W);
-        let (_, resp) = ui
-            .container(Style::row().w_fill().px(4).py(1).rounded(4))
-            .children_with_response(|ui| {
-                ui.text(value).text_sm().mono().truncate().w_fill();
+        if is_multiline {
+            ui.spacer();
+        } else {
+            let (_, resp) = ui.container(Style::row().w_fill().px(4).py(1).rounded(4)).children_with_response(|ui| {
+                if is_long {
+                    ui.text(value).text_sm().mono().w_fill();
+                } else {
+                    ui.text(value).text_sm().mono().truncate().w_fill();
+                }
             });
-        ui.tooltip(&resp, &tip);
-        if resp.clicked() {
-            want_copy = true;
+            ui.tooltip(&resp, &tip);
+            if resp.clicked() { want_copy = true; }
         }
-        if ui
-            .button("")
-            .ghost()
-            .small()
-            .icon_only()
-            .icon(IconName::Copy)
-            .tooltip(if is_en() { format!("Copy {copy_label}") } else { format!("复制{copy_label}") })
-            .clicked()
-        {
+        if ui.button("").ghost().small().icon_only().icon(IconName::Copy)
+            .tooltip(if is_en() { format!("Copy {copy_label}") } else { format!("复制{copy_label}") }).clicked() {
             want_copy = true;
         }
     });
+    if is_multiline {
+        mono_scroll_box(ui, value);
+    }
     if want_copy
         && (!gate_placeholder
-            || guard(
-                ui,
-                app,
-                &d.id,
-                true,
-                PendingSecret::CopyField {
-                    label: copy_label.to_owned(),
-                    value: value.to_owned(),
-                },
-            ))
+            || guard(ui, app, &d.id, true, PendingSecret::CopyField {
+                label: copy_label.to_owned(),
+                value: value.to_owned(),
+            }))
     {
         copy_expanding(app, value, copy_label, &d.id);
     }
 }
 
-/// 「label + 遮蔽值 + 显隐切换 + 复制」机密行（值含 `{` 时复制先展开安全
-/// 占位符）。
-///
-/// P0-4：显隐与复制均过 reprompt 门控；**reprompt 条目绝不翻转全局
-/// `vault_reveal_pw`**（改用 `(条目, 行标签)` 行内显隐，防止借道其他机密
-/// 行的眼睛按钮连带露出密码行 / 历史行明文）；复制延迟动作携带本行值
-///（`CopyField`），验证通过后由 `modals_reprompt::execute` 按值重放。
+/// 「label + 遮蔽值 + 显隐切换 + 复制」机密行（显露且长文本时自动换行）。
 pub(super) fn secret_row(
     app: &mut KeyVaultApp,
     ui: &mut Ui<'_>,
@@ -321,30 +330,20 @@ pub(super) fn secret_row(
     value: &str,
 ) {
     let revealed = row_visible(app, d, label);
-    let shown: String = if revealed {
-        value.to_owned()
-    } else {
-        mask_secret(value)
-    };
-    let eye = if revealed {
-        IconName::EyeOff
-    } else {
-        IconName::Eye
-    };
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
+    let shown: String = if revealed { value.to_owned() } else { mask_secret(value) };
+    let is_long_revealed = revealed && (value.contains('\n') || value.chars().count() > 56);
+    let eye = if revealed { IconName::EyeOff } else { IconName::Eye };
+    ui.row().w_fill().gap(10).items_start().children(|ui| {
         ui.text(tr_dyn(label).as_ref()).text_sm().muted().w(LABEL_W);
-        ui.text(&shown).text_sm().mono().truncate().w_fill();
-        if ui
-            .button("")
-            .ghost()
-            .small()
-            .icon_only()
-            .icon(eye)
-            .tooltip(if revealed { tr("隐藏明文") } else { tr("显示明文") })
-            .clicked()
+        if is_long_revealed {
+            ui.text(&shown).text_sm().mono().w_fill();
+        } else {
+            ui.text(&shown).text_sm().mono().truncate().w_fill();
+        }
+        if ui.button("").ghost().small().icon_only().icon(eye)
+            .tooltip(if revealed { tr("隐藏明文") } else { tr("显示明文") }).clicked()
         {
             if d.reprompt {
-                // 行内显隐：过门控后（含验证通过的动作重放）切换本行。
                 if guard(ui, app, &d.id, true, PendingSecret::RevealRow(label.to_owned())) {
                     crate::views::modals_reprompt::toggle_row_reveal(&d.id, label);
                     if crate::views::modals_reprompt::row_revealed(&d.id, label) {
@@ -355,24 +354,12 @@ pub(super) fn secret_row(
                 app.set_reveal_pw(!app.vault_reveal_pw);
             }
         }
-        if ui
-            .button("")
-            .ghost()
-            .small()
-            .icon_only()
-            .icon(IconName::Copy)
-            .tooltip(if is_en() { format!("Copy {}", tr_dyn(copy_label)) } else { format!("复制{copy_label}") })
-            .clicked()
-            && guard(
-                ui,
-                app,
-                &d.id,
-                d.reprompt,
-                PendingSecret::CopyField {
-                    label: copy_label.to_owned(),
-                    value: value.to_owned(),
-                },
-            )
+        if ui.button("").ghost().small().icon_only().icon(IconName::Copy)
+            .tooltip(if is_en() { format!("Copy {}", tr_dyn(copy_label)) } else { format!("复制{copy_label}") }).clicked()
+            && guard(ui, app, &d.id, d.reprompt, PendingSecret::CopyField {
+                label: copy_label.to_owned(),
+                value: value.to_owned(),
+            })
         {
             copy_expanding(app, value, copy_label, &d.id);
         }
@@ -445,7 +432,7 @@ fn mono_scroll_box(ui: &mut Ui<'_>, text: &str) {
         .border(1, t.border)
         .rounded(t.radius_sm);
     ui.container(style).children(|ui| {
-        ui.scroll().w_fill().h(h).children(|ui| {
+        ui.scroll().w_fill().h(h).scrollbar_gutter().pr(8).children(|ui| {
             ui.text(text).text_sm().mono().w_fill().selectable();
         });
     });

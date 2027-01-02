@@ -114,7 +114,7 @@ pub(super) fn render_preview(ui: &mut Ui<'_>, t: &Theme, content: &PreviewConten
         .rounded(t.radius_sm);
     ui.container(box_style).children(|ui| match content {
         PreviewContent::Text(text) => {
-            ui.scroll().w_fill().h(PREVIEW_BOX_H).children(|ui| {
+            ui.scroll().w_fill().h(PREVIEW_BOX_H).scrollbar_gutter().pr(8).children(|ui| {
                 ui.text(text).text_sm().mono().w_fill().selectable();
             });
         }
@@ -153,7 +153,7 @@ pub(super) fn render_preview(ui: &mut Ui<'_>, t: &Theme, content: &PreviewConten
             if entries.is_empty() {
                 ui.text(tr("（空归档）")).text_sm().muted();
             } else {
-                ui.scroll().w_fill().h(PREVIEW_BOX_H).children(|ui| {
+                ui.scroll().w_fill().h(PREVIEW_BOX_H).scrollbar_gutter().pr(8).children(|ui| {
                     for (idx, e) in entries.iter().enumerate() {
                         ui.key(("zip_entry", idx), |ui| {
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -210,7 +210,7 @@ pub(super) fn render_preview(ui: &mut Ui<'_>, t: &Theme, content: &PreviewConten
                 format!("十六进制预览 · 共 {}", fmt_bytes(*total_bytes as u64))
             };
             ui.text(caption).text_sm().muted();
-            ui.scroll().w_fill().h(PREVIEW_BOX_H).children(|ui| {
+            ui.scroll().w_fill().h(PREVIEW_BOX_H).scrollbar_gutter().pr(8).children(|ui| {
                 ui.text(dump).text_sm().mono().w_fill().selectable();
             });
         }

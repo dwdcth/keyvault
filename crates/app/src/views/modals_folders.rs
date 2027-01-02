@@ -64,13 +64,20 @@ fn wake_ui() {
     }
 }
 
-/// 远端 CRUD 卸载到 UiBus 后台线程（401 自动续期重试一次；无会话则静默跳过）。
+/// 远端 CRUD 卸载到 UiBus 后台线程（仅 `Bidirectional` 模式；401 自动续期重试）。
 fn spawn_remote_op(app: &KeyVaultApp, op: RemoteOp, local_id: &str, name: &str) {
-    let (Some(bus), Some(mut client)) = (app.bus.clone(), app.bw_session.clone()) else {
+    let (Some(bus), Some(mut client), Some(acc_id)) =
+        (app.bus.clone(), app.bw_session.clone(), app.bw_session_account.clone())
+    else {
         return;
     };
-    let (local_id, name, epoch, account_id) =
-        (local_id.to_owned(), name.to_owned(), app.lock_epoch, app.bw_session_account.clone());
+    let is_bidir = app.vault.as_ref().is_some_and(|v| {
+        v.sync_mode(&acc_id) == keyvault_core::model::SyncMode::Bidirectional
+    });
+    if !is_bidir {
+        return;
+    }
+    let (local_id, name, epoch) = (local_id.to_owned(), name.to_owned(), app.lock_epoch);
     let initial_refresh = client.refresh_token().map(str::to_owned);
     bus.spawn(move |_bus| {
         let done = match op {
@@ -87,12 +94,20 @@ fn spawn_remote_op(app: &KeyVaultApp, op: RemoteOp, local_id: &str, name: &str) 
                 Err(e) => RemoteDone { op, local_id, remote_id: None, error: Some(e.to_string()) },
             },
         };
-        if let Some(acc) = account_id && client.refresh_token() != initial_refresh.as_deref() {
-            crate::views::accounts_sync::record_rotated_session(epoch, acc, client);
+        if client.refresh_token() != initial_refresh.as_deref() {
+            crate::views::accounts_sync::record_rotated_session(epoch, acc_id, client);
         }
         REMOTE_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
         wake_ui();
     });
+}
+
+fn remote_folder_path(app: &KeyVaultApp, id: &str, fallback: &str) -> String {
+    app.vault
+        .as_ref()
+        .map(|v| keyvault_core::bitwarden::sync_extra::full_folder_path(&v.folders, id))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 /// 消费远端回报（render 每帧调用）：错误 Toast；Create 的远端 UUID 回写
@@ -220,7 +235,7 @@ fn tree_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
         ui.text(tr("尚无文件夹；在下方新建第一个。")).text_sm().muted();
         return;
     }
-    ui.scroll().w_fill().h(180.0).children(|ui| {
+    ui.scroll().w_fill().h(180.0).scrollbar_gutter().pr(10).children(|ui| {
         let mut pending_sel: Option<String> = None;
         for (depth, folder, count) in &rows {
             let id = folder.id.clone();
@@ -455,8 +470,9 @@ fn create_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     st.sel = id.clone();
     // P1-10：新建完即清空新建缓冲（与重命名缓冲拆分后各自独立收口）。
     st.name_buf.clear();
-    // 远端创建异步卸载；返回的远端 UUID 经 apply_remote_outcomes 回写。
-    spawn_remote_op(app, RemoteOp::Create, &id, &name);
+    // 远端创建异步卸载（携带父/子斜杠路径）；返回的远端 UUID 回写本地 id。
+    let full_path = remote_folder_path(app, &id, &name);
+    spawn_remote_op(app, RemoteOp::Create, &id, &full_path);
     let msg = if is_en() { format!("Created \"{name}\"") } else { format!("已新建「{name}」") };
     persist(app, &msg);
 }
@@ -481,7 +497,8 @@ fn rename_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
                 })
         });
     if renamed {
-        spawn_remote_op(app, RemoteOp::Rename, &sel, &name);
+        let full_path = remote_folder_path(app, &sel, &name);
+        spawn_remote_op(app, RemoteOp::Rename, &sel, &full_path);
         let msg = if is_en() { format!("Renamed to \"{name}\"") } else { format!("已重命名为「{name}」") };
         persist(app, &msg);
     }
@@ -499,6 +516,21 @@ fn reparent_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
         && let Some(f) = vault.folders.iter_mut().find(|f| f.id == sel)
     {
         f.parent_id = parent;
+    }
+    let affected: Vec<String> = app
+        .vault
+        .as_ref()
+        .map(|v| {
+            let mut ids = vec![sel.clone()];
+            ids.extend(descendants(v, &sel));
+            ids
+        })
+        .unwrap_or_default();
+    for fid in affected {
+        let path = remote_folder_path(app, &fid, "");
+        if !path.is_empty() {
+            spawn_remote_op(app, RemoteOp::Rename, &fid, &path);
+        }
     }
     persist(app, tr("已调整父级"));
 }
@@ -593,192 +625,5 @@ fn persist(app: &mut KeyVaultApp, ok_msg: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use keyvault_core::model::{ItemKind, LoginData, SecretString, VaultItem};
-
-    fn folder(id: &str, name: &str, parent: Option<&str>) -> Folder {
-        Folder {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            parent_id: parent.map(str::to_owned),
-        }
-    }
-
-    fn item(id: &str, fid: Option<&str>) -> VaultItem {
-        VaultItem {
-            id: id.to_owned(),
-            account_id: "a".to_owned(),
-            name: format!("条目{id}"),
-            username: String::new(),
-            password: SecretString::new("x"),
-            urls: vec![],
-            totp: None,
-            notes: String::new(),
-            tags: vec![],
-            fields: vec![],
-            attachments: vec![],
-            kind: ItemKind::Login(LoginData::default()),
-            folder_id: fid.map(str::to_owned),
-            favorite: false,
-            deleted: false,
-            deleted_at: None,
-            expires_at: None,
-            password_changed_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            reprompt: false,
-            archived_at: None,
-            password_history: Vec::new(),
-            uri_match_modes: Default::default(),
-            custom_icon: None,
-        }
-    }
-
-    fn vault() -> Vault {
-        Vault {
-            folders: vec![
-                folder("f1", "工作", None),
-                folder("f2", "客户", Some("f1")),
-                folder("f3", "私人", None),
-            ],
-            items: vec![item("i1", Some("f1")), item("i2", Some("f2")), item("i3", None)],
-            ..Vault::default()
-        }
-    }
-
-    #[test]
-    fn flatten_orders_by_depth() {
-        let rows = flatten(&vault());
-        let ids: Vec<&str> = rows.iter().map(|(_, f, _)| f.id.as_str()).collect();
-        assert_eq!(ids, ["f1", "f2", "f3"], "DFS 先根后子");
-        assert_eq!(rows[1].0, 1, "f2 深度为 1");
-        assert_eq!(rows[0].2, 1, "f1 直挂条目 1 项");
-    }
-
-    #[test]
-    fn cycle_detection() {
-        let v = vault();
-        assert!(would_cycle(&v, "f1", "f2"), "父级挂到自己的子文件夹 = 成环");
-        assert!(would_cycle(&v, "f1", "f1"), "自指 = 成环");
-        assert!(!would_cycle(&v, "f2", "f1"), "子挂回父 = 合法");
-        assert!(!would_cycle(&v, "f2", ""), "挂到根 = 合法");
-        assert!(!would_cycle(&v, "f1", "f3"), "平级 = 合法");
-        // 环状脏数据（f1→f2→f1）不 panic、判为环。
-        let mut dirty = vault();
-        dirty.folders[0].parent_id = Some("f2".to_owned());
-        assert!(would_cycle(&dirty, "f1", "f2"));
-    }
-
-    #[test]
-    fn descendants_exclude_self() {
-        let v = vault();
-        assert_eq!(descendants(&v, "f1"), ["f2".to_owned()]);
-        assert!(descendants(&v, "f3").is_empty());
-    }
-
-    /// 合并：条目迁移 + 标记脏位 + 子文件夹上挂 + 源删除。
-    #[test]
-    fn merge_moves_items_and_children() {
-        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
-        let mut v = vault();
-        v.sync_state.mappings.insert(
-            "i1".to_owned(),
-            keyvault_core::model::CipherMapping {
-                cipher_id: "c1".to_owned(),
-                revision_date: chrono::Utc::now(),
-                dirty: false,
-            },
-        );
-        app.vault = Some(v);
-        merge_folder_impl(&mut app, "f1", "f3");
-        let v = app.vault.as_ref().unwrap();
-        assert!(v.folders.iter().all(|f| f.id != "f1"), "源文件夹已删除");
-        let f2 = v.folders.iter().find(|f| f.id == "f2").unwrap();
-        assert_eq!(f2.parent_id.as_deref(), Some("f3"), "子文件夹挂到目标下");
-        assert_eq!(v.item("i1").unwrap().folder_id.as_deref(), Some("f3"));
-        assert_eq!(v.item("i2").unwrap().folder_id.as_deref(), Some("f2"));
-        assert!(v.sync_state.mappings.get("i1").is_some_and(|m| m.dirty), "迁移条目应打脏标记");
-    }
-
-    /// 删除：条目与子文件夹上移一层（无父 → 根）。
-    #[test]
-    fn delete_promotes_children() {
-        let mut v = vault();
-        let parent = v.folders.iter().find(|f| f.id == "f1").unwrap().parent_id.clone();
-        for item in &mut v.items {
-            if item.folder_id.as_deref() == Some("f1") {
-                item.folder_id = parent.clone();
-            }
-        }
-        for f in &mut v.folders {
-            if f.parent_id.as_deref() == Some("f1") {
-                f.parent_id = parent.clone();
-            }
-        }
-        v.folders.retain(|f| f.id != "f1");
-        assert!(v.item("i1").unwrap().folder_id.is_none(), "上移到根");
-        assert_eq!(
-            v.folders.iter().find(|f| f.id == "f2").unwrap().parent_id,
-            None
-        );
-    }
-
-    /// P1-10 回归：远端 UUID 回写三处同步改写（自身 id / 条目归属 / 子文件夹
-    /// parent_id），同 ID 与不存在 ID 均为无操作。
-    #[test]
-    fn remote_folder_id_remapped_everywhere() {
-        let mut v = vault();
-        assert!(apply_remote_folder_id(&mut v, "f1", "remote-uuid-1"));
-        assert!(
-            v.folders.iter().all(|f| f.id != "f1"),
-            "本地 id 已替换"
-        );
-        let f2 = v.folders.iter().find(|f| f.id == "f2").unwrap();
-        assert_eq!(f2.parent_id.as_deref(), Some("remote-uuid-1"), "子文件夹 parent 改写");
-        assert_eq!(
-            v.item("i1").unwrap().folder_id.as_deref(),
-            Some("remote-uuid-1"),
-            "条目归属改写"
-        );
-        // 无操作分支。
-        assert!(!apply_remote_folder_id(&mut v, "f3", "f3"), "同 ID 不改写");
-        assert!(!apply_remote_folder_id(&mut v, "missing", "x"), "不存在不改写");
-        assert!(!apply_remote_folder_id(&mut v, "f3", ""), "空远端 ID 拒绝");
-    }
-
-    /// P1-10 回归：回报队列消费——Create 成功回写 + 错误回报 Toast、队列清空。
-    #[test]
-    fn remote_outcomes_drained_and_applied() {
-        let mut app = crate::visual_tests::make_demo_app(crate::app::Tab::Vault, false);
-        app.vault = Some(vault());
-        app.vault_folder = Some("f1".to_owned());
-        // Create 成功（远端 UUID 与本地不同）。
-        REMOTE_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(RemoteDone {
-            op: RemoteOp::Create,
-            local_id: "f1".to_owned(),
-            remote_id: Some("remote-uuid-1".to_owned()),
-            error: None,
-        });
-        // Rename 失败。
-        REMOTE_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(RemoteDone {
-            op: RemoteOp::Rename,
-            local_id: "f3".to_owned(),
-            remote_id: None,
-            error: Some("network down".to_owned()),
-        });
-        let toasts0 = app.toasts.len();
-        apply_remote_outcomes(&mut app);
-        let v = app.vault.as_ref().unwrap();
-        assert!(v.folders.iter().all(|f| f.id != "f1"), "本地 id 已回写远端 UUID");
-        assert_eq!(app.vault_folder.as_deref(), Some("remote-uuid-1"), "当前筛选同步改写");
-        assert_eq!(app.toasts.len(), toasts0 + 1, "仅失败项产生 Toast");
-        assert!(
-            REMOTE_DONE.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
-            "队列已清空"
-        );
-        // 再跑一帧：空队列零副作用。
-        apply_remote_outcomes(&mut app);
-        assert_eq!(app.toasts.len(), toasts0 + 1);
-    }
-}
+#[path = "modals_folders_tests.rs"]
+mod tests;

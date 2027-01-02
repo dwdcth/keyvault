@@ -158,7 +158,7 @@ impl FieldDraft {
 
 // ===== 类型化表单（数据驱动渲染）=====
 
-/// 单行输入样式。
+/// 单行/多行输入样式。
 #[derive(Clone, Copy)]
 enum RowStyle {
     /// 普通单行。
@@ -167,7 +167,11 @@ enum RowStyle {
     Secret,
     /// 等宽单行（指纹 / 卡号类）。
     Mono,
-    /// 多行区（占位文本 + 高度）。
+    /// 普通自动换行多行区（占位文本, 初始行数, 最大行数）。
+    TextArea(&'static str, u32, u32),
+    /// 等宽自动换行多行区（占位文本, 初始行数, 最大行数）。
+    MonoArea(&'static str, u32, u32),
+    /// 等宽固定高度多行区（占位文本, 高度）。
     Area(&'static str, f32),
 }
 
@@ -186,6 +190,12 @@ fn secret<'a>(l: &'static str, v: &'a mut String) -> KindRow<'a> {
 }
 fn mono<'a>(l: &'static str, v: &'a mut String) -> KindRow<'a> {
     KindRow { label: l, value: v, style: RowStyle::Mono }
+}
+fn text_area<'a>(l: &'static str, v: &'a mut String, ph: &'static str, min_r: u32, max_r: u32) -> KindRow<'a> {
+    KindRow { label: l, value: v, style: RowStyle::TextArea(ph, min_r, max_r) }
+}
+fn mono_area<'a>(l: &'static str, v: &'a mut String, ph: &'static str, min_r: u32, max_r: u32) -> KindRow<'a> {
+    KindRow { label: l, value: v, style: RowStyle::MonoArea(ph, min_r, max_r) }
 }
 fn area<'a>(l: &'static str, v: &'a mut String, ph: &'static str, h: f32) -> KindRow<'a> {
     KindRow { label: l, value: v, style: RowStyle::Area(ph, h) }
@@ -268,12 +278,12 @@ pub fn render_kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mu
             rows.push(text("州 / 省", state));
             rows.push(text("邮编", postal_code));
             rows.push(text("国家", country));
-            rows.push(text("通讯地址", address));
+            rows.push(text_area("通讯地址", address, "完整通讯地址", 2, 5));
             rows.push(text("证件号", document));
         }
         KindDraft::Note => {}
         KindDraft::SshKey { public_key, private_key, key_type, fingerprint, comment } => {
-            rows.push(mono("公钥", public_key));
+            rows.push(mono_area("公钥", public_key, "ssh-ed25519 AAAA... comment", 3, 6));
             rows.push(area("私钥", private_key, "-----BEGIN OPENSSH PRIVATE KEY-----", 140.0));
             rows.push(mono("算法", key_type));
             rows.push(mono("指纹", fingerprint));
@@ -349,6 +359,12 @@ fn render_row(ui: &mut Ui<'_>, r: &mut KindRow<'_>, submitted: &mut bool) {
         }),
         RowStyle::Mono => super::modals::field(ui, label, |ui| {
             *submitted |= ui.text_input(r.value).mono().w_fill().response().submitted();
+        }),
+        RowStyle::TextArea(placeholder, min_r, max_r) => super::modals::label_row(ui, label, |ui| {
+            ui.textarea(r.value).placeholder(tr(placeholder)).multiline(min_r).max_rows(max_r).w_fill();
+        }),
+        RowStyle::MonoArea(placeholder, min_r, max_r) => super::modals::label_row(ui, label, |ui| {
+            ui.textarea(r.value).placeholder(tr(placeholder)).multiline(min_r).max_rows(max_r).w_fill().mono();
         }),
         RowStyle::Area(placeholder, h) => super::modals::label_row(ui, label, |ui| {
             ui.textarea(r.value).placeholder(tr(placeholder)).h(h).w_fill().mono();
@@ -430,7 +446,7 @@ pub fn render_password_row(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &m
         let badge_txt = if is_en() { format!("Strength: {label}") } else { format!("强度：{label}") };
         let len_txt = if is_en() { format!("{pw_len} chars") } else { format!("{pw_len} 字符") };
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.container(cpui::Style::row().w(96)).children(|_| {});
+            ui.container(cpui::Style::row().w(108)).children(|_| {});
             ui.badge(badge_txt).tone(tone);
             ui.text(len_txt).text_sm().muted();
         });
@@ -515,94 +531,63 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
         FieldKindSel::OPTS.iter().map(|&(k, l)| (k, tr(l))).collect();
     let kind_tag = app.edit_draft.kind_tag;
     let mut ops: Vec<FieldOp> = Vec::new();
+    let t = ui.theme();
+    let card_bg = t.muted;
+    let card_bd = t.border;
+    let card_r = t.radius_sm;
     for (idx, fd) in app.edit_draft.fields.iter_mut().enumerate() {
         if keyvault_core::autotype_meta::is_metadata_field(&fd.label) {
             continue;
         }
         ui.key(("field_row", idx), |ui| {
-            // 行 1：类型 + Linked 目标 + 名称 + 排序 / 删除。
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.select(&mut fd.kind, &kind_opts).w(84);
-                if fd.kind == FieldKindSel::Linked {
-                    ui.key("linked", |ui| {
-                        let opts = linked_opts(kind_tag, fd.linked);
-                        ui.select(&mut fd.linked, &opts).w(116);
-                    });
-                }
-                *submitted |= ui
-                    .text_input(&mut fd.label)
-                    .placeholder(tr("字段名"))
-                    .w_fill()
-                    .response()
-                    .submitted();
-                if ui
-                    .button("")
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .icon(IconName::ChevronUp)
-                    .tooltip(tr("上移"))
-                    .clicked()
-                {
-                    ops.push(FieldOp::Up(idx));
-                }
-                if ui
-                    .button("")
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .icon(IconName::ChevronDown)
-                    .tooltip(tr("下移"))
-                    .clicked()
-                {
-                    ops.push(FieldOp::Down(idx));
-                }
-                if ui
-                    .button("")
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .icon(IconName::Trash)
-                    .tooltip(tr("删除字段"))
-                    .clicked()
-                {
-                    ops.push(FieldOp::Remove(idx));
-                }
-            });
-            // 行 2：值（布尔走开关）。
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.container(cpui::Style::row().w(90)).children(|ui| {
-                    ui.text(tr("值")).text_sm().muted();
+            let box_style = cpui::Style::column().w_fill().p(8).gap(6).bg(card_bg).border(1, card_bd).rounded(card_r);
+            ui.container(box_style).children(|ui| {
+                // 行 1：类型 + Linked 目标 + 名称 + 排序 / 删除。
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.select(&mut fd.kind, &kind_opts).w(84);
+                    if fd.kind == FieldKindSel::Linked {
+                        ui.key("linked", |ui| {
+                            let opts = linked_opts(kind_tag, fd.linked);
+                            ui.select(&mut fd.linked, &opts).w(116);
+                        });
+                    }
+                    *submitted |= ui
+                        .text_input(&mut fd.label)
+                        .placeholder(tr("字段名"))
+                        .w_fill()
+                        .response()
+                        .submitted();
+                    if ui.button("").ghost().small().icon_only().icon(IconName::ChevronUp).tooltip(tr("上移")).clicked() {
+                        ops.push(FieldOp::Up(idx));
+                    }
+                    if ui.button("").ghost().small().icon_only().icon(IconName::ChevronDown).tooltip(tr("下移")).clicked() {
+                        ops.push(FieldOp::Down(idx));
+                    }
+                    if ui.button("").ghost().small().icon_only().icon(IconName::Trash).tooltip(tr("删除字段")).clicked() {
+                        ops.push(FieldOp::Remove(idx));
+                    }
                 });
-                match fd.kind {
-                    FieldKindSel::Boolean => {
-                        let bool_label = if fd.boolean { "true" } else { "false" };
-                        ui.switch(&mut fd.boolean, bool_label)
-                            .changed();
+                // 行 2：值（文本支持自动换行自适应增高，布尔走开关）。
+                ui.row().w_fill().gap(6).items_start().children(|ui| {
+                    ui.container(cpui::Style::row().w(90).pt(6)).children(|ui| {
+                        ui.text(tr("值")).text_sm().muted();
+                    });
+                    match fd.kind {
+                        FieldKindSel::Boolean => {
+                            let bool_label = if fd.boolean { "true" } else { "false" };
+                            ui.switch(&mut fd.boolean, bool_label).changed();
+                        }
+                        FieldKindSel::Linked => {
+                            ui.text(tr("值随链接目标自动填充")).text_sm().muted().w_fill();
+                        }
+                        FieldKindSel::Hidden => {
+                            *submitted |= ui.text_input(&mut fd.value).password().revealable().w_fill().response().submitted();
+                        }
+                        FieldKindSel::Text => {
+                            ui.textarea(&mut fd.value).multiline(1).max_rows(5).w_fill();
+                        }
                     }
-                    FieldKindSel::Linked => {
-                        ui.text(tr("值随链接目标自动填充"))
-                            .text_sm()
-                            .muted()
-                            .w_fill();
-                    }
-                    FieldKindSel::Hidden => {
-                        *submitted |= ui
-                            .text_input(&mut fd.value)
-                            .password()
-                            .revealable()
-                            .w_fill()
-                            .response()
-                            .submitted();
-                    }
-                    FieldKindSel::Text => {
-                        *submitted |= ui
-                            .text_input(&mut fd.value)
-                            .w_fill()
-                            .response()
-                            .submitted();
-                    }
-                }
+                });
             });
         });
     }
@@ -670,7 +655,7 @@ pub fn render_meta_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut 
     }
     // reprompt 开关。
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.container(cpui::Style::row().w(96)).children(|ui| {
+        ui.container(cpui::Style::row().w(108)).children(|ui| {
             ui.text(tr("主密码重验")).text_sm().muted();
         });
         ui.switch(&mut app.edit_draft.reprompt, tr("查看 / 复制密码与验证码前验证主密码"))

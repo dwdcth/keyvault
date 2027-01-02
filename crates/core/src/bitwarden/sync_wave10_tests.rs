@@ -66,17 +66,13 @@ fn apply_sync_soft_delete_vs_dirty_reports_conflict() {
     remote_item.deleted_at = Some(ts(1_900_000_000));
     let remote = DecryptedSync {
         profile_id: "prof-1".to_owned(),
-        folders: vec![],
         items: vec![remote_item.clone()],
         mappings: vec![CipherMapping {
             cipher_id: "cipher-softdel".to_owned(),
             revision_date: ts(1_900_000_000),
             dirty: false,
         }],
-        passkeys: Vec::new(),
-        equivalent_domains: Vec::new(),
-        domains_from_remote: false,
-        skipped_ciphers: 0,
+        ..Default::default()
     };
     let report = apply_sync(&mut vault, "local-acc", &remote);
     assert_eq!(report.conflicted, 1, "软删撞 dirty 应报冲突");
@@ -283,17 +279,13 @@ fn per_account_mappings_and_mark_dirty_support_multi_bidirectional_accounts() {
     let remote_item = plain_item("远端更新");
     let remote = DecryptedSync {
         profile_id: "p".to_owned(),
-        folders: vec![],
         items: vec![remote_item],
         mappings: vec![CipherMapping {
             cipher_id: "cipher-a".to_owned(),
             revision_date: ts(200),
             dirty: false,
         }],
-        passkeys: vec![],
-        equivalent_domains: vec![],
-        domains_from_remote: false,
-        skipped_ciphers: 0,
+        ..Default::default()
     };
     let report = apply_sync(&mut vault, "bw-1", &remote);
     assert_eq!(report.added, 0, "已有 account_mappings 不得重复新增");
@@ -324,7 +316,6 @@ fn apply_sync_backfills_missing_totp_on_same_revision_only_when_clean() {
     remote_gl.totp = Some(crate::totp::parse_otpauth("JBSWY3DPEHPK3PXP").unwrap());
     let remote = DecryptedSync {
         profile_id: "p".to_owned(),
-        folders: vec![],
         items: vec![remote_gh, remote_gl],
         mappings: vec![
             CipherMapping {
@@ -338,14 +329,230 @@ fn apply_sync_backfills_missing_totp_on_same_revision_only_when_clean() {
                 dirty: false,
             },
         ],
-        passkeys: vec![],
-        equivalent_domains: vec![],
-        domains_from_remote: false,
-        skipped_ciphers: 0,
+        ..Default::default()
     };
 
     let report = apply_sync(&mut vault, "local-acc", &remote);
     assert_eq!(report.updated, 1);
     assert!(vault.item("gh-1").unwrap().totp.is_some(), "非脏同版本条目应回填缺失 TOTP");
     assert!(vault.item("gl-1").unwrap().totp.is_none(), "脏条目不得被静默回填");
+}
+
+#[test]
+fn local_kinds_roundtrip_via_secure_note_and_keep_extra_fields() {
+    use crate::bitwarden::client_extra::cipher_request_payload;
+    use crate::model::*;
+
+    let key = test_key();
+    let cases = vec![
+        ItemKind::BankAccount(BankAccountData {
+            bank_name: "招商银行".into(),
+            account_type: "储蓄卡".into(),
+            account_number: SecretString::new("6225880123456789"),
+            routing_number: "CMBCCNBS".into(),
+            expiry: "12/30".into(),
+        }),
+        ItemKind::Env(EnvData {
+            variables: vec![EnvVar {
+                key: "API_KEY".into(),
+                value: SecretString::new("sk-test-123"),
+            }],
+        }),
+        ItemKind::DriversLicense(DriversLicenseData {
+            full_name: "张三".into(),
+            number: SecretString::new("310101199001011234"),
+            issuing_country: "CN".into(),
+            expiry_date: "2032-05-01".into(),
+        }),
+        ItemKind::Passport(PassportData {
+            full_name: "李四".into(),
+            number: SecretString::new("E12345678"),
+            issuing_country: "CN".into(),
+            nationality: "中国".into(),
+            expiry_date: "2035-08-15".into(),
+        }),
+        ItemKind::GpgKey(GpgKeyData {
+            public_pem: "PUB-ARMOR".into(),
+            private_pem: SecretString::new("PRIV-ARMOR"),
+            fingerprint: "ABCDEF0123456789".into(),
+            key_type: "EdDSA-25519".into(),
+        }),
+    ];
+
+    let mut ciphers = Vec::new();
+    for (idx, kind) in cases.iter().enumerate() {
+        let mut item = plain_item(&format!("case-{idx}"));
+        item.kind = kind.clone();
+        item.fields.push(CustomField {
+            label: "自定义备注".into(),
+            value: SecretString::new("keep-me"),
+            hidden: false,
+            kind: FieldKind::Text,
+        });
+        let (req, _) = cipher_request_payload(&key, &item, &[], None).expect("encode");
+        assert_eq!(req.cipher_type, 2);
+        assert_eq!(req.secure_note.as_ref().map(|s| s.note_type), Some(0));
+        ciphers.push(serde_json::json!({
+            "id": format!("c-{idx}"),
+            "type": 2,
+            "name": req.name,
+            "notes": req.notes,
+            "fields": req.fields,
+            "secureNote": { "type": 0 },
+        }));
+    }
+    // 普通笔记不受影响。
+    ciphers.push(serde_json::json!({
+        "id": "c-plain-note",
+        "type": 2,
+        "name": enc(&key, "普通笔记"),
+        "notes": enc(&key, "hello"),
+        "secureNote": { "type": 0 },
+    }));
+
+    let json = serde_json::json!({
+        "profile": { "id": "p", "email": "e@x.com" },
+        "folders": [],
+        "ciphers": ciphers,
+    })
+    .to_string();
+    let decrypted = decrypt_sync(&crate::bitwarden::models::parse_sync_response(&json).unwrap(), &key, &BTreeMap::new());
+    assert_eq!(decrypted.items.len(), 6);
+    for (idx, expected) in cases.iter().enumerate() {
+        assert_eq!(&decrypted.items[idx].kind, expected);
+        assert_eq!(decrypted.items[idx].fields.len(), 1);
+        assert_eq!(decrypted.items[idx].fields[0].label, "自定义备注");
+    }
+    assert!(matches!(decrypted.items[5].kind, ItemKind::Note));
+}
+
+#[test]
+fn ssh_without_private_key_and_local_subfield_preservation() {
+    let key = test_key();
+    let json = serde_json::json!({
+        "profile": { "id": "p", "email": "e@x.com" },
+        "folders": [],
+        "ciphers": [{
+            "id": "c-ssh",
+            "type": 5,
+            "name": enc(&key, "Prod SSH"),
+            "creationDate": "2025-01-02T03:04:05Z",
+            "sshKey": {
+                "publicKey": enc(&key, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 user@macbook"),
+                "keyFingerprint": enc(&key, "SHA256:abc")
+            }
+        }],
+    })
+    .to_string();
+    let decrypted = decrypt_sync(&crate::bitwarden::models::parse_sync_response(&json).unwrap(), &key, &BTreeMap::new());
+    assert_eq!(decrypted.skipped_ciphers, 0, "无私钥 SSH 不应被跳过");
+    let remote = &decrypted.items[0];
+    assert_eq!(remote.created_at, DateTime::parse_from_rfc3339("2025-01-02T03:04:05Z").unwrap().with_timezone(&Utc));
+    match &remote.kind {
+        crate::model::ItemKind::SshKey(s) => {
+            assert_eq!(s.key_type, "ssh-ed25519");
+            assert_eq!(s.comment, "user@macbook");
+        }
+        other => panic!("期望 SshKey，实际 {other:?}"),
+    }
+
+    // overwrite_fields 保留本地 SSH certificate、Card from_month/year、Identity document。
+    let mut local_ssh = remote.clone();
+    if let crate::model::ItemKind::SshKey(ref mut s) = local_ssh.kind {
+        s.certificate = "ssh-cert-local".into();
+    }
+    overwrite_fields(&mut local_ssh, remote);
+    if let crate::model::ItemKind::SshKey(s) = &local_ssh.kind {
+        assert_eq!(s.certificate, "ssh-cert-local");
+    }
+
+    let mut local_card = plain_item("card");
+    local_card.kind = crate::model::ItemKind::Card(crate::model::CardData {
+        from_month: "01".into(),
+        from_year: "2024".into(),
+        ..Default::default()
+    });
+    let mut remote_card = plain_item("card");
+    remote_card.kind = crate::model::ItemKind::Card(crate::model::CardData {
+        cardholder: "Alice".into(),
+        ..Default::default()
+    });
+    overwrite_fields(&mut local_card, &remote_card);
+    if let crate::model::ItemKind::Card(c) = &local_card.kind {
+        assert_eq!(c.cardholder, "Alice");
+        assert_eq!(c.from_month, "01");
+        assert_eq!(c.from_year, "2024");
+    }
+
+    let mut local_id = plain_item("id");
+    local_id.kind = crate::model::ItemKind::Identity(crate::model::IdentityData {
+        document: "DOC-999".into(),
+        ..Default::default()
+    });
+    let mut remote_id = plain_item("id");
+    remote_id.kind = crate::model::ItemKind::Identity(crate::model::IdentityData {
+        email: "a@b.com".into(),
+        ..Default::default()
+    });
+    overwrite_fields(&mut local_id, &remote_id);
+    if let crate::model::ItemKind::Identity(id) = &local_id.kind {
+        assert_eq!(id.email, "a@b.com");
+        assert_eq!(id.document, "DOC-999");
+    }
+}
+
+#[test]
+fn full_snapshot_prunes_hard_deleted_items_folders_and_passkeys_safely() {
+    use crate::model::{AttachmentMeta, Folder};
+
+    let mut vault = vault_with_account();
+    let mut gone = plain_item("远端硬删");
+    gone.id = "gone-1".into();
+    gone.account_id = "local-acc".into();
+    gone.attachments.push(AttachmentMeta {
+        id: "att-1".into(),
+        name: "secret.txt".into(),
+        mime: "text/plain".into(),
+        size_bytes: 5,
+    });
+    let mut dirty_gone = plain_item("脏编辑保留");
+    dirty_gone.id = "dirty-1".into();
+    dirty_gone.account_id = "local-acc".into();
+    let mut skipped_alive = plain_item("跳过条目保留");
+    skipped_alive.id = "skip-1".into();
+    skipped_alive.account_id = "local-acc".into();
+    vault.items.extend([gone, dirty_gone, skipped_alive]);
+    set_mapping_for(&mut vault, "local-acc", "gone-1", "c-gone", ts(100));
+    set_mapping_for(&mut vault, "local-acc", "dirty-1", "c-dirty", ts(100));
+    mark_dirty(&mut vault, "dirty-1");
+    set_mapping_for(&mut vault, "local-acc", "skip-1", "c-skip", ts(100));
+
+    vault.folders.push(Folder { id: "f-remote-gone".into(), name: "旧远端".into(), parent_id: None });
+    vault.folders.push(Folder { id: "f-local-keep".into(), name: "纯本地".into(), parent_id: None });
+    vault.sync_state.synced_folder_ids.insert("local-acc".into(), ["f-remote-gone".into()].into_iter().collect());
+
+    let mut remote = DecryptedSync {
+        profile_id: "p".into(),
+        has_full_snapshot: true,
+        skipped_ciphers: 1,
+        skipped_details: vec!["c-skip (缺少组织密钥 org-x)".into()],
+        remote_cipher_ids: ["c-skip".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    remote.folders.push(Folder { id: "f-parent".into(), name: "工作".into(), parent_id: None });
+    remote.folders.push(Folder { id: "f-child".into(), name: "工作/服务器".into(), parent_id: None });
+    crate::bitwarden::sync_extra::build_folder_hierarchy(&mut remote.folders);
+    assert_eq!(remote.folders[1].parent_id.as_deref(), Some("f-parent"));
+    assert_eq!(remote.folders[1].name, "服务器");
+    assert_eq!(crate::bitwarden::sync_extra::full_folder_path(&remote.folders, "f-child"), "工作/服务器");
+
+    let report = apply_sync(&mut vault, "local-acc", &remote);
+    assert_eq!(report.purged, 1);
+    assert_eq!(report.purged_attachments.len(), 1);
+    assert!(vault.item("gone-1").is_none(), "非脏硬删条目应清理");
+    assert!(vault.item("dirty-1").is_some(), "本地脏编辑条目应保留");
+    assert!(vault.item_mapping("local-acc", "dirty-1").is_none(), "失效映射应解除");
+    assert!(vault.item("skip-1").is_some(), "跳过条目绝不误删");
+    assert!(vault.folders.iter().all(|f| f.id != "f-remote-gone"), "远端已删文件夹应清理");
+    assert!(vault.folders.iter().any(|f| f.id == "f-local-keep"), "本地文件夹不得误删");
 }

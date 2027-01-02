@@ -388,7 +388,7 @@ fn ssh_result(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     .rounded(t2.radius_sm);
                 let h = (private_key.lines().count() as f32 * 18.0).clamp(72.0, 220.0);
                 ui.container(box_style).children(|ui| {
-                    ui.scroll().w_fill().h(h).children(|ui| {
+                    ui.scroll().w_fill().h(h).scrollbar_gutter().pr(8).children(|ui| {
                         ui.text(&private_key).text_sm().mono().w_fill().selectable();
                     });
                 });

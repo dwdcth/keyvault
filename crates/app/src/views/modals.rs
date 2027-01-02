@@ -90,43 +90,43 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     } else {
         tr("新建条目")
     };
-    ui.dialog("edit_item").title(title).children(|ui| {
+    ui.sheet("edit_item").title(title).side(cpui::Side::Right).size(620.0).children(|ui| {
         let mut submitted = false;
         let mut cancel = false;
         let mut save = false;
-        ui.scroll().w_fill().h(460.0).gap(10).children(|ui| {
-        // 类型切换：P1-11 视觉修复——10 类 `ui.segmented` 单行排放，在
-        // 512px 弹窗宽度内溢出裁切末尾的「GPG」；改为可换行 flow 芯片条
-        //（选中 primary / 未选 outline，同「添加账户」三枚胶囊的既有形态）。
+        // 类型切换：固定于顶部柔和底板，2×5 等宽对称网格（无 8+2 孤行、不挤滚动条）。
         let tag_before = app.edit_draft.kind_tag;
         let mut picked_kind: Option<ItemKindTag> = None;
-        ui.flow().gap(4).children(|ui| {
-            for kind in [
-                ItemKindTag::Login,
-                ItemKindTag::Card,
-                ItemKindTag::Identity,
-                ItemKindTag::Note,
-                ItemKindTag::SshKey,
-                ItemKindTag::Env,
-                // Wave 10 新类型（P1-5：真实可编辑）。
-                ItemKindTag::BankAccount,
-                ItemKindTag::DriversLicense,
-                ItemKindTag::Passport,
-                ItemKindTag::GpgKey,
-            ] {
-                let label = kind.label();
-                let active = app.edit_draft.kind_tag == kind;
-                ui.key(label, |ui| {
-                    let chip = if active {
-                        ui.button(tr(label)).primary().small()
-                    } else {
-                        ui.button(tr(label)).outline().small()
-                    };
-                    if chip.clicked() && !active {
-                        picked_kind = Some(kind);
-                    }
-                });
-            }
+        let t = ui.theme();
+        let kind_box = Style::column().w_fill().p(8).gap(6).bg(t.muted).border(1, t.border).rounded(t.radius);
+        ui.container(kind_box).children(|ui| {
+            ui.grid_cols(5).gap(6).w_fill().children(|ui| {
+                for kind in [
+                    ItemKindTag::Login,
+                    ItemKindTag::Card,
+                    ItemKindTag::Identity,
+                    ItemKindTag::Note,
+                    ItemKindTag::SshKey,
+                    ItemKindTag::Env,
+                    ItemKindTag::BankAccount,
+                    ItemKindTag::DriversLicense,
+                    ItemKindTag::Passport,
+                    ItemKindTag::GpgKey,
+                ] {
+                    let label = kind.label();
+                    let active = app.edit_draft.kind_tag == kind;
+                    ui.key(label, |ui| {
+                        let chip = if active {
+                            ui.button(tr(label)).primary().small().w_fill()
+                        } else {
+                            ui.button(tr(label)).outline().small().w_fill()
+                        };
+                        if chip.clicked() && !active {
+                            picked_kind = Some(kind);
+                        }
+                    });
+                }
+            });
         });
         let kind_changed = picked_kind.is_some();
         if let Some(next) = picked_kind {
@@ -142,13 +142,10 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 )
                 .kind_draft;
             } else {
-                // 类型化草稿有实质内容：切换会清空 → 暂存目标并回滚显示，
-                // 经下方确认横幅二次确认（Wave 8 防误清）。
                 app.edit_draft.pending_kind = Some(app.edit_draft.kind_tag);
                 app.edit_draft.kind_tag = tag_before;
             }
         }
-        // 待确认的类型切换横幅（确认 → 清空并切换；取消 → 放弃）。
         if let Some(target) = app.edit_draft.pending_kind {
             let warn = if is_en() {
                 format!(
@@ -169,8 +166,6 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 confirm_switch = ui.button(tr("确认切换")).danger().small().clicked();
             });
             if confirm_switch {
-                // P1-11：确认切换离开登录类型时同样清理隐藏凭据草稿
-                //（此刻 `kind_tag` 仍是旧类型，即切换前的真实起点）。
                 let switch_from = app.edit_draft.kind_tag;
                 leave_login_cleanup(app, switch_from, target);
                 app.edit_draft.kind_tag = target;
@@ -184,6 +179,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 app.edit_draft.pending_kind = None;
             }
         }
+        ui.scroll().w_fill().h_fill().scrollbar_gutter().px(4).pr(12).py(4).gap(12).children(|ui| {
 
         // 基本字段（Wave 8：按 kind_tag 裁剪——笔记不显示用户名 / 密码 /
         // URL / TOTP，支付卡 / 身份的秘密在各自类型字段内，SSH 密钥的
@@ -255,30 +251,34 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         // 标签建议芯片（P2-21：复用库内已有标签）。
         super::modals_fields::render_tag_suggest(app, ui);
         label_row(ui, tr("备注"), |ui| {
+            let (min_r, max_r) = if tag == ItemKindTag::Note { (8, 16) } else { (4, 10) };
             ui.textarea(&mut app.edit_draft.notes)
                 .placeholder(tr("备注（Markdown）"))
-                .h(96)
+                .multiline(min_r)
+                .max_rows(max_r)
                 .w_fill();
         });
 
         // 收藏。
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.container(Style::row().w(96).items_center()).children(|ui| {
+            ui.container(Style::row().w(108).items_center()).children(|ui| {
                 ui.text(tr("收藏")).text_sm().muted();
             });
             ui.switch(&mut app.edit_draft.favorite, tr("加入收藏夹")).changed();
         });
         // 文件夹 / 过期日期 / 主密码重验（P1-6 / P1-3）。
         super::modals_fields::render_meta_rows(app, ui, &mut submitted);
-
+        ui.separator();
         // 类型化字段（P1-5：数据驱动表单，见 modals_fields）。
         super::modals_fields::render_kind_fields(app, ui, &mut submitted);
         // Wave 10 Track E：Auto-Type 序列行（自定义字段草稿）。
         crate::autotype_ui::render_edit_row(app, ui);
+        ui.separator();
         // 多 URL + 逐 URL 匹配模式（P1-1；非登录类点击「添加网址」展开）。
         modals_edit_extra::render_urls_section(app, ui, show_secret, &mut submitted);
         // 自定义字段可重复行（P0-3）。
         super::modals_fields::render_field_rows(app, ui, &mut submitted);
+        ui.separator();
         // 内联附件区（P1-6）。
         modals_edit_extra::render_attachments_section(app, ui);
         });
@@ -705,10 +705,10 @@ fn clear_login_secret_draft(app: &mut KeyVaultApp) {
     app.edit_draft.totp.clear();
 }
 
-/// 单行字段：固定宽 96 标签列 + 填充控件区（`modals_sync` 同构复用）。
+/// 单行字段：固定宽 108 标签列 + 填充控件区（`modals_sync` 同构复用）。
 pub(crate) fn field(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.container(Style::row().w(96).items_center()).children(|ui| {
+        ui.container(Style::row().w(108).items_center()).children(|ui| {
             ui.text(label).text_sm().muted();
         });
         ui.column().w_fill().children(|ui| control(ui));
@@ -718,7 +718,7 @@ pub(crate) fn field(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'
 /// 顶部对齐的字段行（textarea 等多行控件用）。
 pub(crate) fn label_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().gap(8).items_start().children(|ui| {
-        ui.container(Style::row().w(96).items_center()).children(|ui| {
+        ui.container(Style::row().w(108).pt(6).items_center()).children(|ui| {
             ui.text(label).text_sm().muted();
         });
         ui.column().w_fill().children(|ui| control(ui));

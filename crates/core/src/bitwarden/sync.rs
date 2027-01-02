@@ -18,7 +18,7 @@
 //! 新增）；本地文件夹无法区分归属账户，不做远端已删除文件夹的本地清除。
 //! `SyncState` / `CipherMapping` 定义在 [`crate::model`]（保险库持久化字段）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
@@ -32,16 +32,17 @@ use crate::totp::parse_otpauth;
 
 use super::conflict::ConflictPair;
 use super::enc::{EncString, UserKey};
+use super::fido2_encode::decrypt_fido2_credential;
 use super::models::{
     CIPHER_TYPE_CARD, CIPHER_TYPE_IDENTITY, CIPHER_TYPE_LOGIN, CIPHER_TYPE_NOTE,
-    CIPHER_TYPE_SSH_KEY, CipherDto, Fido2CredentialDto, SyncResponse,
+    CIPHER_TYPE_SSH_KEY, CipherDto, SyncResponse,
 };
 use super::sync_extra;
 
 // ===== 解密后的同步载荷 =====
 
 /// 一次拉取解密后的远端状态：`items` 与 `mappings` 同下标一一对应。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DecryptedSync {
     /// sync 响应 `profile.id`（云端用户 UUID，与本地账户 id 无关）。
     pub profile_id: String,
@@ -62,6 +63,28 @@ pub struct DecryptedSync {
     pub domains_from_remote: bool,
     /// 解密失败 / 缺少组织密钥 / 未知类型而被跳过的远端条目数量（供 UI 告警）。
     pub skipped_ciphers: usize,
+    /// 被跳过条目的明细（仅记录 ID 与原因，绝不含密码/私钥等敏感明文）。
+    pub skipped_details: Vec<String>,
+    /// 本次是否为完整 `/api/sync` 快照（手工构造局部夹具时为 `false`，不触发删除清理）。
+    pub has_full_snapshot: bool,
+    /// 远端出现过的全部 cipher ID（含跳过条目，防止解密失败项被误判为远端已删除）。
+    pub remote_cipher_ids: HashSet<String>,
+    /// 远端出现过的全部文件夹 ID。
+    pub remote_folder_ids: HashSet<String>,
+    /// cipher UUID → 已解密的远端附件列表。
+    pub cipher_attachments: BTreeMap<String, Vec<super::dto_extra::RemoteAttachment>>,
+    /// Passkey ID → 所属 cipher UUID。
+    pub passkey_owners: BTreeMap<String, String>,
+    /// 远端只读组织条目 cipher UUID（`edit == false`）。
+    pub read_only_ciphers: HashSet<String>,
+    /// cipher UUID → `(org_id, collection_ids)`。
+    pub cipher_org_meta: BTreeMap<String, (String, Vec<String>)>,
+    /// 组织 ID → 组织名称。
+    pub organizations: BTreeMap<String, String>,
+    /// 解密后的组织集合列表。
+    pub collections: Vec<crate::model::SyncedCollectionInfo>,
+    /// 随主同步解密的云端 Sends。
+    pub sends: Vec<crate::model::SendItem>,
 }
 
 /// 一次 [`apply_sync`] 的结果统计。
@@ -75,10 +98,14 @@ pub struct ApplyReport {
     pub conflicted: usize,
     /// 远端软删除 → 本地条目置 deleted。
     pub trashed: usize,
+    /// 远端永久删除触发的本地清理条数。
+    pub purged: usize,
     /// 无实际变化（远端未变 / 本地脏但远端未变）。
     pub unchanged: usize,
     /// 真冲突的完整双方快照（与 `conflicted` 计数配套；无冲突时空 Vec）。
     pub conflicts: Vec<ConflictPair>,
+    /// 因远端永久删除而被移出的本地附件元数据（供 UI 清理 `.kvres` 密文）。
+    pub purged_attachments: Vec<crate::model::AttachmentMeta>,
 }
 
 // ===== 拉取解密 =====
@@ -127,36 +154,78 @@ pub fn decrypt_sync(
         None => (Vec::new(), false),
     };
 
-    // 文件夹：name 解密失败的跳过（不毁掉整个同步）。
+    // 文件夹：name 解密失败的跳过（不毁掉整个同步）；收集全量远端文件夹 ID 并还原 `/` 嵌套树。
+    let remote_folder_ids: HashSet<String> =
+        response.folders.iter().map(|dto| dto.id.clone()).collect();
     let mut folders = Vec::with_capacity(response.folders.len());
     for dto in &response.folders {
         if let Some(name) = decrypt_field(user_key, &dto.name) {
             folders.push(Folder { id: dto.id.clone(), name, parent_id: None });
         }
     }
+    sync_extra::build_folder_hierarchy(&mut folders);
+
+    // 组织名与集合名解密。
+    let mut organizations = BTreeMap::new();
+    for org in response.profile.organizations.iter().chain(&response.organizations) {
+        if let Some(name) = org.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            organizations.insert(org.id.clone(), name.to_owned());
+        }
+    }
+    let mut collections = Vec::new();
+    for col in &response.collections {
+        let org_id = col.organization_id.clone().unwrap_or_default();
+        let dec_key = (!org_id.is_empty()).then(|| org_keys.get(&org_id)).flatten().unwrap_or(user_key);
+        let name = col
+            .name
+            .as_deref()
+            .and_then(|raw| decrypt_field(dec_key, raw))
+            .unwrap_or_default();
+        collections.push(crate::model::SyncedCollectionInfo {
+            id: col.id.clone(),
+            organization_id: org_id,
+            name,
+            read_only: col.read_only,
+        });
+    }
 
     let mut items = Vec::new();
     let mut mappings = Vec::new();
     let mut passkeys = Vec::new();
+    let mut passkey_owners = BTreeMap::new();
+    let mut cipher_attachments = BTreeMap::new();
+    let mut read_only_ciphers = HashSet::new();
+    let mut cipher_org_meta = BTreeMap::new();
+    let mut remote_cipher_ids = HashSet::with_capacity(response.ciphers.len());
     let mut skipped_ciphers = 0usize;
+    let mut skipped_details = Vec::new();
     for cipher in &response.ciphers {
-        // 密钥选择：组织条目用组织密钥（缺失则跳过并计数），个人条目用用户密钥。
-        let base_key: &UserKey = match cipher
+        remote_cipher_ids.insert(cipher.id.clone());
+        if cipher.edit == Some(false) {
+            read_only_ciphers.insert(cipher.id.clone());
+        }
+        let org_opt = cipher
             .organization_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(org_id) = org_opt {
+            cipher_org_meta.insert(
+                cipher.id.clone(),
+                (org_id.to_owned(), cipher.collection_ids.clone().unwrap_or_default()),
+            );
+        }
+        let base_key: &UserKey = match org_opt {
             Some(org_id) => match org_keys.get(org_id) {
                 Some(org_key) => org_key,
                 None => {
                     skipped_ciphers += 1;
+                    skipped_details.push(format!("{} (缺少组织密钥 {org_id})", cipher.id));
                     continue;
                 }
             },
             None => user_key,
         };
-        // 条目级密钥（cipher.key）：存在则先用 base_key 解包，失败跳过并计数。
         let per_cipher_key = match cipher
             .key
             .as_deref()
@@ -167,29 +236,43 @@ pub fn decrypt_sync(
                 Some(key) => Some(key),
                 None => {
                     skipped_ciphers += 1;
+                    skipped_details.push(format!("{} (条目密钥解包失败)", cipher.id));
                     continue;
                 }
             },
             None => None,
         };
         let key: &UserKey = per_cipher_key.as_ref().unwrap_or(base_key);
-        if let Some((item, mapping)) = cipher_to_item(cipher, key, &account_id) {
-            if !item.deleted
-                && let Some(fido_list) = cipher
-                    .login
-                    .as_ref()
-                    .and_then(|l| l.fido2_credentials.as_deref())
-            {
-                for dto in fido_list {
-                    if let Some(cred) = decrypt_fido2_credential(dto, key) {
-                        passkeys.push(cred);
+        match cipher_to_item(cipher, key, &account_id) {
+            Some((item, mapping)) => {
+                if !item.deleted {
+                    let atts = sync_extra::decode_attachments(key, cipher.attachments.as_deref());
+                    if !atts.is_empty() {
+                        cipher_attachments.insert(cipher.id.clone(), atts);
+                    }
+                    if let Some(fido_list) = cipher
+                        .login
+                        .as_ref()
+                        .and_then(|l| l.fido2_credentials.as_deref())
+                    {
+                        for dto in fido_list {
+                            if let Some(cred) = decrypt_fido2_credential(dto, key) {
+                                passkey_owners.insert(cred.id.clone(), cipher.id.clone());
+                                passkeys.push(cred);
+                            }
+                        }
                     }
                 }
+                items.push(item);
+                mappings.push(mapping);
             }
-            items.push(item);
-            mappings.push(mapping);
-        } else {
-            skipped_ciphers += 1;
+            None => {
+                skipped_ciphers += 1;
+                skipped_details.push(format!(
+                    "{} (type={}, 解密或格式校验失败)",
+                    cipher.id, cipher.cipher_type
+                ));
+            }
         }
     }
 
@@ -202,100 +285,18 @@ pub fn decrypt_sync(
         equivalent_domains,
         domains_from_remote,
         skipped_ciphers,
+        skipped_details,
+        has_full_snapshot: true,
+        remote_cipher_ids,
+        remote_folder_ids,
+        cipher_attachments,
+        passkey_owners,
+        read_only_ciphers,
+        cipher_org_meta,
+        organizations,
+        collections,
+        sends: Vec::new(),
     }
-}
-
-/// 宽松解码 base64url / standard base64（Bitwarden 客户端与 Vaultwarden 并存两种变体）。
-fn decode_b64_flex(raw: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
-        .ok()
-}
-
-/// 解密单个 Bitwarden `login.fido2Credentials` 项为本地 [`PasskeyCredential`]。
-///
-/// 支持 `ECDSA` + `P-256`（ES256）与 `EdDSA` + `Ed25519`；
-/// 不支持的算法或损坏项返回 `None`（跳过单个凭据，不影响登录条目同步）。
-fn decrypt_fido2_credential(dto: &Fido2CredentialDto, key: &UserKey) -> Option<PasskeyCredential> {
-    let id = decrypt_field(key, dto.credential_id.as_deref()?)?;
-    let rp_id = decrypt_field(key, dto.rp_id.as_deref()?)?;
-    if id.is_empty() || rp_id.is_empty() {
-        return None;
-    }
-    let raw_id = if let Some(b64) = id.strip_prefix("b64.").or_else(|| id.strip_prefix("b64:")) {
-        decode_b64_flex(b64)?
-    } else if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
-        uuid.as_bytes().to_vec()
-    } else {
-        id.as_bytes().to_vec()
-    };
-    if raw_id.is_empty() {
-        return None;
-    }
-    let alg_name = dto
-        .key_algorithm
-        .as_deref()
-        .and_then(|s| decrypt_field(key, s))
-        .unwrap_or_else(|| "ECDSA".to_owned());
-    let curve_name = dto
-        .key_curve
-        .as_deref()
-        .and_then(|s| decrypt_field(key, s))
-        .unwrap_or_else(|| "P-256".to_owned());
-    let key_value_b64 = zeroize::Zeroizing::new(decrypt_field(key, dto.key_value.as_deref()?)?);
-    let key_der = zeroize::Zeroizing::new(decode_b64_flex(&key_value_b64)?);
-
-    let (alg, private_key, cose_public_key) =
-        sync_extra::decode_fido2_key_material(&alg_name, &curve_name, &key_der)?;
-
-    let user_name = dto
-        .user_name
-        .as_deref()
-        .and_then(|s| decrypt_field(key, s))
-        .unwrap_or_default();
-    let user_display_name = dto
-        .user_display_name
-        .as_deref()
-        .and_then(|s| decrypt_field(key, s))
-        .unwrap_or_else(|| user_name.clone());
-    let user_id = dto
-        .user_handle
-        .as_deref()
-        .and_then(|s| decrypt_field(key, s))
-        .and_then(|b64| decode_b64_flex(&b64))
-        .unwrap_or_default();
-    let sign_count = dto
-        .counter
-        .as_deref()
-        .and_then(|s| {
-            decrypt_field(key, s)
-                .and_then(|plain| plain.trim().parse::<u32>().ok())
-                .or_else(|| s.trim().parse::<u32>().ok())
-        })
-        .unwrap_or(0);
-    let created_at = dto.creation_date.unwrap_or_else(Utc::now);
-
-    Some(PasskeyCredential {
-        id,
-        raw_id,
-        rp_id,
-        user_name,
-        user_display_name,
-        user_id,
-        alg,
-        private_key,
-        cose_public_key,
-        sign_count,
-        created_at,
-    })
 }
 
 /// 使用 `base_key`（用户或组织密钥）解包条目级对称密钥 `cipher.key`。
@@ -401,8 +402,14 @@ fn cipher_to_item(
         .and_then(|raw| parse_otpauth(&raw).ok());
     let notes = decrypt_required(key, cipher.notes.as_deref())?
         .unwrap_or_default();
-    // Wave 10 扩展载荷：自定义字段 / 密码历史（cipher 顶层）/ reprompt / 归档。
-    let fields = sync_extra::decode_fields(key, cipher.fields.as_deref());
+    // Wave 10 扩展载荷：自定义字段 / 密码历史（cipher 顶层）/ reprompt / 归档；
+    // 安全笔记带 `kv:type` 标记时无损还原为 5 类玄钥专属类型。
+    let raw_fields = sync_extra::decode_fields(key, cipher.fields.as_deref());
+    let (kind, fields) = if matches!(kind, ItemKind::Note) {
+        super::sync_local_kinds::decode_local_kind_from_note(raw_fields)
+    } else {
+        (kind, raw_fields)
+    };
     let password_history =
         sync_extra::decode_password_history(key, cipher.password_history.as_deref());
     let reprompt = cipher.reprompt.is_some_and(|value| value == 1);
@@ -429,14 +436,14 @@ fn cipher_to_item(
         deleted,
         deleted_at: cipher.deleted_date,
         expires_at: None,
-        password_changed_at: None,
-        created_at: now,
+        password_changed_at: login.and_then(|l| l.password_revision_date),
+        created_at: cipher.creation_date.unwrap_or(now),
         updated_at: now,
-    reprompt,
-    archived_at: cipher.archived_date,
-    password_history,
-    uri_match_modes,
-    custom_icon: None,
+        reprompt,
+        archived_at: cipher.archived_date,
+        password_history,
+        uri_match_modes,
+        custom_icon: None,
     };
     let mapping = CipherMapping {
         cipher_id: cipher.id.clone(),
@@ -604,11 +611,19 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
             report.updated += 1;
         } else if remote_map.revision_date == mapping.revision_date
             && let Some(&idx) = item_index.get(local_id.as_str())
-            && vault.items[idx].totp.is_none()
-            && remote_item.totp.is_some()
+            && ((vault.items[idx].totp.is_none() && remote_item.totp.is_some())
+                || (vault.items[idx].password_changed_at.is_none()
+                    && remote_item.password_changed_at.is_some()))
         {
-            // 历史同步曾因 TOTP 解析过严把有效远端密钥丢为 None：同版本非脏条目自动回填。
-            vault.items[idx].totp = remote_item.totp.clone();
+            // 同版本非脏条目回填曾因解析过严丢失的 TOTP 或未同步的 passwordRevisionDate。
+            if vault.items[idx].totp.is_none() && remote_item.totp.is_some() {
+                vault.items[idx].totp = remote_item.totp.clone();
+            }
+            if vault.items[idx].password_changed_at.is_none()
+                && remote_item.password_changed_at.is_some()
+            {
+                vault.items[idx].password_changed_at = remote_item.password_changed_at;
+            }
             vault.items[idx].updated_at = Utc::now();
             report.updated += 1;
         } else {
@@ -617,12 +632,12 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
         }
     }
 
-    // 文件夹按 id upsert（Bitwarden 扁平结构）。
+    // 文件夹按 id upsert（保留已还原的斜杠嵌套 parent_id）。
     for folder in &remote.folders {
         match vault.folders.iter_mut().find(|f| f.id == folder.id) {
             Some(existing) => {
                 existing.name = folder.name.clone();
-                existing.parent_id = None;
+                existing.parent_id = folder.parent_id.clone();
             }
             None => vault.folders.push(folder.clone()),
         }
@@ -651,6 +666,7 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
         }
     }
 
+    super::sync_prune::sync_metadata_and_prune(vault, account_id, remote, &mut report);
     report
 }
 
@@ -681,7 +697,7 @@ pub(super) fn overwrite_fields(local: &mut VaultItem, remote: &VaultItem) {
     if !remote.attachments.is_empty() {
         local.attachments = remote.attachments.clone();
     }
-    local.kind = remote.kind.clone();
+    sync_extra::merge_item_kind(&mut local.kind, &remote.kind);
     local.folder_id = remote.folder_id.clone();
     local.favorite = remote.favorite;
     local.deleted = remote.deleted;

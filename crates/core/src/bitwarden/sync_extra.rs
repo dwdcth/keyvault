@@ -9,7 +9,8 @@
 use chrono::Utc;
 
 use crate::model::{
-    CardData, CustomField, FieldKind, IdentityData, PasswordHistoryEntry, SecretString, SshKeyData,
+    CardData, CustomField, FieldKind, Folder, IdentityData, ItemKind, PasswordHistoryEntry,
+    SecretString, SshKeyData,
 };
 
 use super::enc::UserKey;
@@ -103,23 +104,171 @@ pub(crate) fn decode_identity(
 
 /// 解密 SSH 密钥载荷（cipher type 5 的 `sshKey` 对象）→ [`SshKeyData`]。
 ///
-/// 私钥解密失败 → `None`（整条目跳过：无私钥的 SSH 条目是脏数据）；
-/// 其余字段逐项容错。`key_type` / `comment` / `certificate` 为本地专属
-/// （官方 `sshKey` 载荷只有 privateKey / publicKey / keyFingerprint 三槽）。
+/// 兼容仅含公钥/指纹的 SSH 条目；若 `privateKey` 密文存在但解密失败，或三槽全空，
+/// 则返回 `None` 跳过该条目。`publicKey` 存在时自动提取 `key_type` 与 `comment`。
 pub(crate) fn decode_ssh_key(
     key: &UserKey,
     dto: Option<&super::dto_extra::SshKeyDto>,
 ) -> Option<SshKeyData> {
     let dto = dto?;
-    let private_key = dec(key, dto.private_key.as_deref())?;
+    let private_key = match dto.private_key.as_deref() {
+        None => String::new(),
+        Some(raw) if raw.trim().is_empty() => String::new(),
+        Some(raw) => dec(key, Some(raw))?,
+    };
+    let public_key = dec_str(key, dto.public_key.as_deref());
+    let fingerprint = dec_str(key, dto.key_fingerprint.as_deref());
+    if private_key.is_empty() && public_key.is_empty() && fingerprint.is_empty() {
+        return None;
+    }
+    let (key_type, comment) = parse_openssh_pubkey_meta(&public_key);
     Some(SshKeyData {
-        public_key: dec_str(key, dto.public_key.as_deref()),
+        public_key,
         private_key: SecretString::new(private_key),
-        key_type: String::new(),
-        fingerprint: dec_str(key, dto.key_fingerprint.as_deref()),
-        comment: String::new(),
+        key_type,
+        fingerprint,
+        comment,
         certificate: String::new(),
     })
+}
+
+/// 从 OpenSSH 单行公钥 `"<type> <base64>[ <comment>]"` 提取 `(key_type, comment)`。
+pub(crate) fn parse_openssh_pubkey_meta(public_key: &str) -> (String, String) {
+    let line = public_key.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut parts = line.splitn(3, char::is_whitespace).filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return (String::new(), String::new());
+    };
+    // 确保首段像算法名（ssh-* / ecdsa-* / sk-*），防止把 PEM 头误判为 key_type。
+    if !(first.starts_with("ssh-") || first.starts_with("ecdsa-") || first.starts_with("sk-")) {
+        return (String::new(), String::new());
+    }
+    let _blob = parts.next();
+    let comment = parts.next().map(str::trim).unwrap_or("").to_owned();
+    (first.to_owned(), comment)
+}
+
+/// 合并远端与本地的 `ItemKind`，避免远端更新清空 Bitwarden 协议无原生槽位的本地子字段。
+pub(crate) fn merge_item_kind(local: &mut ItemKind, remote: &ItemKind) {
+    match (local, remote) {
+        (ItemKind::SshKey(loc), ItemKind::SshKey(rem)) => {
+            loc.public_key = rem.public_key.clone();
+            loc.private_key = rem.private_key.clone();
+            loc.fingerprint = rem.fingerprint.clone();
+            if !rem.key_type.is_empty() {
+                loc.key_type = rem.key_type.clone();
+            }
+            if !rem.comment.is_empty() {
+                loc.comment = rem.comment.clone();
+            }
+            // loc.certificate 始终保留本地值。
+        }
+        (ItemKind::Card(loc), ItemKind::Card(rem)) => {
+            loc.cardholder = rem.cardholder.clone();
+            loc.number = rem.number.clone();
+            loc.brand = rem.brand.clone();
+            loc.expiry_month = rem.expiry_month.clone();
+            loc.expiry_year = rem.expiry_year.clone();
+            loc.cvv = rem.cvv.clone();
+            if !rem.from_month.is_empty() {
+                loc.from_month = rem.from_month.clone();
+            }
+            if !rem.from_year.is_empty() {
+                loc.from_year = rem.from_year.clone();
+            }
+        }
+        (ItemKind::Identity(loc), ItemKind::Identity(rem)) => {
+            let kept_doc = std::mem::take(&mut loc.document);
+            let kept_addr = std::mem::take(&mut loc.address);
+            *loc = rem.clone();
+            loc.document = kept_doc;
+            if loc.address.is_empty() {
+                loc.address = kept_addr;
+            }
+        }
+        (loc, rem) => *loc = rem.clone(),
+    }
+}
+
+/// 解密 cipher 附件列表（单附件文件名解密失败则跳过该附件，不毁掉整条目）。
+pub(crate) fn decode_attachments(
+    key: &UserKey,
+    dtos: Option<&[super::dto_extra::AttachmentDto]>,
+) -> Vec<super::dto_extra::RemoteAttachment> {
+    let Some(dtos) = dtos else {
+        return Vec::new();
+    };
+    dtos.iter()
+        .filter_map(|dto| {
+            let id = dto.id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = dec(key, dto.file_name.as_deref())?;
+            if name.trim().is_empty() {
+                return None;
+            }
+            Some(super::dto_extra::RemoteAttachment {
+                id: id.to_owned(),
+                name,
+                size_bytes: dto.size.unwrap_or(0),
+                key_enc: dto.key.clone().filter(|s| !s.trim().is_empty()),
+                url: dto.url.clone().filter(|s| !s.trim().is_empty()),
+            })
+        })
+        .collect()
+}
+
+/// 将 Bitwarden 斜杠约定文件夹名（如 `"工作/服务器"`）还原为本地 `parent_id` 树。
+///
+/// 仅当父路径在远端文件夹列表中确实存在时才挂载 `parent_id` 并截短末段名；
+/// 否则保留原名，不凭空制造虚拟节点。
+pub(crate) fn build_folder_hierarchy(folders: &mut [Folder]) {
+    let by_full_name: std::collections::HashMap<String, String> = folders
+        .iter()
+        .map(|f| (f.name.clone(), f.id.clone()))
+        .collect();
+    let updates: Vec<(usize, String, String)> = folders
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| {
+            let (parent_path, leaf) = f.name.rsplit_once('/')?;
+            if parent_path.is_empty() || leaf.is_empty() {
+                return None;
+            }
+            let parent_id = by_full_name.get(parent_path)?;
+            if parent_id == &f.id {
+                return None;
+            }
+            Some((idx, parent_id.clone(), leaf.to_owned()))
+        })
+        .collect();
+    for (idx, parent_id, leaf) in updates {
+        folders[idx].parent_id = Some(parent_id);
+        folders[idx].name = leaf;
+    }
+}
+
+/// 沿 `parent_id` 向上拼出 Bitwarden 斜杠路径（如 `"工作/服务器"`，带 64 跳环防御）。
+pub fn full_folder_path(folders: &[Folder], folder_id: &str) -> String {
+    let mut parts = Vec::new();
+    let mut cur = Some(folder_id);
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        hops += 1;
+        if hops > 64 {
+            break;
+        }
+        let Some(folder) = folders.iter().find(|f| f.id == id) else {
+            break;
+        };
+        if !folder.name.is_empty() {
+            parts.push(folder.name.as_str());
+        }
+        cur = folder.parent_id.as_deref();
+    }
+    parts.reverse();
+    parts.join("/")
 }
 
 /// Bitwarden `FieldType` 线值 → [`FieldKind`]（Linked 携带目标属性 ID）。

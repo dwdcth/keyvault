@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 use cpui::{App, AppControl, Appearance, TextScale, Ui, Window};
 use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray};
 use cpui_notify::Notifications;
-use keyvault_core::bitwarden::apply_sync;
 use keyvault_core::config::ThemeMode;
 
 use crate::app::KeyVaultApp;
-use crate::bus::{AppMsg, CloudSendOutcome, SyncOutcome, UiBus};
+use crate::bus::{AppMsg, CloudSendOutcome, UiBus};
 use crate::platform;
 use crate::theme::build_theme_ext;
 use crate::toast_state::ToastTone;
@@ -384,8 +383,7 @@ impl App for KeyVaultApp {
                         Err(text) => self.toast_err("HIBP 在线检测失败", text),
                     }
                 }
-                // ===== Bitwarden 拉取同步完成：会话常驻 + 合并 + 冲突入队 =====
-                // 锁定 / 纪元不匹配 / 账户删除或端点变更期间到达的迟到回报整体忽略。
+                // ===== Bitwarden 拉取同步完成 / 推送写回完成（委托 accounts_sync_attachments） =====
                 AppMsg::BitwardenSyncDone {
                     epoch,
                     account_id,
@@ -393,172 +391,11 @@ impl App for KeyVaultApp {
                     pending_prefs,
                     is_auto,
                     result,
-                } => {
-                    if epoch == self.lock_epoch {
-                        self.sync_busy = false;
-                    }
-                    if self.stale_cloud_report_ignored(epoch) {
-                        continue;
-                    }
-                    let endpoint_matches = self.vault.as_ref().is_some_and(|vault| {
-                        vault.accounts.iter().any(|a| {
-                            a.id == account_id
-                                && matches!(
-                                    &a.kind,
-                                    keyvault_core::model::AccountKind::Bitwarden {
-                                        server_url,
-                                        email,
-                                    } if (server_url.as_str(), email.as_str())
-                                        == (expected_endpoint.0.as_str(), expected_endpoint.1.as_str())
-                                )
-                        })
-                    });
-                    if !endpoint_matches {
-                        continue;
-                    }
-                    match *result {
-                        Ok(SyncOutcome { client, sync }) => {
-                            let rotated_refresh = client.refresh_token().map(str::to_owned);
-                            // 仅在非自动同步、当前无会话或同一账户时安装会话（防后台同步劫持活跃会话）。
-                            let install_session = !is_auto
-                                || self.bw_session.is_none()
-                                || self.bw_session_account.as_deref()
-                                    == Some(account_id.as_str());
-                            if install_session {
-                                self.bw_session = Some(client);
-                                self.bw_session_account = Some(account_id.clone());
-                            }
-                            crate::bw_auto_sync::record_success(&account_id);
-                            if let (Some(vault), Some(prefs)) =
-                                (self.vault.as_mut(), pending_prefs)
-                            {
-                                if prefs.remember_password {
-                                    vault
-                                        .sync_state
-                                        .account_prefs
-                                        .insert(account_id.clone(), prefs);
-                                } else {
-                                    vault.sync_state.account_prefs.remove(&account_id);
-                                }
-                            }
-                            crate::views::accounts_sync::persist_refresh_token(self, &account_id, rotated_refresh.as_deref());
-                            let mut report = self
-                                .vault
-                                .as_mut()
-                                .map(|vault| apply_sync(vault, &account_id, &sync));
-                            if let Some(report) = &mut report {
-                                if !report.conflicts.is_empty() {
-                                    let had_conflicts = !self.sync_conflicts.queue.is_empty();
-                                    let fresh: Vec<_> = std::mem::take(&mut report.conflicts)
-                                        .into_iter()
-                                        .filter(|pair| {
-                                            !self.sync_conflicts.queue.iter().any(|existing| {
-                                                existing.local.id == pair.local.id
-                                                    && existing.mapping.cipher_id
-                                                        == pair.mapping.cipher_id
-                                            })
-                                        })
-                                        .collect();
-                                    if !fresh.is_empty() {
-                                        let count = fresh.len();
-                                        self.push_toast(
-                                            ToastTone::Error,
-                                            "检测到同步冲突",
-                                            format!("{count} 条云端冲突待处理，请逐条决策"),
-                                        );
-                                        if is_auto && had_conflicts {
-                                            for pair in fresh {
-                                                self.sync_conflicts
-                                                    .sources
-                                                    .insert(pair.local.id.clone(), "Bitwarden".to_owned());
-                                                self.sync_conflicts.queue.push_back(pair);
-                                            }
-                                        } else {
-                                            self.sync_conflicts.push_tagged("Bitwarden", fresh);
-                                        }
-                                    }
-                                }
-                                let (added, updated, conflicted) =
-                                    (report.added, report.updated, report.conflicted);
-                                // 账户同步时间推进 + 落盘 + 体检刷新。
-                                if let Some(vault) = self.vault.as_mut()
-                                    && let Some(account) = vault
-                                        .accounts
-                                        .iter_mut()
-                                        .find(|a| a.id == account_id)
-                                {
-                                    account.last_sync_at = Some(chrono::Utc::now());
-                                    account.updated_at = chrono::Utc::now();
-                                }
-                                if let Err(e) = self.save_vault() {
-                                    self.toast_err("保存失败", e.to_string());
-                                }
-                                self.refresh_watchtower();
-                                let summary = format!("新增 {added} / 更新 {updated} / 冲突 {conflicted}");
-                                if sync.skipped_ciphers > 0 {
-                                    self.push_toast(ToastTone::Warning, "Bitwarden 同步完成（部分跳过）", format!("{summary} / 跳过 {} 条", sync.skipped_ciphers));
-                                } else {
-                                    self.toast_ok("Bitwarden 同步完成", summary);
-                                }
-                                let bidir_ready = self.bw_session_account.as_deref() == Some(account_id.as_str())
-                                    && self.vault.as_ref().is_some_and(|v| v.sync_mode(&account_id) == keyvault_core::model::SyncMode::Bidirectional);
-                                if bidir_ready {
-                                    crate::views::accounts::start_auto_push_if_ready(self, &account_id);
-                                }
-                            }
-                        }
-                        Err(text) => {
-                            if is_auto
-                                && crate::bw_auto_sync::record_failure(self, &account_id)
-                            {
-                                if let Err(e) = self.save_vault() {
-                                    self.toast_err("保存失败", e.to_string());
-                                }
-                                self.push_toast(
-                                    ToastTone::Warning,
-                                    "已暂停自动同步",
-                                    format!(
-                                        "Bitwarden 连续失败 3 次，已暂停自动同步（已保留记住的密码）：{text}"
-                                    ),
-                                );
-                            } else {
-                                self.toast_err("Bitwarden 同步失败", text);
-                            }
-                        }
-                    }
-                }
-                // ===== 推送写回完成：映射推进（cipher UUID 确认）+ 落盘 =====
-                // Wave 8：`Err` 携带**已确认的部分 ack**——逐条推送中途失败时，
-                // 成功过的条目映射照样持久化（重推幂等，丢弃会映射漂移）。
+                } => crate::views::accounts_sync::handle_bw_sync_done(
+                    self, epoch, account_id, expected_endpoint, pending_prefs, is_auto, *result,
+                ),
                 AppMsg::BitwardenPushDone { epoch, account_id, result } => {
-                    if epoch == self.lock_epoch {
-                        self.sync_busy = false;
-                    }
-                    if self.stale_cloud_report_ignored(epoch) {
-                        continue;
-                    }
-                    let (acks, failure) = match result {
-                        Ok(acks) => (acks, None),
-                        Err((acks, text)) => (acks, Some(text)),
-                    };
-                    let count = acks.len();
-                    if let Some(vault) = self.vault.as_mut() {
-                        for (item_id, cipher_id) in acks {
-                            keyvault_core::bitwarden::sync::set_mapping_for(vault, &account_id, &item_id, &cipher_id, chrono::Utc::now());
-                        }
-                    }
-                    if let Some(text) = failure {
-                        self.toast_err(
-                            "Bitwarden 推送失败",
-                            format!("已确认 {count} 条后中断：{text}（已完成的映射已保存，可重推）"),
-                        );
-                    } else {
-                        self.toast_ok("推送完成", format!("已推送 {count} 条本地修改到 Bitwarden"));
-                    }
-                    if let Err(e) = self.save_vault() {
-                        self.toast_err("保存失败", e.to_string());
-                    }
-                    self.refresh_watchtower();
+                    crate::views::accounts_sync::handle_bw_push_done(self, epoch, account_id, result);
                 }
                 // ===== 云端 Sends 动作完成：列表缓存 / 链接剪贴板 / 删除 =====
                 AppMsg::CloudSendDone { epoch, result } => {

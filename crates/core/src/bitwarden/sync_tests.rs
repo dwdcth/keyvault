@@ -208,10 +208,7 @@ fn remote_of(item: &VaultItem, cipher_id: &str, revision: DateTime<Utc>) -> Decr
             revision_date: revision,
             dirty: false,
         }],
-        passkeys: Vec::new(),
-        equivalent_domains: Vec::new(),
-        domains_from_remote: false,
-        skipped_ciphers: 0,
+        ..Default::default()
     }
 }
 
@@ -498,13 +495,9 @@ fn apply_sync_mixed_batch_with_indexed_lookup() {
     });
     let remote = DecryptedSync {
         profile_id: "prof-1".to_owned(),
-        folders: vec![],
         items: remote_items,
         mappings: remote_mappings,
-        passkeys: Vec::new(),
-        equivalent_domains: Vec::new(),
-        domains_from_remote: false,
-        skipped_ciphers: 0,
+        ..Default::default()
     };
     let report = apply_sync(&mut vault, "local-acc", &remote);
     assert_eq!((report.added, report.updated, report.trashed, report.unchanged), (1, 1, 1, 1));

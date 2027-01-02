@@ -372,13 +372,7 @@ fn decrypt_sync_full_extension_payloads_end_to_end() {
     assert_eq!(vault.sync_state.equivalent_domains.len(), 2);
     let empty = crate::bitwarden::sync::DecryptedSync {
         profile_id: "p-1".to_owned(),
-        folders: vec![],
-        items: vec![],
-        mappings: vec![],
-        passkeys: vec![],
-        equivalent_domains: vec![],
-        domains_from_remote: false,
-        skipped_ciphers: 0,
+        ..Default::default()
     };
     crate::bitwarden::sync::apply_sync(&mut vault, "acc", &empty);
     assert_eq!(
@@ -389,13 +383,8 @@ fn decrypt_sync_full_extension_payloads_end_to_end() {
     // P2：远端携带 domains 字段但为空 → 同步清空（远端权威）。
     let cleared = crate::bitwarden::sync::DecryptedSync {
         profile_id: "p-1".to_owned(),
-        folders: vec![],
-        items: vec![],
-        mappings: vec![],
-        passkeys: vec![],
-        equivalent_domains: vec![],
         domains_from_remote: true,
-        skipped_ciphers: 0,
+        ..Default::default()
     };
     crate::bitwarden::sync::apply_sync(&mut vault, "acc", &cleared);
     assert!(

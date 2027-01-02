@@ -35,6 +35,7 @@ pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             ui.scroll()
                 .w_fill()
                 .h_fill()
+                .scrollbar_gutter()
                 .p(24)
                 .gap(14)
                 .children(|ui| render_body(app, ui));

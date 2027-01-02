@@ -230,7 +230,7 @@ pub(super) fn render_dialog(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             let dst_exists = draft.dst_path.exists();
             let mut submitted = false;
 
-            ui.scroll().w_fill().h(380.0).gap(10).children(|ui| {
+            ui.scroll().w_fill().h(380.0).scrollbar_gutter().pr(10).gap(10).children(|ui| {
                 ui.text(tr("从 .kvbak 加密备份或 KeyVault .json 导出文件恢复为新的本地 .kvlt 保险库，并使用下方设置的新主密码重新加密。"))
                 .text_sm()
                 .muted();

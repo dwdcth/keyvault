@@ -12,7 +12,7 @@ use crate::views::keyboard::{close_window_key_hint, key_hint, shift_key_hint};
 pub fn render(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let mut close_clicked = false;
     ui.dialog("hotkey_help").title(tr("快捷键速查")).children(|ui| {
-        ui.scroll().w_fill().h(440.0).gap(8).children(|ui| {
+        ui.scroll().w_fill().h(440.0).scrollbar_gutter().pr(10).gap(8).children(|ui| {
             section_title(ui, tr("全局系统热键"));
         let show_disp = platform::shortcut_display(&app.cfg.hotkeys.show_app);
         let search_disp = platform::shortcut_display(&app.cfg.hotkeys.quick_search);

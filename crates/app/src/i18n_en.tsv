@@ -1843,3 +1843,18 @@ Wayland 授权失败	Wayland authorization failed
 已打开辅助功能设置	Opened Accessibility settings
 请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选玄钥	Enable KeyVault in System Settings → Privacy & Security → Accessibility
 无法打开系统设置	Unable to open System Settings
+组织 / 集合	Org / Collection
+附件已同步	Attachments synced
+部分附件未同步	Some attachments not synced
+部分附件推送失败	Some attachment pushes failed
+保存附件映射失败	Failed to save attachment mapping
+复制备注	Copy notes
+完整通讯地址	Full mailing address
+部分附件未推送	Some attachments not pushed
+Bitwarden 同步完成（部分跳过）	Bitwarden sync complete (some skipped)
+Bitwarden 同步完成	Bitwarden sync complete
+已暂停自动同步	Auto sync paused
+Bitwarden 同步失败	Bitwarden sync failed
+Bitwarden 推送失败	Bitwarden push failed
+推送完成	Push complete
+检测到同步冲突	Sync conflict detected

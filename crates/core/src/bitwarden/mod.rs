@@ -27,17 +27,22 @@
 //! 测试纪律：全部端到端测试走本地 `std::net::TcpListener` 假服务器回环
 //! （prelogin → token → sync → 解密 → 创建 / 修改 → 冲突检测），绝不依赖外网。
 
+pub mod attachments;
 pub mod auth_requests;
 pub mod client;
 pub mod client_extra;
 pub mod conflict;
 pub mod dto_extra;
 pub mod enc;
+pub mod fido2_encode;
 pub mod models;
 pub mod send_extra;
 pub mod sync;
 pub mod sync_extra;
+pub(crate) mod sync_local_kinds;
+mod sync_prune;
 
+pub use attachments::{decrypt_enc_buffer, encrypt_enc_buffer};
 pub use auth_requests::{
     AuthRequestDto, auth_request_fingerprint, list_auth_requests, respond_auth_request,
 };
@@ -45,7 +50,7 @@ pub use client::{
     BitwardenClient, LoginSecrets, TwoFactorCallback, TwoFactorPrompt, TwoFactorProvider,
     TwoFactorSubmission,
 };
-pub use client_extra::encode_fido2_credentials;
+pub use fido2_encode::encode_fido2_credentials;
 pub use send_extra::{
     create_remote_file_send, create_remote_send_opts, edit_remote_send,
     remove_remote_send_password,

@@ -30,6 +30,25 @@ impl BitwardenClient {
         &self.transport.base_url
     }
 
+    /// 当当前会话尚未执行过 `/api/sync` 时，从持久化缓存灌入组织条目归属与集合 ID，
+    /// 防止直接更新组织条目时误按个人密钥加密或丢 `collectionIds`。
+    pub fn seed_org_metadata(
+        &mut self,
+        meta: &std::collections::BTreeMap<String, (String, Vec<String>)>,
+    ) {
+        if !self.org_cipher_ids.is_empty() || meta.is_empty() {
+            return;
+        }
+        for (cipher_id, (org_id, cols)) in meta {
+            if !org_id.is_empty() {
+                self.org_cipher_ids.insert(cipher_id.clone(), org_id.clone());
+            }
+            if !cols.is_empty() {
+                self.cipher_collections.insert(cipher_id.clone(), cols.clone());
+            }
+        }
+    }
+
     /// 使用持久化 `refresh_token` 恢复会话并立即调用 [`Self::refresh_login`]
     /// 换取新的 `access_token`（免重输主密码与 2FA）。
     ///
