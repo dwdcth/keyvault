@@ -300,6 +300,7 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     let seeded = app.cfg.auto_type_hotkey.clone();
     let mut hotkey_draft = ui.local_mut("desktop_at_hotkey", move || seeded, |s| s.clone());
     let mut apply_clicked = false;
+    let mut req_ax_clicked = false;
     ui.container(card).children(|ui| {
         ui.heading("Auto-Type");
 
@@ -359,14 +360,21 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         if cfg!(target_os = "macos") {
             let trusted = crate::autotype::is_accessibility_trusted();
             form_row(ui, tr("辅助功能权限"), |ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if trusted {
-                        ui.badge(tr("已授权")).success();
-                    } else {
-                        ui.badge(tr("未授权")).danger();
-                        if ui.button(tr("请求辅助功能权限")).outline().small().clicked() {
-                            crate::autotype::request_accessibility_permission();
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if trusted {
+                            ui.badge(tr("已授权")).success();
+                        } else {
+                            ui.badge(tr("未授权")).danger();
+                            if ui.button(tr("请求辅助功能权限")).outline().small().clicked() {
+                                req_ax_clicked = true;
+                            }
                         }
+                    });
+                    if !trusted {
+                        ui.text(tr("若更新覆盖安装后仍显示未授权，请在「系统设置 → 隐私与安全性 → 辅助功能」中移除旧项（−）再重新添加"))
+                            .text_sm()
+                            .muted();
                     }
                 });
             });
@@ -434,6 +442,16 @@ pub fn render_autotype_card(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .muted();
     });
     ui.local_mut("desktop_at_hotkey", String::new, |s| *s = hotkey_draft.clone());
+    if req_ax_clicked {
+        match crate::autotype::request_accessibility_permission() {
+            Ok(true) => app.toast_ok(tr("辅助功能权限已授权"), tr("现在可以直接使用自动输入功能")),
+            Ok(false) => app.toast_ok(
+                tr("已打开辅助功能设置"),
+                tr("请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选玄钥"),
+            ),
+            Err(e) => app.toast_err(tr("无法打开系统设置"), e),
+        }
+    }
     if apply_clicked {
         let draft = hotkey_draft.trim().to_owned();
         if platform::parse_shortcut(&draft).is_some() {

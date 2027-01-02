@@ -171,8 +171,8 @@ pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-pub fn request_accessibility_permission() {
-    unsafe {
+pub fn request_accessibility_permission() -> Result<bool, String> {
+    let trusted = unsafe {
         let keys = [kAXTrustedCheckOptionPrompt];
         let vals = [kCFBooleanTrue];
         let dict = CFDictionaryCreate(
@@ -184,10 +184,29 @@ pub fn request_accessibility_permission() {
             (&raw const kCFTypeDictionaryValueCallBacks).cast(),
         );
         if !dict.is_null() {
-            let _ = AXIsProcessTrustedWithOptions(dict);
+            let ok = AXIsProcessTrustedWithOptions(dict) != 0;
             CFRelease(dict);
+            ok
+        } else {
+            AXIsProcessTrusted() != 0
         }
+    };
+    if !trusted {
+        open_accessibility_settings()?;
     }
+    Ok(trusted)
+}
+
+fn open_accessibility_settings() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开系统设置：{e}"))
 }
 
 unsafe fn cf_str(s: &str) -> *const c_void {

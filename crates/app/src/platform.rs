@@ -307,7 +307,7 @@ pub fn build_tray_menu(locked: bool, close_to_tray: bool) -> TrayMenu {
         )
         .item(TrayItem::new("close_to_tray", crate::i18n::tr("关闭时驻留托盘")).checked(close_to_tray))
         .separator()
-        .item(TrayItem::new("quit", crate::i18n::tr("退出玄钥")))
+        .item(TrayItem::new("quit", crate::i18n::tr("完全退出玄钥")))
 }
 
 /// 剪贴板持久单例（Wave 8）：Wayland data-control 连接只建立一次复用——

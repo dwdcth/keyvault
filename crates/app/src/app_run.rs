@@ -295,6 +295,12 @@ impl App for KeyVaultApp {
                 cpui_desktop::TrayEvent::Menu(id) if id == "quit" => self.should_quit = true,
                 cpui_desktop::TrayEvent::Menu(id) if id == "lock" => self.lock_now(),
                 cpui_desktop::TrayEvent::Menu(id) if id == "open" => self.request_open_main(None),
+                cpui_desktop::TrayEvent::Menu(id) if id == "close_to_tray" => {
+                    self.set_close_tray = !self.set_close_tray;
+                    self.cfg.close_to_tray = self.set_close_tray;
+                    self.save_cfg();
+                    self.refresh_tray();
+                }
                 cpui_desktop::TrayEvent::Menu(_) => {}
                 // `TrayEvent` 为 non_exhaustive：未来新增事件静默忽略。
                 _ => {}
@@ -771,6 +777,9 @@ impl App for KeyVaultApp {
             crate::browser::stop_bridge(self);
             crate::ssh_agent_ui::stop(self);
             self.save_cfg();
+            self.tray = None;
+            self.shortcuts = None;
+            self.instance = None;
             app.quit();
         }
     }

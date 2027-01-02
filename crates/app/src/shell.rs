@@ -339,6 +339,7 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 let mut toggle_dark: Option<bool> = None;
                 let mut quick_lock = false;
+                let mut quit_completely = false;
                 let mut clear_clip_now = false;
                 let mut clipboard_left = 0_u64;
                 if let Some(deadline) = app.clipboard_deadline {
@@ -356,11 +357,12 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                     ui.text(tr("已解锁")).text_size(11).text_color(success);
                 });
                 divider_h(ui, border);
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                // 剪贴板状态单独一行，避免挤压下方操作按钮或换行。
+                ui.row().w_fill().items_center().children(|ui| {
                     if clipboard_left > 0 {
                         let warn_color = ui.theme().warning;
                         let (_, resp) = ui
-                            .container(Style::row().gap(6).items_center().px(4).py(2).rounded(4).bg(warn_color.alpha(0.10)))
+                            .container(Style::row().w_fill().gap(6).items_center().px(4).py(2).rounded(4).bg(warn_color.alpha(0.10)))
                             .children_with_response(|ui| {
                                 ui.icon(IconName::Clipboard).size(12).text_color(warn_color);
                                 ui.text(if is_en() {
@@ -369,18 +371,22 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                                     format!("剪贴板 {clipboard_left} 秒后清空")
                                 })
                                     .text_size(11)
-                                    .text_color(warn_color);
+                                    .text_color(warn_color)
+                                    .truncate()
+                                    .w_fill();
                             });
                         ui.tooltip(&resp, tr("点击立即清空剪贴板"));
                         if resp.clicked() {
                             clear_clip_now = true;
                         }
                     } else {
-                        ui.row().gap(6).items_center().children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
                             ui.icon(IconName::Clipboard).size(12);
-                            ui.text(tr("剪贴板干净")).text_size(11).muted();
+                            ui.text(tr("剪贴板干净")).text_size(11).muted().truncate().w_fill();
                         });
                     }
+                });
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.row().gap(4).items_center().children(|ui| {
                         // 明暗切换。
                         let dark_next = app.set_theme != keyvault_core::config::ThemeMode::Dark;
@@ -417,6 +423,22 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                             quick_lock = true;
                         }
                     });
+                    // 完全退出（不驻留托盘）。
+                    let quit_tip = if is_en() {
+                        format!("Quit KeyVault completely ({})", key_hint("Q"))
+                    } else {
+                        format!("完全退出玄钥（{}）", key_hint("Q"))
+                    };
+                    if ui
+                        .button(tr("完全退出"))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Power)
+                        .tooltip(&quit_tip)
+                        .clicked()
+                    {
+                        quit_completely = true;
+                    }
                 });
                 if let Some(dark_next) = toggle_dark {
                     // Wave 8：侧栏明暗切换立即持久化（此前只改草稿，重启
@@ -431,6 +453,9 @@ fn render_sidebar(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
                 }
                 if quick_lock {
                     app.lock_now();
+                }
+                if quit_completely {
+                    app.should_quit = true;
                 }
                 if clear_clip_now {
                     app.clear_clipboard_now();

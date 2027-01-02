@@ -149,10 +149,16 @@ pub fn is_wayland_session() -> bool {
     }
 }
 
-/// 请求 macOS 辅助功能权限弹窗；其余平台为空操作。
-pub fn request_accessibility_permission() {
+/// 请求 macOS 辅助功能权限弹窗并在未授权时打开系统设置页；其余平台返回 `Ok(true)`。
+pub fn request_accessibility_permission() -> Result<bool, String> {
     #[cfg(target_os = "macos")]
-    macos::request_accessibility_permission();
+    {
+        macos::request_accessibility_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(true)
+    }
 }
 
 /// 以条目默认/匹配关联序列触发自动输入。

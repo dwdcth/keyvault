@@ -1807,6 +1807,8 @@ Wayland 授权失败	Wayland authorization failed
 玄钥	KeyVault
 打开玄钥	Open KeyVault
 退出玄钥	Quit KeyVault
+完全退出玄钥	Quit KeyVault Completely
+完全退出	Quit
 玄钥 审批请求	KeyVault Approval Request
 玄钥安全提醒	KeyVault Security Alert
 开机自动启动	Launch at login
@@ -1835,3 +1837,9 @@ Wayland 授权失败	Wayland authorization failed
 资源库已拉取	Resource pack downloaded
 资源库已合并	Resource pack merged
 资源库 (.kvres) 同步未完成	Resource pack (.kvres) sync incomplete
+若更新覆盖安装后仍显示未授权，请在「系统设置 → 隐私与安全性 → 辅助功能」中移除旧项（−）再重新添加	If it still shows unauthorized after updating, remove the old entry (−) in System Settings → Privacy & Security → Accessibility and add it again
+辅助功能权限已授权	Accessibility permission granted
+现在可以直接使用自动输入功能	Auto-Type is ready to use
+已打开辅助功能设置	Opened Accessibility settings
+请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选玄钥	Enable KeyVault in System Settings → Privacy & Security → Accessibility
+无法打开系统设置	Unable to open System Settings
