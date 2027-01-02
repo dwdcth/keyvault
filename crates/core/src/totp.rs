@@ -31,19 +31,30 @@ pub fn remaining_secs(config: &TotpConfig, unix_time: u64) -> u32 {
 ///
 /// 支持的输入形态：
 /// - `otpauth://totp/Issuer:account?secret=...&digits=...&period=...&algorithm=...`
-/// - 裸 Base32 密钥（大小写均可，可带空白与 `=` 填充）→ SHA1 / 6 位 / 30 秒默认配置。
+///   （宽容兼容 issuer 大小写差异、10–15 字节短密钥如 GitHub 80-bit 密钥、以及空格/连字符分组）
+/// - 裸 Base32 密钥（大小写均可，可带空白、连字符与 `=` 填充）→ SHA1 / 6 位 / 30 秒默认配置。
 ///
-/// 算法参数缺省时按 SHA-1；密钥按 RFC 4226 要求至少 16 字节（128 位）。
+/// 算法参数缺省时按 SHA-1；最小密钥长度放宽至 10 字节（80 位，兼容 GitHub/Google/Bitwarden 常见密钥）。
+const MIN_SECRET_BYTES: usize = 10;
+
 pub fn parse_otpauth(url: &str) -> Result<TotpConfig, CoreError> {
     let input = url.trim();
     if let Ok(totp) = Totp::from_url(input) {
         return Ok(config_from_totp(&totp));
     }
+    if input.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("otpauth://")) {
+        return parse_otpauth_lenient(input);
+    }
 
     let bare = clean_base32(input);
+    if bare.is_empty() {
+        return Err(CoreError::Totp(
+            "无法解析为 otpauth URI 或 Base32 密钥".into(),
+        ));
+    }
     if let Ok(secret) = Secret::try_from_base32(bare.as_str()) {
         let byte_len = secret.as_bytes().len();
-        if byte_len >= 16 {
+        if byte_len >= MIN_SECRET_BYTES {
             return Ok(TotpConfig {
                 algorithm: TotpAlgorithm::Sha1,
                 digits: 6,
@@ -54,12 +65,124 @@ pub fn parse_otpauth(url: &str) -> Result<TotpConfig, CoreError> {
             });
         }
         return Err(CoreError::Totp(format!(
-            "TOTP 密钥过短：{byte_len} 字节（RFC 4226 要求至少 16 字节）"
+            "TOTP 密钥过短：{byte_len} 字节（至少需要 {MIN_SECRET_BYTES} 字节）"
         )));
     }
     Err(CoreError::Totp(
         "无法解析为 otpauth URI 或 Base32 密钥".into(),
     ))
+}
+
+/// 宽松解析 `otpauth://totp/...`：兼容 `totp-rs::from_url` 拒绝的真实站点形态
+/// （如 10 字节/16 字符 GitHub 密钥、`Github` vs `GitHub` issuer 大小写差异、
+/// `secret=` 含空格/连字符/填充符）。
+fn parse_otpauth_lenient(input: &str) -> Result<TotpConfig, CoreError> {
+    let parsed = url::Url::parse(input)
+        .map_err(|e| CoreError::Totp(format!("otpauth URI 解析失败：{e}")))?;
+    if !parsed.scheme().eq_ignore_ascii_case("otpauth") {
+        return Err(CoreError::Totp("非 otpauth scheme".into()));
+    }
+    if !parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("totp")) {
+        return Err(CoreError::Totp("仅支持 otpauth://totp URI".into()));
+    }
+
+    let raw_label = parsed.path().trim_start_matches('/');
+    let (label_issuer, label_account) = match raw_label.split_once(':') {
+        Some((iss, acc)) => (Some(percent_decode(iss)), percent_decode(acc.trim_start())),
+        None => (None, percent_decode(raw_label)),
+    };
+
+    let mut secret_b32: Option<String> = None;
+    let mut algorithm = TotpAlgorithm::Sha1;
+    let mut digits: u8 = 6;
+    let mut period: u16 = 30;
+    let mut query_issuer: Option<String> = None;
+
+    for (key, val) in parsed.query_pairs() {
+        match key.as_ref() {
+            "secret" => {
+                let cleaned = clean_base32(&val);
+                if !cleaned.is_empty() {
+                    secret_b32 = Some(cleaned);
+                }
+            }
+            "algorithm" => {
+                let up = val.trim().to_ascii_uppercase();
+                algorithm = match up.as_str() {
+                    "SHA256" => TotpAlgorithm::Sha256,
+                    "SHA512" => TotpAlgorithm::Sha512,
+                    _ => TotpAlgorithm::Sha1,
+                };
+            }
+            "digits" => {
+                if let Ok(d) = val.trim().parse::<u8>() {
+                    digits = normalize_digits(d);
+                }
+            }
+            "period" => {
+                if let Ok(p) = val.trim().parse::<u16>() {
+                    period = normalize_period(p);
+                }
+            }
+            "issuer" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    query_issuer = Some(trimmed.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let secret_str = secret_b32.ok_or_else(|| CoreError::Totp("otpauth URI 缺少 secret".into()))?;
+    let secret = Secret::try_from_base32(secret_str.as_str())
+        .map_err(|_| CoreError::Totp("otpauth URI 的 secret 不是合法 Base32".into()))?;
+    let byte_len = secret.as_bytes().len();
+    if byte_len < MIN_SECRET_BYTES {
+        return Err(CoreError::Totp(format!(
+            "TOTP 密钥过短：{byte_len} 字节（至少需要 {MIN_SECRET_BYTES} 字节）"
+        )));
+    }
+    let issuer = query_issuer.or_else(|| label_issuer.filter(|s| !s.is_empty()));
+    let account_name = (!label_account.is_empty()).then_some(label_account);
+
+    Ok(TotpConfig {
+        algorithm,
+        digits,
+        period,
+        secret: SecretString::new(secret_str),
+        issuer,
+        account_name,
+    })
+}
+
+/// 轻量 UTF-8 百分号解码（遇到非法 `%xx` 原样保留字节）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// 序列化为标准 otpauth URI：label = `issuer:account_name` 或 `account_name`，
@@ -101,9 +224,13 @@ fn our_algorithm(algorithm: RsAlgorithm) -> TotpAlgorithm {
     }
 }
 
-/// 密钥文本规范化：去除首尾空白与 `=` 填充、统一大写（Base32 解码要求）。
+/// 密钥文本规范化：去除空白、连字符与 `=` 填充、统一大写（Base32 解码要求）。
 fn clean_base32(secret: &str) -> String {
-    secret.trim().replace('=', "").to_ascii_uppercase()
+    secret
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '=')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// digits 归一化到 RFC 4226 允许的 6..=8，非法值回退默认 6。
@@ -314,10 +441,31 @@ mod tests {
         assert!(parse_otpauth("not a url at all").is_err());
         // http(s) 超链接不是 otpauth URI，也不是 Base32
         assert!(parse_otpauth("http://example.com").is_err());
-        // 密钥不足 16 字节
+        // 密钥不足 10 字节（TOOSHORT 仅 5 字节）
         assert!(parse_otpauth("otpauth://totp/x?secret=TOOSHORT").is_err());
-        assert!(parse_otpauth("JBSWY3DPEHPK3PXP").is_err());
+        assert!(parse_otpauth("TOOSHORT").is_err());
         assert!(parse_otpauth("").is_err());
+    }
+
+    #[test]
+    fn parse_otpauth_accepts_github_short_secret_spaces_and_issuer_case() {
+        // 16 位 Base32（10 字节 / 80-bit，GitHub 等常见格式）。
+        let bare = parse_otpauth("JBSWY3DPEHPK3PXP").expect("10 字节裸密钥应可解析");
+        assert_eq!(bare.secret.as_str(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(code(&bare, 59).len(), 6);
+
+        // 带空格/连字符分组的密钥（Bitwarden 常见手工录入格式）。
+        let spaced = parse_otpauth("jbsw y3dp-ehpk 3pxp").expect("分组密钥应可解析");
+        assert_eq!(spaced.secret.as_str(), "JBSWY3DPEHPK3PXP");
+
+        // label issuer 与 query issuer 大小写不同 + 10 字节短密钥（totp-rs::from_url 会拒绝）。
+        let uri = "otpauth://totp/Github:octocat%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+        let cfg = parse_otpauth(uri).expect("宽容 otpauth 解析应成功");
+        assert_eq!(cfg.secret.as_str(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(cfg.issuer.as_deref(), Some("GitHub"));
+        assert_eq!(cfg.account_name.as_deref(), Some("octocat@example.com"));
+        assert_eq!(cfg.digits, 6);
+        assert_eq!(cfg.period, 30);
     }
 
     #[test]

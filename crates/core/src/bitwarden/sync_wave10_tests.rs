@@ -301,3 +301,51 @@ fn per_account_mappings_and_mark_dirty_support_multi_bidirectional_accounts() {
     assert_eq!(vault.item_mapping("bw-2", "shared-1").unwrap().cipher_id, "cipher-b");
     assert!(vault.item_mapping("bw-2", "shared-1").unwrap().dirty);
 }
+
+#[test]
+fn apply_sync_backfills_missing_totp_on_same_revision_only_when_clean() {
+    let mut vault = vault_with_account();
+    let mut clean_item = plain_item("GitHub");
+    clean_item.id = "gh-1".to_owned();
+    clean_item.totp = None;
+    let mut dirty_item = plain_item("GitLab");
+    dirty_item.id = "gl-1".to_owned();
+    dirty_item.totp = None;
+    vault.items.push(clean_item);
+    vault.items.push(dirty_item);
+
+    set_mapping_for(&mut vault, "local-acc", "gh-1", "cipher-gh", ts(100));
+    set_mapping_for(&mut vault, "local-acc", "gl-1", "cipher-gl", ts(100));
+    mark_dirty(&mut vault, "gl-1");
+
+    let mut remote_gh = plain_item("GitHub");
+    remote_gh.totp = Some(crate::totp::parse_otpauth("JBSWY3DPEHPK3PXP").unwrap());
+    let mut remote_gl = plain_item("GitLab");
+    remote_gl.totp = Some(crate::totp::parse_otpauth("JBSWY3DPEHPK3PXP").unwrap());
+    let remote = DecryptedSync {
+        profile_id: "p".to_owned(),
+        folders: vec![],
+        items: vec![remote_gh, remote_gl],
+        mappings: vec![
+            CipherMapping {
+                cipher_id: "cipher-gh".to_owned(),
+                revision_date: ts(100),
+                dirty: false,
+            },
+            CipherMapping {
+                cipher_id: "cipher-gl".to_owned(),
+                revision_date: ts(100),
+                dirty: false,
+            },
+        ],
+        passkeys: vec![],
+        equivalent_domains: vec![],
+        domains_from_remote: false,
+        skipped_ciphers: 0,
+    };
+
+    let report = apply_sync(&mut vault, "local-acc", &remote);
+    assert_eq!(report.updated, 1);
+    assert!(vault.item("gh-1").unwrap().totp.is_some(), "非脏同版本条目应回填缺失 TOTP");
+    assert!(vault.item("gl-1").unwrap().totp.is_none(), "脏条目不得被静默回填");
+}

@@ -602,6 +602,15 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
             };
             vault.set_item_mapping(account_id, &local_id, updated_map);
             report.updated += 1;
+        } else if remote_map.revision_date == mapping.revision_date
+            && let Some(&idx) = item_index.get(local_id.as_str())
+            && vault.items[idx].totp.is_none()
+            && remote_item.totp.is_some()
+        {
+            // 历史同步曾因 TOTP 解析过严把有效远端密钥丢为 None：同版本非脏条目自动回填。
+            vault.items[idx].totp = remote_item.totp.clone();
+            vault.items[idx].updated_at = Utc::now();
+            report.updated += 1;
         } else {
             // 远端未变且本地非脏 → 不变。
             report.unchanged += 1;
