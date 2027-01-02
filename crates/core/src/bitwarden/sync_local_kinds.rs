@@ -120,7 +120,7 @@ pub(crate) fn encode_local_kind_fields(
 }
 
 /// 取出首个匹配 `label` 的字段值并从列表中移除（重复标签保留后续作为用户自定义字段）。
-fn take_first(fields: &mut Vec<CustomField>, consumed: &mut Vec<bool>, label: &str) -> String {
+fn take_first(fields: &mut [CustomField], consumed: &mut [bool], label: &str) -> String {
     if let Some((idx, _)) = fields
         .iter()
         .enumerate()

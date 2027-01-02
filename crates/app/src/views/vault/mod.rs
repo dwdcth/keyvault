@@ -482,6 +482,7 @@ fn item_table_hl(
         .table(cols, rows.len())
         .h(table_h)
         .row_height(row_h)
+        .striped()
         .selected(&mut row_selected)
         .show(|row, idx| {
             let r = &rows[idx];

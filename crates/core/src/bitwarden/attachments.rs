@@ -5,6 +5,10 @@
 //! - 临时明文与随机附件密钥以 `Zeroizing` 保护，出作用域自动擦除；
 //! - multipart `filename` 清洗 CR/LF 与 `\` / `"`，防头注入。
 
+use std::collections::HashSet;
+use std::io::Read as _;
+use std::time::Duration;
+
 use rand::RngExt;
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -17,6 +21,9 @@ use super::enc::{EncString, UserKey};
 
 const ENC_BUF_CBC_ONLY: u8 = 0x00;
 const ENC_BUF_CBC_HMAC: u8 = 0x02;
+/// Bitwarden 官方附件体积上限缓冲（默认 550 MiB）。
+pub const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 550 * 1024 * 1024;
+const ENC_BUF_OVERHEAD_BYTES: u64 = 4096;
 
 /// 加密二进制载荷为官方 EncBuffer `0x02 || iv(16) || mac(32) || aes256_cbc_pkcs7(ct)`。
 pub fn encrypt_enc_buffer(key: &UserKey, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
@@ -98,11 +105,31 @@ fn is_same_origin(base_url: &str, target: &url::Url) -> bool {
 fn validate_external_url(url: &url::Url) -> Result<(), CoreError> {
     match url.scheme() {
         "https" if url.has_host() => Ok(()),
+        #[cfg(test)]
         "http" if matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) => Ok(()),
         other => Err(CoreError::Other(format!(
             "拒绝向不安全的外部附件地址发请求（scheme={other}）"
         ))),
     }
+}
+
+fn build_transfer_http(validate_redirects: bool) -> Result<reqwest::blocking::Client, CoreError> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .timeout(Duration::from_secs(1800));
+    if validate_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            match validate_external_url(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(e) => attempt.error(e),
+            }
+        }));
+    }
+    builder.build().map_err(io_err)
 }
 
 fn unwrap_attachment_key(cipher_key: &UserKey, key_enc: &str) -> Result<UserKey, CoreError> {
@@ -182,32 +209,56 @@ impl BitwardenClient {
         serde_json::from_str(&text).map_err(CoreError::from)
     }
 
-    fn download_raw_bytes(&self, raw_url: &str) -> Result<Result<Vec<u8>, u16>, CoreError> {
+    fn download_raw_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: u64,
+    ) -> Result<Result<Vec<u8>, u16>, CoreError> {
         let target = resolve_download_url(&self.transport.base_url, raw_url)?;
         let resp = if is_same_origin(&self.transport.base_url, &target) {
             let token = self.require_token()?;
-            self.http.get(target).bearer_auth(token).send().map_err(io_err)?
+            let http = build_transfer_http(false)?;
+            http.get(target).bearer_auth(token).send().map_err(io_err)?
         } else {
             validate_external_url(&target)?;
-            let ext_http = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .map_err(io_err)?;
+            let ext_http = build_transfer_http(true)?;
             ext_http.get(target).send().map_err(io_err)?
         };
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
             return Ok(Err(status));
         }
-        let bytes = resp.bytes().map_err(io_err)?;
-        Ok(Ok(bytes.to_vec()))
+        let wire_limit = max_bytes.saturating_add(ENC_BUF_OVERHEAD_BYTES);
+        if let Some(len) = resp.content_length()
+            && len > wire_limit
+        {
+            return Err(CoreError::Other("附件体积超出上限".into()));
+        }
+        let mut buf = Vec::new();
+        resp.take(wire_limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(CoreError::Io)?;
+        if buf.len() as u64 > wire_limit {
+            return Err(CoreError::Other("附件体积超出上限".into()));
+        }
+        Ok(Ok(buf))
     }
 
-    /// 下载并解密 Bitwarden 附件明文字节。
+    /// 下载并解密 Bitwarden 附件明文字节（使用默认上限）。
     pub fn download_attachment(
         &self,
         cipher_id: &str,
         att: &RemoteAttachment,
+    ) -> Result<Vec<u8>, CoreError> {
+        self.download_attachment_with_limit(cipher_id, att, DEFAULT_MAX_ATTACHMENT_BYTES)
+    }
+
+    /// 下载并解密 Bitwarden 附件明文字节，按 `max_bytes` 实施流式与解密后双重上限校验。
+    pub fn download_attachment_with_limit(
+        &self,
+        cipher_id: &str,
+        att: &RemoteAttachment,
+        max_bytes: u64,
     ) -> Result<Vec<u8>, CoreError> {
         let mut url = att.url.clone();
         let mut key_enc = att.key_enc.clone();
@@ -219,7 +270,7 @@ impl BitwardenClient {
         let first_url = url
             .as_deref()
             .ok_or_else(|| CoreError::Format("附件缺少下载 URL".into()))?;
-        let encrypted = match self.download_raw_bytes(first_url)? {
+        let encrypted = match self.download_raw_bytes(first_url, max_bytes)? {
             Ok(bytes) => bytes,
             Err(status @ (401 | 403 | 404)) => {
                 // 预签名 URL 可能过期，刷新一次元数据重试。
@@ -230,7 +281,7 @@ impl BitwardenClient {
                 let retry_url = fresh.url.ok_or_else(|| {
                     CoreError::Other(format!("下载附件失败: HTTP {status}，且刷新元数据未返回 URL"))
                 })?;
-                match self.download_raw_bytes(&retry_url)? {
+                match self.download_raw_bytes(&retry_url, max_bytes)? {
                     Ok(bytes) => bytes,
                     Err(code) => {
                         return Err(CoreError::Other(format!("下载附件失败: HTTP {code}")));
@@ -247,7 +298,11 @@ impl BitwardenClient {
             Some(raw_k) => unwrap_attachment_key(&cipher_key, raw_k)?,
             None => cipher_key,
         };
-        decrypt_enc_buffer(&att_key, &encrypted)
+        let plain = decrypt_enc_buffer(&att_key, &encrypted)?;
+        if plain.len() as u64 > max_bytes {
+            return Err(CoreError::Other("附件体积超出上限".into()));
+        }
+        Ok(plain)
     }
 
     /// 加密并上传附件至 Bitwarden（优先 v2 Direct/Azure，404/405 自动回退旧版 v1）。
@@ -288,7 +343,7 @@ impl BitwardenClient {
             .attachment_id
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| CoreError::Format("附件 v2 响应缺少 attachmentId".into()))?;
-        match created.file_upload_type.unwrap_or(0) {
+        let upload_res: Result<(), CoreError> = match created.file_upload_type.unwrap_or(0) {
             0 => {
                 let boundary = format!("keyvault-att-{}", uuid::Uuid::new_v4());
                 let mut body = Vec::new();
@@ -302,15 +357,15 @@ impl BitwardenClient {
                 );
                 body.extend_from_slice(&enc_buf);
                 body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-                let resp = self
-                    .http
+                let transfer = build_transfer_http(false)?;
+                let resp = transfer
                     .post(self.transport.cipher_attachment_url(cipher_id, &attachment_id))
                     .bearer_auth(token)
                     .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
                     .body(body)
                     .send()
                     .map_err(io_err)?;
-                let _ = ensure_success("上传附件内容", resp)?;
+                ensure_success("上传附件内容", resp).map(|_| ())
             }
             1 => {
                 let upload_url = created
@@ -320,10 +375,7 @@ impl BitwardenClient {
                     .ok_or_else(|| CoreError::Format("Azure 附件上传响应缺少 url".into()))?;
                 let parsed = resolve_download_url(&self.transport.base_url, upload_url)?;
                 validate_external_url(&parsed)?;
-                let ext_http = reqwest::blocking::Client::builder()
-                    .timeout(std::time::Duration::from_secs(60))
-                    .build()
-                    .map_err(io_err)?;
+                let ext_http = build_transfer_http(true)?;
                 let resp = ext_http
                     .put(parsed)
                     .header("x-ms-blob-type", "BlockBlob")
@@ -331,11 +383,16 @@ impl BitwardenClient {
                     .body(enc_buf)
                     .send()
                     .map_err(io_err)?;
-                let _ = ensure_success("Azure Blob 上传附件", resp)?;
+                ensure_success("Azure Blob 上传附件", resp).map(|_| ())
             }
-            other => {
-                return Err(CoreError::Other(format!("不支持的附件上传方式: fileUploadType={other}")));
-            }
+            other => Err(CoreError::Other(format!(
+                "不支持的附件上传方式: fileUploadType={other}"
+            ))),
+        };
+        if let Err(err) = upload_res {
+            // 内容上传失败时尽力删除远端已初始化的孤儿附件记录。
+            let _ = self.delete_attachment(cipher_id, &attachment_id);
+            return Err(err);
         }
         Ok(attachment_id)
     }
@@ -348,6 +405,17 @@ impl BitwardenClient {
         enc_buf: Vec<u8>,
     ) -> Result<String, CoreError> {
         let token = self.require_token()?;
+        let before_ids: HashSet<String> = self
+            .http
+            .get(self.transport.cipher_url(Some(cipher_id)))
+            .bearer_auth(token)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.text().ok())
+            .and_then(|text| serde_json::from_str::<CipherAttachmentsOnly>(&text).ok())
+            .map(|parsed| parsed.attachments.into_iter().map(|a| a.id).collect())
+            .unwrap_or_default();
         let boundary = format!("keyvault-att-legacy-{}", uuid::Uuid::new_v4());
         let mut body = Vec::new();
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -363,8 +431,8 @@ impl BitwardenClient {
         );
         body.extend_from_slice(&enc_buf);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let resp = self
-            .http
+        let transfer = build_transfer_http(false)?;
+        let resp = transfer
             .post(self.transport.cipher_attachment_legacy_url(cipher_id))
             .bearer_auth(token)
             .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
@@ -375,7 +443,9 @@ impl BitwardenClient {
         let parsed: CipherAttachmentsOnly = serde_json::from_str(&text).map_err(CoreError::from)?;
         parsed
             .attachments
-            .last()
+            .iter()
+            .find(|a| !before_ids.contains(&a.id))
+            .or_else(|| parsed.attachments.last())
             .map(|a| a.id.clone())
             .ok_or_else(|| CoreError::Format("旧版附件上传响应未包含附件 ID".into()))
     }

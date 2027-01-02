@@ -231,4 +231,6 @@ pub struct RemoteAttachment {
     pub key_enc: Option<String>,
     /// 下载 URL（`None` 时需先调 `GET /api/ciphers/{cid}/attachment/{aid}` 获取）。
     pub url: Option<String>,
+    /// 文件名解密失败时的占位标记（保留 ID 防 reconcile 误删本地副本，但不触发重复下载）。
+    pub name_fallback: bool,
 }

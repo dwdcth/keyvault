@@ -364,10 +364,10 @@ fn render_row(ui: &mut Ui<'_>, r: &mut KindRow<'_>, submitted: &mut bool) {
             ui.textarea(r.value).placeholder(tr(placeholder)).multiline(min_r).max_rows(max_r).w_fill();
         }),
         RowStyle::MonoArea(placeholder, min_r, max_r) => super::modals::label_row(ui, label, |ui| {
-            ui.textarea(r.value).placeholder(tr(placeholder)).multiline(min_r).max_rows(max_r).w_fill().mono();
+            ui.textarea(r.value).placeholder(tr(placeholder)).multiline(min_r).max_rows(max_r).break_anywhere().w_fill().mono();
         }),
         RowStyle::Area(placeholder, h) => super::modals::label_row(ui, label, |ui| {
-            ui.textarea(r.value).placeholder(tr(placeholder)).h(h).w_fill().mono();
+            ui.textarea(r.value).placeholder(tr(placeholder)).h(h).break_anywhere().w_fill().mono();
         }),
     }
 }
@@ -584,7 +584,15 @@ pub fn render_field_rows(app: &mut KeyVaultApp, ui: &mut Ui<'_>, submitted: &mut
                             *submitted |= ui.text_input(&mut fd.value).password().revealable().w_fill().response().submitted();
                         }
                         FieldKindSel::Text => {
-                            ui.textarea(&mut fd.value).multiline(1).max_rows(5).w_fill();
+                            if fd.value.contains('\n') || fd.value.chars().count() > 80 {
+                                ui.key("ta", |ui| {
+                                    ui.textarea(&mut fd.value).multiline(2).max_rows(5).break_anywhere().w_fill();
+                                });
+                            } else {
+                                ui.key("ti", |ui| {
+                                    *submitted |= ui.text_input(&mut fd.value).w_fill().response().submitted();
+                                });
+                            }
                         }
                     }
                 });

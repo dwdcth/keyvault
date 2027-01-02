@@ -222,6 +222,7 @@ impl KeyVaultApp {
         crate::views::settings_crypto::clear_on_lock();
         crate::views::modals_account_edit::clear_on_lock();
         crate::views::modals_auth_request::clear_on_lock();
+        crate::views::accounts_sync::clear_att_on_lock();
         crate::favicons::clear_on_lock();
         crate::brand_icons::clear_on_lock();
         crate::respack_store::clear_on_lock();

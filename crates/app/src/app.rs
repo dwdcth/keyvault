@@ -460,6 +460,9 @@ impl KeyVaultApp {
             .appearance(appearance)
             .themes(light, dark)
             .app_id(platform::APP_ID)
+            .pause_loading_when_unfocused(true)
+            .popups_outside(true)
+            .spare_surface_idle_timeout(std::time::Duration::from_millis(500))
     }
 
     /// 推入一条 Toast。

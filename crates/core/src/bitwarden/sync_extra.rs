@@ -152,9 +152,15 @@ pub(crate) fn parse_openssh_pubkey_meta(public_key: &str) -> (String, String) {
 pub(crate) fn merge_item_kind(local: &mut ItemKind, remote: &ItemKind) {
     match (local, remote) {
         (ItemKind::SshKey(loc), ItemKind::SshKey(rem)) => {
-            loc.public_key = rem.public_key.clone();
-            loc.private_key = rem.private_key.clone();
-            loc.fingerprint = rem.fingerprint.clone();
+            if !rem.public_key.is_empty() {
+                loc.public_key = rem.public_key.clone();
+            }
+            if !rem.private_key.is_empty() {
+                loc.private_key = rem.private_key.clone();
+            }
+            if !rem.fingerprint.is_empty() {
+                loc.fingerprint = rem.fingerprint.clone();
+            }
             if !rem.key_type.is_empty() {
                 loc.key_type = rem.key_type.clone();
             }
@@ -190,7 +196,7 @@ pub(crate) fn merge_item_kind(local: &mut ItemKind, remote: &ItemKind) {
     }
 }
 
-/// 解密 cipher 附件列表（单附件文件名解密失败则跳过该附件，不毁掉整条目）。
+/// 解密 cipher 附件列表（单附件文件名解密失败则以占位符保留 ID，防 reconcile 误删本地副本）。
 pub(crate) fn decode_attachments(
     key: &UserKey,
     dtos: Option<&[super::dto_extra::AttachmentDto]>,
@@ -204,16 +210,17 @@ pub(crate) fn decode_attachments(
             if id.is_empty() {
                 return None;
             }
-            let name = dec(key, dto.file_name.as_deref())?;
-            if name.trim().is_empty() {
-                return None;
-            }
+            let (name, name_fallback) = match dec(key, dto.file_name.as_deref()) {
+                Some(n) if !n.trim().is_empty() => (n, false),
+                _ => (format!("attachment-{id}"), true),
+            };
             Some(super::dto_extra::RemoteAttachment {
                 id: id.to_owned(),
                 name,
                 size_bytes: dto.size.unwrap_or(0),
                 key_enc: dto.key.clone().filter(|s| !s.trim().is_empty()),
                 url: dto.url.clone().filter(|s| !s.trim().is_empty()),
+                name_fallback,
             })
         })
         .collect()

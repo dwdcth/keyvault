@@ -222,6 +222,25 @@ fn export_offscreen_screenshots() {
         assert!(file.is_file());
     }
 
+    // ===== 条目编辑弹窗（英文 locale，验证 2×5 类型芯片无裁切）=====
+    {
+        crate::i18n::set_lang("en-US");
+        let mut app = make_demo_app(Tab::Vault, false);
+        let id = app.vault.as_ref().map(|v| v.items[0].id.clone()).unwrap_or_default();
+        app.open_edit(Some(&id));
+        let file = out.join("modal_edit_en_light.png");
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("离屏目标创建失败");
+        let mut ctx = Context::new(crate::theme::build_theme(false, app.set_accent, app.set_compact));
+        let _ = ctx.frame(&mut target, &mut app);
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        save_png(target.snapshot(), &file);
+        crate::i18n::set_lang("zh-CN");
+        assert!(file.is_file());
+    }
+
     // ===== 锁定页（多历史密码库下拉框）=====
     {
         let mut app = make_demo_app(Tab::Vault, false);

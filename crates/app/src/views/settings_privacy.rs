@@ -202,7 +202,7 @@ fn render_attachment_limit(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
 
         form_row(ui, tr("上限（MiB）"), |ui| {
             // 滑条本身维护草稿值；退出卡片后与配置比较落盘（见下方）。
-            ui.slider(&mut max_mb, 1..=256).w(200);
+            ui.slider(&mut max_mb, 1..=256).w(200).value_tooltip();
             ui.text(if is_en() {
                 format!("Current {max_mb} MiB")
             } else {

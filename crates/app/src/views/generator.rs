@@ -483,7 +483,7 @@ fn passphrase_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) 
         ui.heading(tr("助记词选项"));
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.text(tr("词数")).text_sm().muted().w(72);
-            if ui.slider(&mut app.gen_pp_words, 3..=12).w(200).changed() { *dirty = true; }
+            if ui.slider(&mut app.gen_pp_words, 3..=12).w(200).value_tooltip().changed() { *dirty = true; }
             let words_text = if is_en() {
                 format!("Current: {} words · {active_label} ({active_size} words)", app.gen_pp_words)
             } else {
@@ -544,7 +544,7 @@ fn pin_options(app: &mut KeyVaultApp, ui: &mut Ui<'_>, dirty: &mut bool) {
         // 位数。
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.text(tr("位数")).text_sm().muted().w(72);
-            if ui.slider(&mut app.gen_pin_len, 4..=12).w(200).changed() {
+            if ui.slider(&mut app.gen_pin_len, 4..=12).w(200).value_tooltip().changed() {
                 *dirty = true;
             }
             let pin_text = if is_en() {

@@ -187,8 +187,6 @@ struct FoldersUi {
     reparent: String,
     /// 合并目标。
     merge_into: String,
-    /// 删除二次确认。
-    confirm_delete: bool,
 }
 
 /// 文件夹管理 sheet（`modals::render_all` 每帧声明；未打开时零输出）。
@@ -260,7 +258,6 @@ fn tree_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
         }
         if let Some(id) = pending_sel {
             st.sel = id;
-            st.confirm_delete = false;
             // 选中即回填重命名缓冲（P1-10：与新建缓冲拆分）与父级下拉初值。
             let picked = app
                 .vault
@@ -280,11 +277,18 @@ fn new_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) {
     ui.text(tr("新建文件夹")).text_sm().font_semibold();
     let parent_opts = parent_options(app, None);
     ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text_input(&mut st.name_buf)
+        let enter = ui
+            .text_input(&mut st.name_buf)
             .placeholder(tr("文件夹名称"))
-            .w_fill();
+            .w_fill()
+            .response()
+            .submitted();
         ui.select(&mut st.new_parent, &parent_opts).w(140).changed();
-        if ui.button(tr("新建")).primary().small().icon(IconName::FolderPlus).clicked() {
+        let clicked = ui.button(tr("新建")).primary().small().icon(IconName::FolderPlus).clicked();
+        if clicked || enter {
+            if enter {
+                ui.request_repaint();
+            }
             create_folder(app, st);
         }
     });
@@ -306,8 +310,12 @@ fn selected_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) 
     // 重命名（P1-10：改用独立的 rename_buf，不再与新建框共用草稿）。
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text(tr("重命名")).text_sm().muted().w(64);
-        ui.text_input(&mut st.rename_buf).w_fill();
-        if ui.button(tr("改名")).outline().small().icon(IconName::Edit).clicked() {
+        let enter = ui.text_input(&mut st.rename_buf).w_fill().response().submitted();
+        let clicked = ui.button(tr("改名")).outline().small().icon(IconName::Edit).clicked();
+        if clicked || enter {
+            if enter {
+                ui.request_repaint();
+            }
             rename_folder(app, st);
         }
     });
@@ -330,25 +338,26 @@ fn selected_section(app: &mut KeyVaultApp, ui: &mut Ui<'_>, st: &mut FoldersUi) 
             merge_folder(app, st);
         }
     });
-    // 删除（二次确认）。
-    if !st.confirm_delete {
-        ui.row().w_fill().gap(8).children(|ui| {
-            if ui.button(tr("删除文件夹")).danger().small().icon(IconName::Trash).clicked() {
-                st.confirm_delete = true;
-            }
-        });
-    } else {
-        ui.alert(tr("确认删除该文件夹？其中的条目与子文件夹将上移一层。")).warning();
-        ui.row().w_fill().gap(8).justify_end().children(|ui| {
-            if ui.button(tr("取消")).outline().small().clicked() {
-                st.confirm_delete = false;
-            }
-            if ui.button(tr("确认删除")).danger().small().clicked() {
-                delete_folder(app, st);
-                st.confirm_delete = false;
-            }
-        });
-    }
+    // 删除（CPUI 0.5.0 原生 popconfirm 确认浮泡）。
+    ui.row().w_fill().gap(8).children(|ui| {
+        let del = ui
+            .button(tr("删除文件夹"))
+            .danger()
+            .small()
+            .icon(IconName::Trash)
+            .response();
+        if ui
+            .popconfirm(&del, tr("确认删除该文件夹？"))
+            .description(tr("其中的条目与子文件夹将上移一层。"))
+            .cancel(tr("取消"))
+            .confirm(tr("确认删除"))
+            .danger()
+            .side(cpui::Side::Top)
+            .confirmed()
+        {
+            delete_folder(app, st);
+        }
+    });
 }
 
 /// 父级下拉选项：根 + 全部文件夹；`exclude_and_below` 给出时排除自身与
@@ -452,6 +461,22 @@ fn would_cycle(vault: &Vault, id: &str, new_parent: &str) -> bool {
 
 // ===== 动作（本地生效 + 落盘 + 远端提示）=====
 
+fn warn_readonly_if_bw(app: &mut KeyVaultApp) {
+    let is_readonly_bw = app.bw_session.is_some()
+        && app.bw_session_account.as_deref().is_some_and(|acc| {
+            app.vault.as_ref().is_some_and(|v| {
+                v.sync_mode(acc) == keyvault_core::model::SyncMode::ReadOnly
+            })
+        });
+    if is_readonly_bw {
+        app.push_toast(
+            ToastTone::Info,
+            tr("仅本地生效"),
+            tr("当前账户为只读模式，文件夹改动不会推送到远端"),
+        );
+    }
+}
+
 fn create_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     let name = st.name_buf.trim().to_owned();
     if name.is_empty() {
@@ -473,6 +498,7 @@ fn create_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     // 远端创建异步卸载（携带父/子斜杠路径）；返回的远端 UUID 回写本地 id。
     let full_path = remote_folder_path(app, &id, &name);
     spawn_remote_op(app, RemoteOp::Create, &id, &full_path);
+    warn_readonly_if_bw(app);
     let msg = if is_en() { format!("Created \"{name}\"") } else { format!("已新建「{name}」") };
     persist(app, &msg);
 }
@@ -499,6 +525,7 @@ fn rename_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     if renamed {
         let full_path = remote_folder_path(app, &sel, &name);
         spawn_remote_op(app, RemoteOp::Rename, &sel, &full_path);
+        warn_readonly_if_bw(app);
         let msg = if is_en() { format!("Renamed to \"{name}\"") } else { format!("已重命名为「{name}」") };
         persist(app, &msg);
     }
@@ -532,6 +559,7 @@ fn reparent_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
             spawn_remote_op(app, RemoteOp::Rename, &fid, &path);
         }
     }
+    warn_readonly_if_bw(app);
     persist(app, tr("已调整父级"));
 }
 
@@ -556,13 +584,7 @@ fn merge_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
         spawn_remote_op(app, RemoteOp::Delete, &src, "");
         persist(app, tr("合并完成：条目已标记同步，远端源文件夹已排入删除"));
     } else {
-        if app.bw_session.is_some() {
-            app.push_toast(
-                ToastTone::Info,
-                tr("仅本地生效"),
-                tr("当前账户为只读模式，未删除远端文件夹"),
-            );
-        }
+        warn_readonly_if_bw(app);
         persist(app, tr("合并完成：条目与子文件夹已迁移"));
     }
 }
@@ -612,6 +634,7 @@ fn delete_folder(app: &mut KeyVaultApp, st: &mut FoldersUi) {
     }
     st.sel.clear();
     spawn_remote_op(app, RemoteOp::Delete, &sel, "");
+    warn_readonly_if_bw(app);
     persist(app, tr("文件夹已删除（条目上移一层）"));
 }
 

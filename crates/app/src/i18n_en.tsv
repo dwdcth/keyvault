@@ -606,6 +606,7 @@ YYYY-MM-DD（留空不过期）	YYYY-MM-DD (blank = no expiry)
 当前用户名生成器配置不完整，已临时使用默认词组规则	Current username generator config is incomplete; temporarily used default word rules.
 当前自定义图标	Current custom icon
 当前账户为只读模式，未删除远端文件夹	Account is read-only; remote folder was not deleted.
+当前账户为只读模式，文件夹改动不会推送到远端	Account is read-only; folder changes will not be pushed to remote
 彻底删除条目	Delete Item Permanently
 待处理冲突已保留，可从密码库顶部提示栏继续	Pending conflicts kept. Resume from the banner at the top of the Vault.
 待审批	Pending
@@ -733,6 +734,8 @@ YYYY-MM-DD（留空不过期）	YYYY-MM-DD (blank = no expiry)
 确认切换	Confirm switch
 确认删除	Confirm delete
 确认删除该文件夹？其中的条目与子文件夹将上移一层。	Delete this folder? Its items and subfolders will move up one level.
+确认删除该文件夹？	Delete this folder?
+其中的条目与子文件夹将上移一层。	Its items and subfolders will move up one level.
 确认批准登录	Confirm & approve login
 确认登录	Confirm sign-in
 移入回收站或确认彻底删除	Move to Trash or confirm permanent delete

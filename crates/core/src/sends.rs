@@ -180,6 +180,7 @@ pub(crate) fn decrypt_send_values(
     for dto in dtos {
         let key = match private_key {
             Some(pk) => decrypt_send_key(dto.key.as_deref(), pk, user_key),
+            // 传入 None 会回退至 user_key 并跳过 RSA 包装的 Send key；持有 RSA 私钥的调用方应传 Some(pk)。
             None => std::borrow::Cow::Borrowed(user_key),
         };
         let Some(name) = decrypt_field(&key, &dto.name) else {

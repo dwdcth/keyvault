@@ -451,7 +451,7 @@ fn render_new_form(
         let mut days = app.send_draft.expires_days.max(1);
         form_row(ui, tr("有效天数"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                if ui.slider(&mut days, 1..=7).w(220).changed() {
+                if ui.slider(&mut days, 1..=7).w(220).value_tooltip().changed() {
                     app.send_draft.expires_days = days;
                 }
                 let d = app.send_draft.expires_days.max(1);
@@ -464,7 +464,7 @@ fn render_new_form(
         let mut max_accesses = app.send_draft.max_accesses.max(1);
         form_row(ui, tr("最大访问"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                if ui.slider(&mut max_accesses, 1..=10).w(220).changed() {
+                if ui.slider(&mut max_accesses, 1..=10).w(220).value_tooltip().changed() {
                     app.send_draft.max_accesses = max_accesses;
                 }
                 let m = app.send_draft.max_accesses.max(1);
@@ -643,7 +643,7 @@ fn render_file_send(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut days = form.days.max(1);
         form_row(ui, tr("有效天数"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                if ui.slider(&mut days, 1..=30).w(220).changed() {
+                if ui.slider(&mut days, 1..=30).w(220).value_tooltip().changed() {
                     form.days = days;
                 }
                 let d = form.days.max(1);
@@ -654,7 +654,7 @@ fn render_file_send(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut max_accesses = form.max_accesses.max(1);
         form_row(ui, tr("最大访问"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                if ui.slider(&mut max_accesses, 1..=10).w(220).changed() {
+                if ui.slider(&mut max_accesses, 1..=10).w(220).value_tooltip().changed() {
                     form.max_accesses = max_accesses;
                 }
                 let m = form.max_accesses.max(1);

@@ -107,22 +107,23 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
             comment,
             certificate,
         } => {
-            // 公钥（完整自动换行展示 + 复制）。
-            ui.row().w_fill().gap(10).items_start().children(|ui| {
-                ui.text(tr("公钥")).text_sm().muted().w(LABEL_W);
-                ui.text(public_key).text_sm().mono().w_fill().selectable();
-                if ui.button("").ghost().small().icon_only().icon(IconName::Copy).tooltip(tr("复制公钥")).clicked() {
-                    app.copy_secret(public_key, tr("SSH 公钥"));
-                }
-            });
+            // 公钥（长文本/多行进滚动等宽框，否则行内自动换行 + 复制）。
+            if public_key.lines().count() > 3 || public_key.chars().count() > 300 {
+                pem_block_row(app, ui, tr("公钥"), tr("SSH 公钥"), public_key);
+            } else {
+                ui.row().w_fill().gap(10).items_start().children(|ui| {
+                    ui.text(tr("公钥")).text_sm().muted().w(LABEL_W);
+                    ui.text(public_key).text_sm().mono().w_fill().selectable();
+                    if ui.button("").ghost().small().icon_only().icon(IconName::Copy).tooltip(tr("复制公钥")).clicked() {
+                        app.copy_secret(public_key, tr("SSH 公钥"));
+                    }
+                });
+            }
             labeled_copy_row(app, ui, d, tr("指纹"), fingerprint, tr("SSH 指纹"));
             if !comment.is_empty() {
                 labeled_copy_row(app, ui, d, tr("注释"), comment, tr("密钥注释"));
             }
             secret_row(app, ui, d, "私钥", "SSH 私钥", private_key);
-            if row_visible(app, d, "私钥") {
-                mono_scroll_box(ui, private_key);
-            }
             if !certificate.is_empty() {
                 pem_block_row(app, ui, tr("证书"), tr("SSH 证书"), certificate);
             }
@@ -142,9 +143,6 @@ pub(super) fn kind_fields(app: &mut KeyVaultApp, ui: &mut Ui<'_>, d: &DetailView
                 pem_block_row(app, ui, tr("公钥 Armor"), tr("GPG 公钥"), public_pem);
             }
             secret_row(app, ui, d, "私钥 Armor", "GPG 私钥", private_pem);
-            if row_visible(app, d, "私钥 Armor") {
-                mono_scroll_box(ui, private_pem);
-            }
         }
         KindView::Env { vars } => {
             for (key, value) in vars {
@@ -282,13 +280,13 @@ pub(super) fn labeled_copy_row(
     copy_label: &str,
 ) {
     let gate_placeholder = d.reprompt && value.contains('{');
-    let is_multiline = value.lines().count() > 3;
+    let use_scroll = value.lines().count() > 3 || value.chars().count() > 300;
     let is_long = value.contains('\n') || value.chars().count() > 56;
     let mut want_copy = false;
     let tip = if is_en() { format!("Click to copy {copy_label}") } else { format!("点击复制{copy_label}") };
     ui.row().w_fill().gap(10).items_start().children(|ui| {
         ui.text(label).text_sm().muted().w(LABEL_W);
-        if is_multiline {
+        if use_scroll {
             ui.spacer();
         } else {
             let (_, resp) = ui.container(Style::row().w_fill().px(4).py(1).rounded(4)).children_with_response(|ui| {
@@ -306,7 +304,7 @@ pub(super) fn labeled_copy_row(
             want_copy = true;
         }
     });
-    if is_multiline {
+    if use_scroll {
         mono_scroll_box(ui, value);
     }
     if want_copy
@@ -331,11 +329,14 @@ pub(super) fn secret_row(
 ) {
     let revealed = row_visible(app, d, label);
     let shown: String = if revealed { value.to_owned() } else { mask_secret(value) };
+    let use_scroll = revealed && (value.lines().count() > 3 || value.chars().count() > 300);
     let is_long_revealed = revealed && (value.contains('\n') || value.chars().count() > 56);
     let eye = if revealed { IconName::EyeOff } else { IconName::Eye };
     ui.row().w_fill().gap(10).items_start().children(|ui| {
         ui.text(tr_dyn(label).as_ref()).text_sm().muted().w(LABEL_W);
-        if is_long_revealed {
+        if use_scroll {
+            ui.spacer();
+        } else if is_long_revealed {
             ui.text(&shown).text_sm().mono().w_fill();
         } else {
             ui.text(&shown).text_sm().mono().truncate().w_fill();
@@ -364,6 +365,9 @@ pub(super) fn secret_row(
             copy_expanding(app, value, copy_label, &d.id);
         }
     });
+    if use_scroll {
+        mono_scroll_box(ui, value);
+    }
 }
 
 /// 复制带安全占位符的值：值含 `{` 时先 `placeholders::expand` 展开；
@@ -421,10 +425,11 @@ pub(super) fn expiry_row(ui: &mut Ui<'_>, disp: &str, expired: bool) {
     });
 }
 
-/// 可滚动等宽区（Wave 8：已显露的 SSH 私钥等多行机密展示）。
+/// 可滚动等宽区（Wave 8：已显露的 SSH 私钥等多行或超长单行机密展示）。
 fn mono_scroll_box(ui: &mut Ui<'_>, text: &str) {
     let t = ui.theme();
-    let h = (text.lines().count() as f32 * 18.0).clamp(72.0, 220.0);
+    let est_lines = text.lines().count().max(text.chars().count() / 48 + 1);
+    let h = (est_lines as f32 * 18.0).clamp(72.0, 220.0);
     let style = Style::column()
         .w_fill()
         .p(10)

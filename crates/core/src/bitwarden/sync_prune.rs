@@ -49,7 +49,7 @@ pub(super) fn sync_metadata_and_prune(
             .synced_collections
             .insert(account_id.to_owned(), remote.collections.clone());
     }
-    if !remote.sends.is_empty() {
+    if remote.sends_from_remote {
         vault.sync_state.cached_cloud_sends = remote.sends.clone();
     }
 

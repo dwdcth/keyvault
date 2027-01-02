@@ -632,6 +632,7 @@ fn drill_card(
                 .table(&cols, drill_rows.len())
                 .h(table_h)
                 .row_height(row_h)
+                .striped()
                 .selected(&mut drill_sel)
                 .show(|row, idx| {
                     let r = &drill_rows[idx];

@@ -61,9 +61,9 @@ csv = "1.4.0"
 regex = "1.13.2"
 
 # 桌面 UI 侧
-cpui = "0.4.3"
-cpui-desktop = "0.4.3"
-cpui-notify = "0.4.3"
+cpui = "0.5.0"
+cpui-desktop = "0.5.0"
+cpui-notify = "0.5.0"
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 png = "0.18.1"
 # Keeva Wave 2：纯 Rust 二维码解码（TOTP 图片/剪贴板扫码）与 1Password .1pux ZIP 解析。

@@ -37,9 +37,9 @@ pub(super) fn render_options(ui: &mut Ui<'_>, dirty: &mut bool) {
             UsernameMode::Words => {
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.text(tr("词数")).text_sm().muted().w(72);
-                    let _ = ui.slider(&mut opts.words, 1..=8).w(160);
+                    let _ = ui.slider(&mut opts.words, 1..=8).w(160).value_tooltip();
                     ui.text(tr("数字后缀")).text_sm().muted();
-                    let _ = ui.slider(&mut opts.digits, 0..=4).w(110);
+                    let _ = ui.slider(&mut opts.digits, 0..=4).w(110).value_tooltip();
                 });
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.text(tr("分隔符")).text_sm().muted().w(72);
@@ -59,7 +59,7 @@ pub(super) fn render_options(ui: &mut Ui<'_>, dirty: &mut bool) {
             UsernameMode::RandomChars => {
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.text(tr("长度")).text_sm().muted().w(72);
-                    let _ = ui.slider(&mut opts.length, 4..=32).w(160);
+                    let _ = ui.slider(&mut opts.length, 4..=32).w(160).value_tooltip();
                     let _ = ui.checkbox(&mut opts.upper, tr("含大写"));
                     let _ = ui.checkbox(&mut opts.use_digits, tr("含数字"));
                 });

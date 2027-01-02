@@ -85,6 +85,8 @@ pub struct DecryptedSync {
     pub collections: Vec<crate::model::SyncedCollectionInfo>,
     /// 随主同步解密的云端 Sends。
     pub sends: Vec<crate::model::SendItem>,
+    /// 远端 sync 响应是否显式携带 `sends` 字段（区分缺失与已清空）。
+    pub sends_from_remote: bool,
 }
 
 /// 一次 [`apply_sync`] 的结果统计。
@@ -296,6 +298,7 @@ pub fn decrypt_sync(
         organizations,
         collections,
         sends: Vec::new(),
+        sends_from_remote: response.sends.is_some(),
     }
 }
 
@@ -542,10 +545,11 @@ pub fn apply_sync(vault: &mut Vault, account_id: &str, remote: &DecryptedSync) -
         };
 
         if remote_item.deleted {
-            // P2（Wave 10.1）：远端软删除撞上本地脏编辑 → 留冲突提示
-            // （快照进 `conflicts`，保本地、映射不动），不再静默吞掉本地
-            // 编辑；本地非脏或删除已同步过 → 置 deleted（幂等）。
-            if mapping.dirty && remote_map.revision_date > mapping.revision_date {
+            // 远端软删撞上本地未删脏编辑（含同 revisionDate）→ 留冲突保本地。
+            let local_deleted = item_index
+                .get(local_id.as_str())
+                .is_some_and(|&idx| vault.items[idx].deleted);
+            if mapping.dirty && !local_deleted {
                 report.conflicted += 1;
                 if let Some(&idx) = item_index.get(local_id.as_str()) {
                     report.conflicts.push(ConflictPair {

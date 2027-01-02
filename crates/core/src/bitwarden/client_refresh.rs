@@ -9,14 +9,10 @@
 //! （`create_folder` / `rename_folder` / `delete_folder`）与 Sends 请求
 //! （`send_create` / `send_list` / `send_delete`）。
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use zeroize::Zeroizing;
-
 use crate::error::CoreError;
 use crate::model::SecretString;
 
-use super::super::client::{BitwardenClient, device_identifier};
-use super::super::enc::{UserKey, parse_private_key};
+use super::super::client::BitwardenClient;
 
 impl BitwardenClient {
     /// 只读访问当前会话的 `refresh_token`（用于加密持久化至 `.kvlt` 的
@@ -49,39 +45,6 @@ impl BitwardenClient {
         }
     }
 
-    /// 使用持久化 `refresh_token` 恢复会话并立即调用 [`Self::refresh_login`]
-    /// 换取新的 `access_token`（免重输主密码与 2FA）。
-    ///
-    /// 安全约定：`refresh_token` 必须仅来自已加密的 `.kvlt` 保险库，绝不来自
-    /// `config.toml` 或明文文件。`private_key_pem` 支持 PKCS#8 或 PKCS#1 PEM
-    /// （内部去头尾 base64 解码并 `Zeroizing` 擦除临时 DER 缓冲）。
-    pub fn restore_refresh_session(
-        base_url: &str,
-        email: &str,
-        refresh_token: &str,
-        user_key: UserKey,
-        private_key_pem: Option<&str>,
-    ) -> Result<Self, CoreError> {
-        let refresh = refresh_token.trim();
-        if refresh.is_empty() {
-            return Err(CoreError::Other(
-                "refresh_token 为空，无法恢复 Bitwarden 会话".into(),
-            ));
-        }
-        let private_key = private_key_pem
-            .map(str::trim)
-            .filter(|pem| !pem.is_empty())
-            .map(parse_private_key_pem)
-            .transpose()?;
-        let mut client = Self::new(base_url)?;
-        client.refresh_token = Some(SecretString::new(refresh.to_owned()));
-        client.user_key = Some(user_key);
-        client.private_key = private_key;
-        client.device_id = Some(device_identifier(base_url, email.trim()));
-        client.refresh_login()?;
-        Ok(client)
-    }
-
     /// 执行一次请求；若错误表现为 HTTP 401 且当前会话持有 `refresh_token`，
     /// 则先调用 [`Self::refresh_login`] 续期并重试 `f(self)` 一次。
     pub fn retry_on_401<T>(
@@ -104,23 +67,6 @@ fn is_http_401(err: &CoreError) -> bool {
     matches!(err, CoreError::Other(msg) if msg.contains("HTTP 401"))
 }
 
-/// 解析 PEM 文本（PKCS#8 / PKCS#1 通用；不依赖 `rsa` 额外的 `pem` feature）。
-fn parse_private_key_pem(pem: &str) -> Result<rsa::PrivateKey, CoreError> {
-    let b64: String = pem
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .collect();
-    if b64.is_empty() {
-        return Err(CoreError::Crypto("RSA 私钥 PEM 内容为空".into()));
-    }
-    let der = Zeroizing::new(
-        B64.decode(b64)
-            .map_err(|e| CoreError::Format(format!("RSA 私钥 PEM base64 解码失败: {e}")))?,
-    );
-    parse_private_key(&der)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -128,7 +74,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use crate::bitwarden::{BitwardenClient, UserKey};
+    use crate::bitwarden::BitwardenClient;
     use crate::error::CoreError;
     use crate::model::SecretString;
 
@@ -149,34 +95,6 @@ mod tests {
             let _ = stream.write_all(resp.as_bytes());
         });
         format!("http://{addr}")
-    }
-
-    #[test]
-    fn restore_refresh_session_mints_access_and_rotates_token() {
-        let user_key = UserKey::from_raw_64(&[7_u8; 64]).expect("user key");
-        assert!(
-            BitwardenClient::restore_refresh_session(
-                "http://127.0.0.1:1",
-                "u@example.com",
-                "   ",
-                user_key.clone(),
-                None,
-            )
-            .is_err()
-        );
-
-        let url = spawn_token_mock("fresh-access", "rotated-refresh");
-        let client = BitwardenClient::restore_refresh_session(
-            &url,
-            "u@example.com",
-            "old-refresh",
-            user_key,
-            None,
-        )
-        .expect("restore should succeed");
-        assert_eq!(client.refresh_token(), Some("rotated-refresh"));
-        assert_eq!(client.base_url(), url);
-        assert_eq!(client.require_token().expect("token"), "fresh-access");
     }
 
     #[test]

@@ -90,7 +90,7 @@ fn render_edit_item(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
     } else {
         tr("新建条目")
     };
-    ui.sheet("edit_item").title(title).side(cpui::Side::Right).size(620.0).children(|ui| {
+    ui.sheet("edit_item").title(title).side(cpui::Side::Right).size(660.0).children(|ui| {
         let mut submitted = false;
         let mut cancel = false;
         let mut save = false;

@@ -47,9 +47,8 @@ use super::models::{
 /// 用户密钥或组织密钥——组织条目写回由 [`BitwardenClient::update_cipher`]
 /// 自动选择）。
 ///
-/// 守卫：未建模类型（Env / BankAccount / DriversLicense / Passport / GpgKey
-/// ——本地专属，无 Bitwarden 线形态）创建与更新一律拒绝，防止推空载荷
-/// 覆盖远端。
+/// 本地专属 5 类（Env / BankAccount / DriversLicense / Passport / GpgKey）
+/// 以 `SecureNote (type 2)` + `kv:type` 结构化自定义字段无损编码同步。
 ///
 /// Wave 10.1 P1-7：`fido2_passthrough` 提供时（本地未托管 Passkey 的条目，
 /// 取自最近 sync 缓存的原始密文 DTO），直接透传远端已有密文，防全量
@@ -720,7 +719,7 @@ impl BitwardenClient {
     }
 }
 
-// P0-1：`refresh_token()` / `base_url()` / `restore_refresh_session()` / `retry_on_401()`。
+// P0-1：`refresh_token()` / `base_url()` / `seed_org_metadata()` / `retry_on_401()`。
 #[path = "client_refresh.rs"]
 mod client_refresh;
 

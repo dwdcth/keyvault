@@ -344,7 +344,7 @@ fn local_kinds_roundtrip_via_secure_note_and_keep_extra_fields() {
     use crate::model::*;
 
     let key = test_key();
-    let cases = vec![
+    let cases = [
         ItemKind::BankAccount(BankAccountData {
             bank_name: "招商银行".into(),
             account_type: "储蓄卡".into(),
@@ -555,4 +555,125 @@ fn full_snapshot_prunes_hard_deleted_items_folders_and_passkeys_safely() {
     assert!(vault.item("skip-1").is_some(), "跳过条目绝不误删");
     assert!(vault.folders.iter().all(|f| f.id != "f-remote-gone"), "远端已删文件夹应清理");
     assert!(vault.folders.iter().any(|f| f.id == "f-local-keep"), "本地文件夹不得误删");
+}
+
+#[test]
+fn review_fixes_sends_presence_ssh_guard_att_fallback_and_same_rev_softdel() {
+    // P1-1：parse_sync_response 区分 sends 缺失 (None) 与空数组 (Some([]))，且 presence 控制缓存清理。
+    let omitted_json = serde_json::json!({
+        "profile": { "id": "p", "email": "a@b.c" },
+        "folders": [],
+        "ciphers": []
+    })
+    .to_string();
+    let empty_json = serde_json::json!({
+        "profile": { "id": "p", "email": "a@b.c" },
+        "folders": [],
+        "ciphers": [],
+        "sends": []
+    })
+    .to_string();
+    assert!(crate::bitwarden::models::parse_sync_response(&omitted_json).unwrap().sends.is_none());
+    assert_eq!(
+        crate::bitwarden::models::parse_sync_response(&empty_json).unwrap().sends.as_deref(),
+        Some(&[][..])
+    );
+
+    let mut vault = vault_with_account();
+    vault.sync_state.cached_cloud_sends.push(crate::model::SendItem {
+        id: "send-1".into(),
+        name: "stale".into(),
+        text: SecretString::new("x"),
+        mime: "text/plain".into(),
+        notes: String::new(),
+        password: None,
+        max_accesses: None,
+        accessed: 0,
+        expires_at: None,
+        disabled: false,
+        created_at: ts(100),
+    });
+    let no_sends_field = DecryptedSync { has_full_snapshot: true, sends_from_remote: false, ..Default::default() };
+    apply_sync(&mut vault, "local-acc", &no_sends_field);
+    assert_eq!(vault.sync_state.cached_cloud_sends.len(), 1, "缺失 sends 字段不得清空缓存");
+    let cleared_sends = DecryptedSync { has_full_snapshot: true, sends_from_remote: true, ..Default::default() };
+    apply_sync(&mut vault, "local-acc", &cleared_sends);
+    assert!(vault.sync_state.cached_cloud_sends.is_empty(), "显式空 sends 应清空缓存");
+
+    // P1-2：远端 SSH private_key 为空且 revision 更新 → 保留本地私钥。
+    let mut ssh_local = plain_item("ssh");
+    ssh_local.id = "ssh-1".into();
+    ssh_local.account_id = "local-acc".into();
+    ssh_local.kind = crate::model::ItemKind::SshKey(crate::model::SshKeyData {
+        private_key: SecretString::new("LOCAL-PRIVATE-KEY"),
+        public_key: "ssh-ed25519 LOCALPUB user@host".into(),
+        fingerprint: "SHA256:local".into(),
+        ..Default::default()
+    });
+    vault.items.push(ssh_local);
+    set_mapping_for(&mut vault, "local-acc", "ssh-1", "c-ssh", ts(100));
+    let mut ssh_remote = plain_item("ssh-updated");
+    ssh_remote.kind = crate::model::ItemKind::SshKey(crate::model::SshKeyData {
+        private_key: SecretString::new(""),
+        public_key: String::new(),
+        fingerprint: String::new(),
+        ..Default::default()
+    });
+    let ssh_sync = DecryptedSync {
+        items: vec![ssh_remote],
+        mappings: vec![CipherMapping {
+            cipher_id: "c-ssh".into(),
+            revision_date: ts(200),
+            dirty: false,
+        }],
+        ..Default::default()
+    };
+    apply_sync(&mut vault, "local-acc", &ssh_sync);
+    match &vault.item("ssh-1").unwrap().kind {
+        crate::model::ItemKind::SshKey(s) => {
+            assert_eq!(s.private_key.as_str(), "LOCAL-PRIVATE-KEY");
+            assert_eq!(s.public_key, "ssh-ed25519 LOCALPUB user@host");
+            assert_eq!(s.fingerprint, "SHA256:local");
+        }
+        other => panic!("期望 SshKey，实际 {other:?}"),
+    }
+
+    // P2-6：附件名解密失败生成占位并保留 ID。
+    let key = test_key();
+    let bad_att = [crate::bitwarden::dto_extra::AttachmentDto {
+        id: "att-corrupt".into(),
+        file_name: Some("not-valid-encstring".into()),
+        key: None,
+        size: Some(12),
+        size_name: None,
+        url: None,
+    }];
+    let decoded_atts = crate::bitwarden::sync_extra::decode_attachments(&key, Some(&bad_att));
+    assert_eq!(decoded_atts.len(), 1);
+    assert_eq!(decoded_atts[0].id, "att-corrupt");
+    assert!(decoded_atts[0].name_fallback);
+
+    // P2-10：同 revision 本地脏条目撞远端软删 → 走冲突不静默置删。
+    let mut dirty_item = plain_item("dirty-same-rev");
+    dirty_item.id = "dirty-sr".into();
+    dirty_item.account_id = "local-acc".into();
+    vault.items.push(dirty_item);
+    set_mapping_for(&mut vault, "local-acc", "dirty-sr", "c-sr", ts(300));
+    mark_dirty(&mut vault, "dirty-sr");
+    let mut softdel_remote = plain_item("dirty-same-rev");
+    softdel_remote.deleted = true;
+    softdel_remote.deleted_at = Some(ts(300));
+    let sr_sync = DecryptedSync {
+        items: vec![softdel_remote],
+        mappings: vec![CipherMapping {
+            cipher_id: "c-sr".into(),
+            revision_date: ts(300),
+            dirty: false,
+        }],
+        ..Default::default()
+    };
+    let sr_report = apply_sync(&mut vault, "local-acc", &sr_sync);
+    assert_eq!(sr_report.conflicted, 1);
+    assert_eq!(sr_report.trashed, 0);
+    assert!(!vault.item("dirty-sr").unwrap().deleted);
 }

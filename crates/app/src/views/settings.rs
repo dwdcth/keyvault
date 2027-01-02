@@ -454,7 +454,7 @@ fn render_security(app: &mut KeyVaultApp, ui: &mut Ui<'_>) {
         let mut clip_secs = app.set_clip_clear;
         form_row(ui, tr("剪贴板清空"), |ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                if ui.slider(&mut clip_secs, 0..=120).w(220).changed() {
+                if ui.slider(&mut clip_secs, 0..=120).w(220).value_tooltip().changed() {
                     app.set_clip_clear = clip_secs;
                 }
                 ui.text(if clip_secs == 0 {

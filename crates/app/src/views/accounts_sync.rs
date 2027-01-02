@@ -25,7 +25,10 @@ mod ops;
 #[path = "accounts_sync_attachments.rs"]
 mod bw_attachments;
 
-pub use bw_attachments::{drain_attachment_events, handle_bw_push_done, handle_bw_sync_done};
+pub use bw_attachments::{
+    clear_on_lock as clear_att_on_lock, drain_attachment_events, handle_bw_push_done,
+    handle_bw_sync_done,
+};
 pub use ops::{
     poll_remote_op_toast, queue_remote_restore, queue_remote_trash,
 };
@@ -424,7 +427,6 @@ pub(super) fn dispatch_push(app: &mut KeyVaultApp, pending: Vec<(String, CardKin
                 )
             })
             .unwrap_or_default();
-        att_plan.warn_missing_if_any(app);
         let mut client = client;
         if let Some(meta) = org_meta.as_ref() {
             client.seed_org_metadata(meta);
@@ -572,7 +574,7 @@ fn start_push_worker(
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
     passkeys_map: std::collections::BTreeMap<String, Vec<keyvault_core::passkeys::PasskeyCredential>>,
-    mut att_plan: bw_attachments::PreparedPushAttachments,
+    mut att_plan: bw_attachments::PushAttachmentPlan,
 ) {
     bus.spawn(move |bus| {
         let initial_refresh = client.refresh_token().map(str::to_owned);
@@ -601,7 +603,7 @@ fn push_worker_body(
     dirty: Vec<(VaultItem, String)>,
     unmapped: Vec<VaultItem>,
     passkeys_map: &std::collections::BTreeMap<String, Vec<keyvault_core::passkeys::PasskeyCredential>>,
-    att_plan: &mut bw_attachments::PreparedPushAttachments,
+    att_plan: &mut bw_attachments::PushAttachmentPlan,
 ) -> (Result<crate::bus::PushAcks, (crate::bus::PushAcks, String)>, usize) {
     let mut acks = Vec::new();
     let mut skipped_passkeys = 0_usize;

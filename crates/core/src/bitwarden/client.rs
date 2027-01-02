@@ -502,12 +502,15 @@ impl BitwardenClient {
         })?;
 
         let mut decrypted = decrypt_sync(&sync_response, user_key, &self.org_keys);
-        if !sync_response.sends.is_empty() {
-            decrypted.sends = crate::sends::decrypt_send_values(
-                &sync_response.sends,
-                user_key,
-                self.private_key.as_ref(),
-            );
+        if let Some(raw_sends) = sync_response.sends.as_deref() {
+            decrypted.sends_from_remote = true;
+            if !raw_sends.is_empty() {
+                decrypted.sends = crate::sends::decrypt_send_values(
+                    raw_sends,
+                    user_key,
+                    self.private_key.as_ref(),
+                );
+            }
         }
         Ok(decrypted)
     }

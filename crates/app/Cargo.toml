@@ -1,6 +1,6 @@
 [package]
 name = "keyvault-app"
-description = "KeyVault 桌面端（CPUI 0.4.3 纯 CPU 软件渲染，零 WebKitGTK / GTK / GPU 依赖）"
+description = "KeyVault 桌面端（CPUI 0.5.0 纯 CPU 软件渲染，零 WebKitGTK / GTK / GPU 依赖）"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

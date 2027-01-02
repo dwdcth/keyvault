@@ -2,41 +2,40 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use keyvault_core::attachments;
 use keyvault_core::bitwarden::dto_extra::RemoteAttachment;
 use keyvault_core::bitwarden::{BitwardenClient, apply_sync};
 use keyvault_core::model::{AttachmentMeta, AttachmentSyncRef, SyncAccountPrefs, Vault, VaultItem};
+use keyvault_core::respack::ResPack;
 use zeroize::Zeroizing;
 
 use crate::app::{KeyVaultApp, ToastTone};
 use crate::bus::{AppMsg, PushAcks, SyncOutcome};
 use crate::i18n::{is_en, tr};
 
-/// 单个待上传的本地附件载荷（明文用 `Zeroizing` 保护）。
-pub(super) struct UploadAttachmentPayload {
-    pub local_id: String,
-    pub name: String,
-    pub data: Zeroizing<Vec<u8>>,
+fn bi(zh: String, en: String) -> String {
+    if is_en() { en } else { zh }
 }
 
-/// 按本地条目 ID 组织的待推送附件计划（上传 + 远端删除）。
-#[derive(Default)]
-pub(super) struct PreparedPushAttachments {
-    pub uploads: BTreeMap<String, Vec<UploadAttachmentPayload>>,
+/// 按本地条目 ID 组织的轻量附件推送计划（UI 线程仅收集元数据，读盘解密在 push worker 执行）。
+pub(super) struct PushAttachmentPlan {
+    pub vault_path: PathBuf,
+    pub pack: Option<Arc<ResPack>>,
+    pub master_key: Zeroizing<[u8; 32]>,
+    pub uploads: BTreeMap<String, Vec<AttachmentMeta>>,
     pub deletes: BTreeMap<String, Vec<(String, String)>>,
-    pub missing_local_files: usize,
 }
 
-impl PreparedPushAttachments {
-    pub fn warn_missing_if_any(&self, app: &mut KeyVaultApp) {
-        if self.missing_local_files > 0 {
-            app.push_toast(
-                ToastTone::Warning,
-                tr("部分附件未推送"),
-                format!("{} 个本地附件文件缺失，已跳过上传", self.missing_local_files),
-            );
+impl Default for PushAttachmentPlan {
+    fn default() -> Self {
+        Self {
+            vault_path: PathBuf::new(),
+            pack: None,
+            master_key: Zeroizing::new([0u8; 32]),
+            uploads: BTreeMap::new(),
+            deletes: BTreeMap::new(),
         }
     }
 }
@@ -63,12 +62,21 @@ enum AttachmentQueueEvent {
         account_id: String,
         uploaded: Vec<(String, String, String)>, // (local_att_id, cipher_id, remote_att_id)
         deleted: Vec<String>,                    // local_att_id
+        missing_local_files: usize,
         failed: usize,
         first_err: String,
     },
 }
 
 static ATT_EVENTS: Mutex<Vec<AttachmentQueueEvent>> = Mutex::new(Vec::new());
+static IN_FLIGHT_DOWNLOADS: LazyLock<Mutex<HashSet<(String, String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// 锁屏时清空附件事件队列与在途下载集合。
+pub fn clear_on_lock() {
+    ATT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    IN_FLIGHT_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 fn push_att_event(ev: AttachmentQueueEvent) {
     ATT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
@@ -124,7 +132,7 @@ pub fn handle_bw_sync_done(
                 }
             }
             super::persist_refresh_token(app, &account_id, rotated_refresh.as_deref());
-            if sync.has_full_snapshot && !sync.sends.is_empty() {
+            if sync.has_full_snapshot && sync.sends_from_remote {
                 app.cloud_sends = sync.sends.clone();
             }
             let mut report = app.vault.as_mut().map(|v| apply_sync(v, &account_id, &sync));
@@ -198,12 +206,15 @@ pub fn handle_bw_sync_done(
                     let suffix = if preview.is_empty() {
                         String::new()
                     } else {
-                        format!("（{preview}）")
+                        format!(" ({preview})")
                     };
                     app.push_toast(
                         ToastTone::Warning,
                         tr("Bitwarden 同步完成（部分跳过）"),
-                        format!("{summary} / 跳过 {} 条{suffix}", sync.skipped_ciphers),
+                        bi(
+                            format!("{summary} / 跳过 {} 条{suffix}", sync.skipped_ciphers),
+                            format!("{summary} / Skipped {}{suffix}", sync.skipped_ciphers),
+                        ),
                     );
                 } else {
                     app.toast_ok(tr("Bitwarden 同步完成"), summary);
@@ -229,7 +240,10 @@ pub fn handle_bw_sync_done(
                 app.push_toast(
                     ToastTone::Warning,
                     tr("已暂停自动同步"),
-                    format!("Bitwarden 连续失败 3 次，已暂停自动同步（已保留记住的密码）：{text}"),
+                    bi(
+                        format!("Bitwarden 连续失败 3 次，已暂停自动同步（已保留记住的密码）：{text}"),
+                        format!("Bitwarden failed 3 times in a row; auto-sync paused (saved password kept): {text}"),
+                    ),
                 );
             } else {
                 app.toast_err(tr("Bitwarden 同步失败"), text);
@@ -270,10 +284,19 @@ pub fn handle_bw_push_done(
     if let Some(text) = failure {
         app.toast_err(
             tr("Bitwarden 推送失败"),
-            format!("已确认 {count} 条后中断：{text}（已完成的映射已保存，可重推）"),
+            bi(
+                format!("已确认 {count} 条后中断：{text}（已完成的映射已保存，可重推）"),
+                format!("Interrupted after {count} item(s): {text} (completed mappings saved; safe to retry)"),
+            ),
         );
     } else {
-        app.toast_ok(tr("推送完成"), format!("已推送 {count} 条本地修改到 Bitwarden"));
+        app.toast_ok(
+            tr("推送完成"),
+            bi(
+                format!("已推送 {count} 条本地修改到 Bitwarden"),
+                format!("Pushed {count} local change(s) to Bitwarden"),
+            ),
+        );
     }
     if let Err(e) = app.save_vault() {
         app.toast_err(tr("保存失败"), e.to_string());
@@ -303,7 +326,10 @@ fn queue_sync_conflicts(
     app.push_toast(
         ToastTone::Error,
         tr("检测到同步冲突"),
-        format!("{count} 条云端冲突待处理，请逐条决策"),
+        bi(
+            format!("{count} 条云端冲突待处理，请逐条决策"),
+            format!("{count} cloud conflict(s) need review"),
+        ),
     );
     if is_auto && had_conflicts {
         for pair in fresh {
@@ -396,16 +422,22 @@ fn spawn_missing_attachment_downloads(
         .unwrap_or_default();
     let mut todo: Vec<(String, RemoteAttachment)> = Vec::new();
     let mut oversized = 0usize;
-    for (cid, atts) in remote_map {
-        for att in atts {
-            if known_remote.contains(&(cid.clone(), att.id.clone())) {
-                continue;
+    {
+        let mut in_flight = IN_FLIGHT_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (cid, atts) in remote_map {
+            for att in atts {
+                if att.name_fallback || known_remote.contains(&(cid.clone(), att.id.clone())) {
+                    continue;
+                }
+                if att.size_bytes > max_bytes.saturating_add(1024) {
+                    oversized += 1;
+                    continue;
+                }
+                let key = (account_id.to_owned(), cid.clone(), att.id.clone());
+                if in_flight.insert(key) {
+                    todo.push((cid.clone(), att.clone()));
+                }
             }
-            if att.size_bytes > max_bytes.saturating_add(1024) {
-                oversized += 1;
-                continue;
-            }
-            todo.push((cid.clone(), att.clone()));
         }
     }
     if todo.is_empty() && oversized == 0 {
@@ -418,7 +450,7 @@ fn spawn_missing_attachment_downloads(
         let mut failed = 0usize;
         let mut first_err = String::new();
         for (cid, att) in todo {
-            match client.retry_on_401(|c| c.download_attachment(&cid, &att)) {
+            match client.retry_on_401(|c| c.download_attachment_with_limit(&cid, &att, max_bytes)) {
                 Ok(bytes) => {
                     let mime = guess_mime(&att.name).to_owned();
                     push_att_event(AttachmentQueueEvent::Downloaded {
@@ -432,6 +464,10 @@ fn spawn_missing_attachment_downloads(
                     });
                 }
                 Err(e) => {
+                    IN_FLIGHT_DOWNLOADS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(acc.clone(), cid, att.id));
                     failed += 1;
                     if first_err.is_empty() {
                         first_err = e.to_string();
@@ -470,22 +506,24 @@ pub(super) fn has_pending_attachment_sync(vault: &Vault, account_id: &str, item:
     false
 }
 
-/// 在 UI 线程预读待上传附件明文与待删除远端附件列表（供推送 worker 执行）。
+/// 在 UI 线程仅收集待推送附件元数据与删除清单（读盘解密下沉至 push worker）。
 pub(super) fn prepare_push_attachments(
     app: &KeyVaultApp,
     account_id: &str,
     dirty: &[(VaultItem, String)],
     unmapped: &[VaultItem],
-) -> PreparedPushAttachments {
-    let mut plan = PreparedPushAttachments::default();
+) -> PushAttachmentPlan {
+    let vp = storage_vault_path(app);
+    let mut plan = PushAttachmentPlan {
+        pack: crate::respack_store::for_vault(&vp),
+        vault_path: vp,
+        master_key: Zeroizing::new(app.cached_master_key.as_ref().map(|k| *k.as_array()).unwrap_or([0u8; 32])),
+        ..Default::default()
+    };
     let Some(vault) = app.vault.as_ref() else {
         return plan;
     };
-    let vp = storage_vault_path(app);
-    let pack = crate::respack_store::for_vault(&vp);
-    let key = app.cached_master_key.as_ref().map(|k| *k.as_array()).unwrap_or([0u8; 32]);
     let att_map = vault.sync_state.attachment_mappings.get(account_id);
-
     for (item, cipher_id) in dirty {
         let live: HashSet<&str> = item.attachments.iter().map(|a| a.id.as_str()).collect();
         if let Some(m) = att_map {
@@ -499,58 +537,50 @@ pub(super) fn prepare_push_attachments(
             }
         }
         for att in &item.attachments {
-            if att_map
-                .and_then(|m| m.get(&att.id))
-                .is_some_and(|r| r.cipher_id == *cipher_id)
-            {
+            if att_map.and_then(|m| m.get(&att.id)).is_some_and(|r| r.cipher_id == *cipher_id) {
                 continue;
             }
-            match attachments::read_pack_or_legacy(pack.as_deref(), &vp, &key, att) {
-                Ok(bytes) => plan.uploads.entry(item.id.clone()).or_default().push(
-                    UploadAttachmentPayload {
-                        local_id: att.id.clone(),
-                        name: att.name.clone(),
-                        data: Zeroizing::new(bytes),
-                    },
-                ),
-                Err(_) => plan.missing_local_files += 1,
-            }
+            plan.uploads.entry(item.id.clone()).or_default().push(att.clone());
         }
     }
     for item in unmapped {
-        for att in &item.attachments {
-            match attachments::read_pack_or_legacy(pack.as_deref(), &vp, &key, att) {
-                Ok(bytes) => plan.uploads.entry(item.id.clone()).or_default().push(
-                    UploadAttachmentPayload {
-                        local_id: att.id.clone(),
-                        name: att.name.clone(),
-                        data: Zeroizing::new(bytes),
-                    },
-                ),
-                Err(_) => plan.missing_local_files += 1,
-            }
+        if !item.attachments.is_empty() {
+            plan.uploads.entry(item.id.clone()).or_default().extend(item.attachments.iter().cloned());
         }
     }
     plan
 }
 
-/// 推送 worker 在单个 cipher 成功写回后同步该条目的附件上传 / 删除。
+/// 推送 worker 在单个 cipher 成功写回后读盘解密并执行附件上传 / 删除。
 pub(super) fn execute_push_attachments(
     client: &mut BitwardenClient,
     epoch: u64,
     account_id: &str,
     item_id: &str,
     cipher_id: &str,
-    plan: &mut PreparedPushAttachments,
+    plan: &mut PushAttachmentPlan,
 ) {
     let mut uploaded = Vec::new();
     let mut deleted = Vec::new();
+    let mut missing_local_files = 0usize;
     let mut failed = 0usize;
     let mut first_err = String::new();
     if let Some(items) = plan.uploads.remove(item_id) {
-        for payload in items {
-            match client.retry_on_401(|c| c.upload_attachment(cipher_id, &payload.name, &payload.data)) {
-                Ok(remote_id) => uploaded.push((payload.local_id, cipher_id.to_owned(), remote_id)),
+        for meta in items {
+            let bytes = match attachments::read_pack_or_legacy(
+                plan.pack.as_deref(),
+                &plan.vault_path,
+                &plan.master_key,
+                &meta,
+            ) {
+                Ok(b) => Zeroizing::new(b),
+                Err(_) => {
+                    missing_local_files += 1;
+                    continue;
+                }
+            };
+            match client.retry_on_401(|c| c.upload_attachment(cipher_id, &meta.name, &bytes)) {
+                Ok(remote_id) => uploaded.push((meta.id, cipher_id.to_owned(), remote_id)),
                 Err(e) => {
                     failed += 1;
                     if first_err.is_empty() {
@@ -573,12 +603,13 @@ pub(super) fn execute_push_attachments(
             }
         }
     }
-    if !uploaded.is_empty() || !deleted.is_empty() || failed > 0 {
+    if !uploaded.is_empty() || !deleted.is_empty() || failed > 0 || missing_local_files > 0 {
         push_att_event(AttachmentQueueEvent::PushAcks {
             epoch,
             account_id: account_id.to_owned(),
             uploaded,
             deleted,
+            missing_local_files,
             failed,
             first_err,
         });
@@ -600,37 +631,31 @@ pub fn drain_attachment_events(app: &mut KeyVaultApp) {
 
     for ev in events {
         match ev {
-            AttachmentQueueEvent::Downloaded {
-                epoch,
-                account_id,
-                cipher_id,
-                remote_id,
-                name,
-                mime,
-                data,
-            } => {
+            AttachmentQueueEvent::Downloaded { epoch, account_id, cipher_id, remote_id, name, mime, data } => {
+                IN_FLIGHT_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner())
+                    .remove(&(account_id.clone(), cipher_id.clone(), remote_id.clone()));
                 if epoch != app.lock_epoch || app.locked {
                     continue;
                 }
-                let local_item_id = app.vault.as_ref().and_then(|v| {
-                    v.items
-                        .iter()
-                        .find(|it| {
-                            v.item_mapping(&account_id, &it.id)
-                                .is_some_and(|m| m.cipher_id == cipher_id)
-                        })
-                        .map(|it| it.id.clone())
+                let already_mapped = app.vault.as_ref().is_some_and(|v| {
+                    v.sync_state.attachment_mappings.get(&account_id).is_some_and(|m| {
+                        m.values().any(|r| r.cipher_id == cipher_id && r.remote_id == remote_id)
+                    })
                 });
-                let Some(item_id) = local_item_id else {
+                if already_mapped {
                     continue;
-                };
+                }
+                let local_item_id = app.vault.as_ref().and_then(|v| {
+                    v.items.iter().find(|it| {
+                        v.item_mapping(&account_id, &it.id).is_some_and(|m| m.cipher_id == cipher_id)
+                    }).map(|it| it.id.clone())
+                });
+                let Some(item_id) = local_item_id else { continue };
                 let store_res = match pack.as_deref() {
                     Some(p) => attachments::upload_pack(p, max_bytes, &name, &mime, &data),
-                    None => app.cached_master_key.as_ref().ok_or_else(|| {
-                        keyvault_core::CoreError::Other("缺少主密钥".into())
-                    }).and_then(|mk| {
-                        attachments::upload_with_limit(&vp, mk.as_array(), &item_id, &name, &mime, &data, max_bytes)
-                    }),
+                    None => app.cached_master_key.as_ref()
+                        .ok_or_else(|| keyvault_core::CoreError::Other("缺少主密钥".into()))
+                        .and_then(|mk| attachments::upload_with_limit(&vp, mk.as_array(), &item_id, &name, &mime, &data, max_bytes)),
                 };
                 match store_res {
                     Ok(meta) => {
@@ -638,62 +663,41 @@ pub fn drain_attachment_events(app: &mut KeyVaultApp) {
                             if let Some(it) = vault.item_mut(&item_id) {
                                 it.attachments.push(meta.clone());
                             }
-                            vault
-                                .sync_state
-                                .attachment_mappings
-                                .entry(account_id)
-                                .or_default()
+                            vault.sync_state.attachment_mappings.entry(account_id).or_default()
                                 .insert(meta.id, AttachmentSyncRef { cipher_id, remote_id });
                             need_save = true;
                             saved_count += 1;
                         }
                     }
-                    Err(e) => {
-                        crate::log_buf::record(
-                            crate::log_buf::LogLevel::Warn,
-                            "bitwarden",
-                            format!("保存下载附件「{name}」失败: {e}"),
-                        );
-                    }
+                    Err(e) => crate::log_buf::record(
+                        crate::log_buf::LogLevel::Warn,
+                        "bitwarden",
+                        format!("保存下载附件「{name}」失败: {e}"),
+                    ),
                 }
             }
-            AttachmentQueueEvent::DownloadBatchDone {
-                epoch,
-                failed,
-                oversized,
-                first_err,
-            } => {
+            AttachmentQueueEvent::DownloadBatchDone { epoch, failed, oversized, first_err } => {
                 if epoch != app.lock_epoch || app.locked {
                     continue;
                 }
                 if saved_count > 0 {
-                    app.toast_ok(tr("附件已同步"), format!("已下载并加密保存 {saved_count} 个附件"));
+                    app.toast_ok(tr("附件已同步"), bi(format!("已下载并加密保存 {saved_count} 个附件"), format!("Downloaded and encrypted {saved_count} attachment(s)")));
                 }
                 if failed > 0 || oversized > 0 {
+                    let detail = if first_err.is_empty() { String::new() } else { format!(" ({first_err})") };
                     app.push_toast(
                         ToastTone::Warning,
                         tr("部分附件未同步"),
-                        format!("下载失败 {failed} 个 / 超出上限跳过 {oversized} 个（{first_err}）"),
+                        bi(format!("下载失败 {failed} 个 / 超出上限跳过 {oversized} 个{detail}"), format!("Failed {failed} / skipped oversized {oversized}{detail}")),
                     );
                 }
             }
-            AttachmentQueueEvent::PushAcks {
-                epoch,
-                account_id,
-                uploaded,
-                deleted,
-                failed,
-                first_err,
-            } => {
+            AttachmentQueueEvent::PushAcks { epoch, account_id, uploaded, deleted, missing_local_files, failed, first_err } => {
                 if epoch != app.lock_epoch || app.locked {
                     continue;
                 }
                 if let Some(vault) = app.vault.as_mut() {
-                    let map = vault
-                        .sync_state
-                        .attachment_mappings
-                        .entry(account_id)
-                        .or_default();
+                    let map = vault.sync_state.attachment_mappings.entry(account_id).or_default();
                     for (local_id, cipher_id, remote_id) in uploaded {
                         map.insert(local_id, AttachmentSyncRef { cipher_id, remote_id });
                         need_save = true;
@@ -704,11 +708,18 @@ pub fn drain_attachment_events(app: &mut KeyVaultApp) {
                         }
                     }
                 }
+                if missing_local_files > 0 {
+                    app.push_toast(
+                        ToastTone::Warning,
+                        tr("部分附件未推送"),
+                        bi(format!("{missing_local_files} 个本地附件文件缺失，已跳过上传"), format!("{missing_local_files} local attachment file(s) missing; skipped upload")),
+                    );
+                }
                 if failed > 0 {
                     app.push_toast(
                         ToastTone::Warning,
                         tr("部分附件推送失败"),
-                        format!("{failed} 个附件操作未同步：{first_err}"),
+                        bi(format!("{failed} 个附件操作未同步：{first_err}"), format!("{failed} attachment operation(s) failed to sync: {first_err}")),
                     );
                 }
             }
@@ -720,17 +731,11 @@ pub fn drain_attachment_events(app: &mut KeyVaultApp) {
 }
 
 fn storage_vault_path(app: &KeyVaultApp) -> PathBuf {
-    app.vault_file
-        .as_ref()
-        .map(|f| f.path.clone())
-        .unwrap_or_else(|| app.vault_path.clone())
+    app.vault_file.as_ref().map(|f| f.path.clone()).unwrap_or_else(|| app.vault_path.clone())
 }
 
 fn guess_mime(name: &str) -> &'static str {
-    let ext = std::path::Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
+    let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("txt") => "text/plain",
         Some("md") => "text/markdown",
@@ -748,3 +753,7 @@ fn guess_mime(name: &str) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+#[cfg(test)]
+#[path = "accounts_sync_attachments_tests.rs"]
+mod tests;

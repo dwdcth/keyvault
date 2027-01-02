@@ -410,15 +410,17 @@ where
     Ok(Some(parsed))
 }
 
-/// 容错反序列化 `sends`（非数组时返回空 Vec）。
-fn deserialize_sends_lossy<'de, D>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error>
+/// 容错反序列化 `sends`（非数组或缺失返回 `None`，空数组 `[]` 返回 `Some(vec![])`）。
+fn deserialize_sends_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<serde_json::Value>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(match value {
-        Some(serde_json::Value::Array(items)) => items,
-        _ => Vec::new(),
+        Some(serde_json::Value::Array(items)) => Some(items),
+        _ => None,
     })
 }
 
@@ -475,9 +477,9 @@ pub struct SyncResponse {
     /// P0-3 lossy——结构异常时置 `None`，不打挂整份 sync）。
     #[serde(default, deserialize_with = "deserialize_domains_lossy")]
     pub domains: Option<crate::bitwarden::dto_extra::DomainsDto>,
-    /// 随主 sync 下发的 Sends 原始数组（lossy）。
+    /// 随主 sync 下发的 Sends 原始数组（`None` = 字段缺失，`Some([])` = 远端已清空）。
     #[serde(default, deserialize_with = "deserialize_sends_lossy")]
-    pub sends: Vec<serde_json::Value>,
+    pub sends: Option<Vec<serde_json::Value>>,
 }
 
 /// lossy 反序列化 `domains`（Wave 10.1 P0-3）：整体 / 单元素结构异常时

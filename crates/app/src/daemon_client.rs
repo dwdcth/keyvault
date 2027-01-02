@@ -409,6 +409,7 @@ fn prompt_window_options() -> Options {
         .size(480.0, 240.0)
         .min_size(420.0, 200.0)
         .app_id(crate::platform::APP_ID)
+        .pause_loading_when_unfocused(true)
 }
 
 impl App for PromptDialogApp {
