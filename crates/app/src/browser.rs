@@ -534,7 +534,7 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
         .filter(|a| a.locked)
         .map(|a| a.id.as_str())
         .collect();
-    vault
+    let mut entries: Vec<LoginEntry> = vault
         .items
         .iter()
         .filter(|item| {
@@ -577,7 +577,9 @@ fn vault_logins(app: &KeyVaultApp, url: &str, submit_url: Option<&str>) -> Vec<L
                     .then(|| "true".to_owned()),
             }
         })
-        .collect()
+        .collect();
+    bridge::matcher::sort_login_entries(&mut entries);
+    entries
 }
 
 /// 安全占位符展开（浏览器填充路径）：值含 `{` 才尝试展开，失败保留原串，

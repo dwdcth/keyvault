@@ -234,7 +234,7 @@ impl SessionHandler for DaemonBridgeHandler {
                 .map(|a| a.id.as_str())
                 .collect();
             // 仅返回 Login 类型条目（排除 SSH Key / Env / Note），并按域名规则匹配。
-            vault
+            let mut entries: Vec<LoginEntry> = vault
                 .items
                 .iter()
                 .filter(|item| {
@@ -278,7 +278,9 @@ impl SessionHandler for DaemonBridgeHandler {
                         expired,
                     }
                 })
-                .collect()
+                .collect();
+            bridge::matcher::sort_login_entries(&mut entries);
+            entries
         })
     }
 

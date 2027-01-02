@@ -57,6 +57,15 @@ pub fn item_matches_domains(
     })
 }
 
+/// 对 `get-logins` 命中条目做稳定优先排序：未过期 → 带 TOTP → 原有顺序。
+///
+/// 不丢弃任何条目（全部仍可在浏览器扩展弹窗列表中切换）；把带 TOTP 的
+/// 未过期条目提前，避免扩展在未选定账户时默认取 `credentials[0]` 误报
+/// 「未找到 TOTP」。
+pub fn sort_login_entries(entries: &mut [crate::protocol::LoginEntry]) {
+    entries.sort_by_key(|entry| (entry.expired.as_deref() == Some("true"), entry.totp.is_none()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +278,30 @@ mod tests {
         assert!(!item_matches_domains(&base, "https://example.org/login", None, &[]));
         // 端口差异不被等价域名放宽。
         assert!(!item_matches_domains(&base, "https://example.org:8443", None, &groups));
+    }
+
+    #[test]
+    fn sort_login_entries_prioritizes_active_totp_stably() {
+        use crate::protocol::LoginEntry;
+        let mk = |id: &str, totp: Option<&str>, expired: bool| LoginEntry {
+            login: id.to_owned(),
+            password: "p".to_owned(),
+            name: id.to_owned(),
+            uuid: id.to_owned(),
+            group: String::new(),
+            totp: totp.map(str::to_owned),
+            string_fields: vec![],
+            expired: expired.then(|| "true".to_owned()),
+        };
+        let mut list = vec![
+            mk("no-totp-1", None, false),
+            mk("expired-totp", Some("111111"), true),
+            mk("no-totp-2", None, false),
+            mk("totp-a", Some("222222"), false),
+            mk("totp-b", Some("333333"), false),
+        ];
+        sort_login_entries(&mut list);
+        let ids: Vec<&str> = list.iter().map(|e| e.uuid.as_str()).collect();
+        assert_eq!(ids, vec!["totp-a", "totp-b", "no-totp-1", "no-totp-2", "expired-totp"]);
     }
 }
